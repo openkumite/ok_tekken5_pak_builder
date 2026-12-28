@@ -153,21 +153,29 @@ fn render_in_openkumite() -> Result<()> {
     };
     let tmp = tempfile::tempdir()?;
     let mut pictures = HashSet::new();
+    // Each mask lasts one second. Select Practice, Jin and Kazuya in
+    // second outfits, then move four stages left from Acid Rain.
+    let practice = "32,0,32,0,32,0,32,0,32,0,32,256,32,128,0,128,4,64,0,64,4,0,0,64,0,64,0,64,0,64,256,0,0";
     for (screen, ticks, pads) in [
         ("menu", "5", "0"),
         ("select", "10", "256"),
         ("battle", "137", "8,0,1"),
         ("pause", "202", "8,0,1,256"),
-        ("gallery", "200", "16,256,0,256"),
-        ("intro", "451", "256,0,256,0,256,0,256"),
-        ("practice_combo", "991", "32,0,32,0,256,0,256,0,256,0,256,0,256,0,8,0,256"),
-        ("list", "860", "32,0,32,0,256,0,256,0,256,0,256,0,256,0,8"),
-        ("throw", "809", "32,0,32,0,256,0,256,0,256,0,256,128,10"),
+        ("gallery", "320", "16,0,16,256,0,256"),
+        ("intro", "297", "256,0,256,0,0,0,0"),
+        ("difficulty", "84", "16,256"),
+        ("practice_stage", "1751", practice),
+        ("practice_vs", "1836", practice),
+        ("practice", "1942", practice),
+        ("practice_pause", "2010", &format!("{practice},256")),
+        ("list", "2067", &format!("{practice},256,8")),
+        ("practice_combo", "2132", &format!("{practice},256,8,256")),
+        ("throw", "2068", &format!("{practice},128,10")),
     ] {
         let file = tmp.path().join(format!("{screen}.png"));
         let result = std::process::Command::new(&engine)
             .arg(&pak)
-            .args(["--size", "960x540", "--frames", ticks, "--pads", pads, "--shot"])
+            .args(["--size", "960x720", "--frames", ticks, "--pads", pads, "--shot"])
             .arg(&file)
             .env("OPENKUMITE_SAVE_DIR", tmp.path())
             .output()?;

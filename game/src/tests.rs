@@ -42,6 +42,8 @@ fn trade_and_guard() {
         }
         f.players.map(|p| p.hp)
     };
+    assert_eq!(hit(1, 0), [LIFE, LIFE]);
+    assert_eq!(hit(4 | button::DOWN, 0), [LIFE, LIFE - 13]);
     assert_eq!(hit(1, 1), [LIFE - 9, LIFE - 9]);
     assert_eq!(hit(1, button::TARGET), [LIFE, LIFE]);
     assert_eq!(hit(4 | button::DOWN, button::TARGET), [LIFE, LIFE - 13]);
@@ -97,11 +99,34 @@ fn practice_heals_and_focus_loss_pauses() {
     assert_eq!(f.time, fight::CLOCK);
 }
 #[test]
+fn dummy_options_and_pause_navigation() {
+    let mut f = close(Mode::Practice);
+    for k in [Key::Start, Key::Down, Key::Down, Key::Down, Key::Right, Key::Start] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.training.dummy, 1);
+    for _ in 0..30 {
+        f.tick(&pads(1, 0));
+    }
+    assert_eq!(f.players[1].hp, LIFE);
+    for k in [Key::Start, Key::Button(2)] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.training.dummy, 1);
+    assert!(!f.paused);
+    for k in [Key::Start, Key::Up, Key::Up] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.tick(&key(Key::Button(3))), Event::Select);
+    f.tick(&key(Key::Down));
+    assert_eq!(f.tick(&key(Key::Button(3))), Event::Leave);
+}
+#[test]
 fn knockout_and_timeout() {
     let mut f = close(Mode::Versus);
     f.players[1].hp = 1;
     for _ in 0..18 {
-        f.tick(&pads(1, 0));
+        f.tick(&pads(1, button::LEFT));
     }
     assert_eq!(f.wins, [1, 0]);
     assert_eq!(f.players[1].action, Action::Down);
@@ -143,6 +168,17 @@ fn practice_plays_button_sequence() {
     }
     assert_eq!(f.players[1].hp, LIFE - 20);
     assert_eq!(f.players[0].combo, 2);
+    for _ in 0..100 {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.list, Some(0));
+    assert!(f.paused);
+    assert_eq!(f.players[1].hp, LIFE);
+    assert_eq!(f.ticks, 0);
+    f.tick(&key(Key::Button(2)));
+    f.tick(&key(Key::Back));
+    assert_eq!(f.list, Some(0));
+    assert!(f.preview().is_none());
 }
 #[test]
 fn active_window_only_hits_once_and_followups_expire() {
@@ -153,7 +189,8 @@ fn active_window_only_hits_once_and_followups_expire() {
     }
     assert_eq!(f.players[1].hp, LIFE);
     f.players[1].pos.x = 0.5;
-    for _ in 0..11 {
+    f.tick(&pads(0, button::LEFT));
+    for _ in 0..10 {
         f.tick(&Input::default());
     }
     assert_eq!(f.players[1].hp, LIFE - 8);
@@ -326,18 +363,89 @@ fn disc_roster_and_commands() -> Result<()> {
     assert_eq!(grab.tick(&pads(0, 1)), Event::Guard);
     assert!(grab.pair.is_none());
     assert_eq!(grab.players[1].hp, LIFE);
+    // The opening jab misses. About half a second of walking puts both punches in range.
+    for steps in [0, 32] {
+        let mut practice = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        for _ in 0..steps {
+            practice.tick(&pads(button::RIGHT, 0));
+        }
+        let mut hits = vec![];
+        for frame in 0..65 {
+            let pad = match frame {
+                0 => 1,
+                6 => 2,
+                _ => 0,
+            };
+            if practice.tick(&pads(pad, 0)) == Event::Hit {
+                hits.push(practice.players[0].last_damage);
+            }
+        }
+        assert_eq!(hits, if steps == 0 { vec![] } else { vec![7, 12] }, "after {steps} steps");
+    }
     let mut f = Fight::new(Mode::Practice, [10, 16], data, 0);
     assert_eq!(f.book(0).commands[0].name, "Left Right Combo");
     for k in [Key::Start, Key::Button(3), Key::Start] {
         f.tick(&key(k));
     }
+    let mut hits = vec![];
     for _ in 0..65 {
-        f.tick(&Input::default());
+        if f.tick(&Input::default()) == Event::Hit {
+            hits.push(f.players[0].last_damage);
+        }
     }
+    // Practice, Jin vs. Kazuya, Left Right Combo.
+    assert_eq!(hits, [7, 12]);
+    assert_eq!(f.players[0].damage, 19);
+    assert_eq!(f.players[1].hp, LIFE - 19);
     assert_eq!(f.players[0].combo, 2);
     Ok(())
 }
 
+fn modes(data: &Catalog) {
+    let mut ids = GRID;
+    ids.sort_unstable();
+    assert_eq!(ids, std::array::from_fn(|i| i));
+    let mut g = Session { cursor: 6, ..Default::default() };
+    for k in [Key::Start, Key::Down, Key::Right, Key::Right, Key::Button(2), Key::Left, Key::Left, Key::Button(2)] {
+        g.tick(data, &key(k));
+    }
+    assert_eq!(g.page, Page::Stage);
+    assert_eq!(g.arena, 9);
+    assert_eq!(g.picks.map(|p| (p.id, p.costume)), [(10, 1), (16, 1)]);
+    for _ in 0..4 {
+        g.tick(data, &key(Key::Left));
+    }
+    assert_eq!(g.arena, 5);
+    g.time = 599;
+    g.tick(data, &Input::default());
+    assert_eq!(g.page, Page::Versus(Mode::Practice));
+    for _ in 0..VS_TICKS {
+        g.tick(data, &Input::default());
+    }
+    assert_eq!(g.game.unwrap().phase, Phase::Play);
+    for cursor in [4, 5] {
+        let mut g = Session { cursor, ..Default::default() };
+        let start = key(Key::Start);
+        for _ in 0..if cursor == 4 { 9 } else { 3 } {
+            g.tick(data, &start);
+        }
+        assert_eq!(g.page, Page::Battle);
+        let f = g.game.as_mut().unwrap();
+        assert_eq!(f.goal, 1);
+        f.phase = Phase::Result(60);
+        f.wins = [1, 0];
+        f.players[0].hp = 50;
+        g.tick(data, &start);
+        g.tick(data, &start);
+        if cursor == 4 {
+            assert_eq!(g.team, [0, 1]);
+            assert_eq!(g.picks[1].id, g.team_picks[1][1].id);
+        } else {
+            assert_eq!(g.bout, 1);
+            assert_eq!(g.game.unwrap().players[0].hp, 78);
+        }
+    }
+}
 #[test]
 fn load_every_stage_and_costume() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
@@ -365,14 +473,17 @@ fn load_every_stage_and_costume() -> Result<()> {
         _ => Some(vec![]),
     });
     let mut app = Player::open()?;
+    modes(&app.data);
     let size = [1280., 720.];
     app.draw(size)?;
-    for k in [Key::Up, Key::Start, Key::Start] {
+    for k in [Key::Up, Key::Up, Key::Start, Key::Start] {
         app.session.tick(&app.data, &key(k));
     }
     assert_eq!(app.session.page, Page::Gallery);
     app.draw(size)?;
     app.session.go(Page::Stage);
+    app.draw(size)?;
+    app.session.go(Page::Gallery);
     for i in 0..18 {
         eprintln!("Stage {i}");
         app.session.arena = i;
@@ -434,6 +545,9 @@ fn load_every_stage_and_costume() -> Result<()> {
             f.phase = Phase::Result(60);
             f.wins = [2, 0];
             g.tick(data, &key(Key::Start));
+            if matches!(g.page, Page::Versus(_)) {
+                g.tick(data, &key(Key::Start));
+            }
         }
         assert_eq!(g.page, Page::Clear);
     }

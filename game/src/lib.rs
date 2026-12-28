@@ -12,10 +12,31 @@ use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
 use serde::Deserialize;
 use std::rc::Rc;
 
-const MODES: [Mode; 4] = [Mode::Solo, Mode::Versus, Mode::Practice, Mode::Arcade];
-const MENU: [&str; 5] = ["VS CPU", "VS PLAYER", "PRACTICE", "ARCADE", "MOTION GALLERY"];
+const MENU: [&str; 11] = [
+    "STORY BATTLE",
+    "ARCADE BATTLE",
+    "TIME ATTACK",
+    "VS BATTLE",
+    "TEAM BATTLE",
+    "SURVIVAL",
+    "PRACTICE",
+    "TEKKEN DEVIL WITHIN",
+    "ARCADE HISTORY",
+    "CUSTOMIZE",
+    "OPTIONS",
+];
+const GRID: [usize; 33] = [
+    9, 27, 23, 25, 22, 20, 28, 24, 12, 29, 13, 19, 1, 6, 3, 30, 32, 26, 31, 8, 0, 21, 2, 5, 18, 7, 16, 15, 10, 17, 11,
+    4, 14,
+];
 const LADDER: usize = 8;
-const COLUMNS: usize = 6;
+const COLUMNS: usize = 11;
+const DIFFICULTIES: [&str; 5] = ["EASY", "MEDIUM", "HARD", "VERY HARD", "ULTRA HARD"];
+const VS_TICKS: u32 = 105;
+const FIRST_STAGE: usize = 9; // Acid Rain
+fn grid_index(id: usize) -> usize {
+    GRID.iter().position(|&i| i == id).unwrap_or(15)
+}
 
 #[derive(Deserialize)]
 struct Catalog {
@@ -119,6 +140,9 @@ struct Pick {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Page {
     Menu,
+    Title,
+    Options,
+    Versus(Mode),
     Select(usize),
     Stage,
     Gallery,
@@ -128,6 +152,14 @@ enum Page {
 struct Session {
     page: Page,
     cursor: usize,
+    difficulty: usize,
+    elapsed: u32,
+    remaining: u8,
+    team: [usize; 2],
+    team_picks: [[Pick; 3]; 2],
+    team_slot: usize,
+    solo: bool,
+    unavailable: bool,
     picks: [Pick; 2],
     arena: usize,
     bout: usize,
@@ -148,6 +180,14 @@ impl Default for Session {
         Self {
             page: Page::Menu,
             cursor: 0,
+            difficulty: 1,
+            elapsed: 0,
+            remaining: fight::LIFE,
+            team: [0; 2],
+            team_picks: [[Pick::default(); 3]; 2],
+            team_slot: 0,
+            solo: false,
+            unavailable: false,
             picks: [Pick { id: 10, costume: 0 }, Pick { id: 16, costume: 0 }],
             arena: 0,
             bout: 0,
@@ -184,8 +224,8 @@ impl Session {
         // Disc IDs, including the alternate takes and stage-specific loops.
         const TRACK: [usize; 18] = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 48, 49, 49, 30];
         let id = match self.page {
-            Page::Menu => 60,
-            Page::Select(_) | Page::Stage => 30,
+            Page::Menu | Page::Title | Page::Options => 60,
+            Page::Select(_) | Page::Stage | Page::Versus(_) => 30,
             Page::Clear => 64,
             _ => TRACK[self.arena],
         };
@@ -206,6 +246,14 @@ impl Session {
         }
     }
     fn start(&mut self, data: &Catalog, mode: Mode) {
+        self.prepare(data, mode);
+        self.begin(data, mode, false);
+    }
+    fn versus(&mut self, data: &Catalog, mode: Mode) {
+        self.prepare(data, mode);
+        self.go(Page::Versus(mode));
+    }
+    fn prepare(&mut self, data: &Catalog, mode: Mode) {
         if mode == Mode::Arcade {
             let hero = self.picks[0].id;
             let last = data.roster.len() - 1;
@@ -216,7 +264,7 @@ impl Session {
                 (1..=last)
                     .map(|i| (hero + 5 * i) % data.roster.len())
                     .filter(|&i| i != boss)
-                    .nth(self.bout)
+                    .nth(self.bout % (last - 1))
                     .unwrap_or(boss)
             };
             self.picks[1] = Pick { id, costume: 0 };
@@ -226,8 +274,19 @@ impl Session {
             let p = &mut self.picks[1];
             p.costume = (p.costume + 1) % data.roster[p.id].count;
         }
+    }
+    fn begin(&mut self, data: &Catalog, mode: Mode, entrances: bool) {
         let mut fight = Fight::new(mode, self.picks.map(|p| p.id), data.combat.clone(), self.arena);
-        if mode == Mode::Arcade || (self.page == Page::Stage && mode != Mode::Practice) {
+        fight.difficulty = self.difficulty as u8;
+        if mode == Mode::Arcade && self.cursor == 5 {
+            fight.players[0].hp = self.remaining;
+            fight.players[0].trail = self.remaining;
+            fight.goal = 1;
+        }
+        if mode == Mode::Versus && self.cursor == 4 {
+            fight.goal = 1;
+        }
+        if entrances && mode != Mode::Practice {
             fight.phase = fight::Phase::Intro(0);
         }
         self.game = Some(fight);
@@ -239,9 +298,12 @@ impl Session {
             let was = f.paused;
             let list = f.list.is_some();
             let before = f.players.map(|p| p.hp);
+            if !f.paused && f.phase == fight::Phase::Play {
+                self.elapsed = self.elapsed.saturating_add(1);
+            }
             let event = f.tick(input);
             for (side, p) in f.players.iter().enumerate() {
-                if p.hp < before[side] {
+                if p.hp < before[side] && !f.paused {
                     cue(p.fighter, (f.ticks % 3) as usize, 0.54);
                     sdk::rumble(side as u8, 0.35, 0.35);
                 }
@@ -253,13 +315,34 @@ impl Session {
             }
             match event {
                 Event::Leave => self.go(Page::Menu),
+                Event::Select => self.go(Page::Select(0)),
                 Event::Continue => {
                     let mode = f.mode;
-                    if mode == Mode::Arcade && f.wins[0] == 2 {
-                        self.bout += 1;
-                    }
-                    if self.bout == LADDER {
-                        self.go(Page::Clear);
+                    let victor = usize::from(f.wins[1] >= f.goal);
+                    if self.cursor == 4 && mode == Mode::Versus {
+                        let loser = 1 - victor;
+                        self.team[loser] += 1;
+                        if self.team[loser] >= 3 {
+                            self.go(Page::Clear);
+                        } else {
+                            self.picks[loser] = self.team_picks[loser][self.team[loser]];
+                            self.versus(data, mode);
+                        }
+                    } else if mode == Mode::Arcade {
+                        if victor == 0 {
+                            self.bout += 1;
+                            if self.cursor == 5 {
+                                self.remaining = f.players[0].hp.saturating_add(28).min(fight::LIFE);
+                            }
+                        } else if self.cursor == 5 || self.cursor == 2 {
+                            self.go(Page::Clear);
+                            return;
+                        }
+                        if self.bout >= LADDER && self.cursor != 5 {
+                            self.go(Page::Clear)
+                        } else {
+                            self.versus(data, mode);
+                        }
                     } else {
                         self.start(data, mode);
                     }
@@ -280,7 +363,20 @@ impl Session {
             if !self.paused {
                 self.time = self.time.wrapping_add(1);
             }
-            if let Some(&(_, key)) = input.keys.first() {
+            let limit = match self.page {
+                Page::Select(0) => 30,
+                Page::Select(_) => 20,
+                Page::Stage => 10,
+                _ => 0,
+            };
+            if limit > 0 && self.time >= limit * 60 {
+                self.time = 0;
+                self.press(data, Key::Start);
+            } else if let Page::Versus(mode) = self.page
+                && self.time >= VS_TICKS
+            {
+                self.begin(data, mode, true);
+            } else if let Some(&(_, key)) = input.keys.first() {
                 cue(34, usize::from(key == Key::Start), 0.25);
                 self.press(data, key);
             }
@@ -289,44 +385,100 @@ impl Session {
     }
     fn press(&mut self, data: &Catalog, key: Key) {
         let delta = if matches!(key, Key::Up | Key::Left | Key::Button(0)) { -1 } else { 1 };
-        let confirm = matches!(key, Key::Start | Key::Button(2 | 3));
+        let confirm = matches!(key, Key::Start | Key::Button(_));
         match self.page {
-            Page::Menu => match key {
-                Key::Up | Key::Down | Key::Left | Key::Right => self.cursor = cycle(self.cursor, delta, MENU.len()),
+            Page::Title => match key {
                 Key::Back => sdk::exit(""),
-                Key::Button(2 | 3) => {
-                    self.cursor = 0;
+                _ if confirm => self.go(Page::Menu),
+                _ => {}
+            },
+            Page::Options => match key {
+                Key::Up | Key::Down | Key::Left | Key::Right => {
+                    self.difficulty = cycle(self.difficulty, delta, DIFFICULTIES.len())
+                }
+                Key::Back | Key::Start | Key::Button(_) => self.go(Page::Menu),
+            },
+            Page::Menu => match key {
+                Key::Up | Key::Down => {
+                    self.cursor = cycle(self.cursor, delta, MENU.len());
+                    self.unavailable = false;
+                }
+                Key::Left | Key::Right if self.cursor == 3 => self.solo = !self.solo,
+                Key::Back => self.go(Page::Title),
+                Key::Button(2 | 3) if self.cursor == 0 => {
                     self.bout = 0;
+                    self.arena = 0;
+                    self.picks = Session::default().picks;
                     self.start(data, if key == Key::Button(2) { Mode::Demo } else { Mode::Solo });
                 }
-                Key::Start | Key::Button(0 | 1) => {
+                _ if confirm => {
                     self.bout = 0;
-                    self.go(Page::Select(0));
+                    self.arena = FIRST_STAGE;
+                    self.elapsed = 0;
+                    self.remaining = fight::LIFE;
+                    self.team = [0; 2];
+                    self.team_slot = 0;
+                    match self.cursor {
+                        7 | 8 => self.unavailable = true,
+                        10 => self.go(Page::Options),
+                        _ => {
+                            self.picks = [Pick { id: 30, costume: 0 }, Pick { id: 26, costume: 0 }];
+                            self.go(Page::Select(0));
+                        }
+                    }
                 }
                 _ => {}
             },
             Page::Select(side) => {
                 let p = &mut self.picks[side];
                 match key {
-                    Key::Left | Key::Right | Key::Up | Key::Down => {
-                        let step = if matches!(key, Key::Up | Key::Down) { COLUMNS as isize } else { 1 };
-                        p.id = cycle(p.id, delta * step, data.roster.len());
+                    Key::Up | Key::Down | Key::Left | Key::Right => {
+                        let n = grid_index(p.id);
+                        let next = if matches!(key, Key::Up | Key::Down) {
+                            cycle(n / COLUMNS, delta, 3) * COLUMNS + n % COLUMNS
+                        } else {
+                            n / COLUMNS * COLUMNS + cycle(n % COLUMNS, delta, COLUMNS)
+                        };
+                        p.id = GRID[next];
                         p.costume = 0;
                     }
                     Key::Button(0 | 1) => p.costume = cycle(p.costume, delta, data.roster[p.id].count),
-                    Key::Back => self.go(if side == 0 { Page::Menu } else { Page::Select(0) }),
+                    Key::Back => {
+                        self.team_slot = 0;
+                        self.go(if side == 0 { Page::Menu } else { Page::Select(0) })
+                    }
                     _ if confirm => {
-                        if self.cursor == 4 {
+                        if key == Key::Button(2) && data.roster[p.id].count > 1 {
+                            p.costume = 1;
+                        }
+                        if self.cursor == 9 {
                             let c = data.model(*p);
                             self.clip = c.clips.iter().position(|(n, _)| *n == c.stance).unwrap_or(0);
                             self.item = 0;
                             self.go(Page::Gallery);
-                        } else if self.cursor == 3 {
-                            self.start(data, Mode::Arcade);
-                        } else if side == 0 {
-                            self.go(Page::Select(1));
+                        } else if matches!(self.cursor, 0..=2 | 5) {
+                            self.versus(data, Mode::Arcade);
                         } else {
-                            self.go(Page::Stage);
+                            if self.cursor == 4 {
+                                self.team_picks[side][self.team_slot] = *p;
+                                self.team_slot += 1;
+                                self.time = 0;
+                                if self.team_slot < 3 {
+                                    p.id = GRID[cycle(grid_index(p.id), 1, GRID.len())];
+                                    p.costume = 0;
+                                    return;
+                                }
+                                self.team_slot = 0;
+                                *p = self.team_picks[side][0];
+                            }
+                            if side == 0 {
+                                if self.cursor == 6 {
+                                    self.picks[1] = Pick { id: p.id, costume: 0 };
+                                }
+                                self.go(Page::Select(1));
+                            } else {
+                                self.go(Page::Stage);
+                            }
                         }
                     }
                     _ => {}
@@ -337,7 +489,19 @@ impl Session {
                     self.arena = cycle(self.arena, delta, data.stages.len())
                 }
                 Key::Back => self.go(Page::Select(1)),
-                _ if confirm => self.start(data, MODES[self.cursor]),
+                _ if confirm => self.versus(
+                    data,
+                    match self.cursor {
+                        6 => Mode::Practice,
+                        3 if self.solo => Mode::Solo,
+                        _ => Mode::Versus,
+                    },
+                ),
+                _ => {}
+            },
+            Page::Versus(mode) => match key {
+                Key::Back => self.go(Page::Menu),
+                _ if confirm => self.begin(data, mode, false),
                 _ => {}
             },
             Page::Gallery => match key {
@@ -374,7 +538,7 @@ impl Player {
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let g = &self.session;
-        if matches!(g.page, Page::Battle | Page::Stage | Page::Gallery) {
+        if matches!(g.page, Page::Battle | Page::Gallery) {
             self.view.draw(&self.data, g, size[0] / size[1].max(1.))?;
         } else {
             self.view = Default::default();

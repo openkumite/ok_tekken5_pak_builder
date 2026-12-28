@@ -1,6 +1,8 @@
 //! One stage and up to two fighters, resident only while used.
 //! Fighter vertices have up to four joint influences. Crowd members each
 //! have their own skeleton, and share geometry in the original GLB.
+#[path = "mannequin.rs"]
+mod mannequin;
 use crate::{Catalog, Page, Session, fight::Action, glb};
 use crate::{book::Book, fight::Phase};
 use anyhow::{Context, Result, anyhow, ensure};
@@ -49,6 +51,12 @@ pub fn portraits(data: &Catalog) -> Result<()> {
         );
     }
     for (id, file) in [
+        (crate::ui::VS, "t5/textures/0186_04.png"),
+        (crate::ui::LEVEL + 3, "t5/textures/0017_16.png"),
+        (crate::ui::FONT, "t5/textures/0012_02.png"),
+        (crate::ui::TITLE + 2, "t5/textures/0072_03.png"),
+        (crate::ui::VERSUS, "t5/textures/1236_00.png"),
+        (crate::ui::TEAM, "t5/textures/1237_00.png"),
         (crate::ui::EDDY, "t5/textures/0075_45.png"),
         (crate::ui::PANDA, "t5/textures/0075_46.png"),
         (crate::ui::TITLE, "t5/textures/0072_10.png"),
@@ -64,11 +72,29 @@ pub fn portraits(data: &Catalog) -> Result<()> {
         (81, crate::ui::SELECT, 1..128),
         (1232, crate::ui::PAUSE, 0..1),
         (1233, crate::ui::LIST, 0..1),
-        (73, crate::ui::MODE, 3..4),
+        (73, crate::ui::MODE, 2..6),
+        (79, crate::ui::ARENA, 1..14),
+        (1235, crate::ui::BADGE, 60..72),
+        (1234, crate::ui::TRAIN, 0..6),
+        (1233, crate::ui::STRIP, 0..9),
     ] {
         for slot in slots {
             let file = format!("t5/textures/{bank:04}_{slot:02}.png");
-            let img = image::load_from_memory_with_format(&read(&file)?, image::ImageFormat::Png)?.into_rgba8();
+            let mut img = image::load_from_memory_with_format(&read(&file)?, image::ImageFormat::Png)?.into_rgba8();
+            // The arena lamps are additive on the PS2. The UI draws straight
+            // alpha, so convert their black background to transparent pixels.
+            if bank == 79 && matches!(slot, 3 | 7 | 8 | 12) {
+                for pixel in img.pixels_mut() {
+                    let [r, g, b, _] = pixel.0;
+                    let strength = r.max(g).max(b);
+                    if strength != 0 {
+                        for channel in &mut pixel.0[..3] {
+                            *channel = (u16::from(*channel) * 255 / u16::from(strength)) as u8;
+                        }
+                    }
+                    pixel.0[3] = strength;
+                }
+            }
             ensure!(sdk::texture(base + slot, [img.width(), img.height()], true, &img), "Cannot load {file}");
         }
     }
@@ -91,6 +117,7 @@ struct Part {
     skin: Option<usize>,
     local: Option<Mat4>,
     film: bool,
+    plant: bool,
 }
 
 struct Shared {
@@ -227,7 +254,8 @@ impl Model {
             } else {
                 Surface::Scenery
             };
-            let dynamic = actor || skin.is_some() || scroll != Vec2::ZERO || (moves && !film);
+            let plant = file.ends_with("arenas/05.glb") && m.nodes[node].name.contains("MATRIX");
+            let dynamic = plant || actor || skin.is_some() || scroll != Vec2::ZERO || (moves && !film);
             // The SDK loader applies rest transforms to unskinned vertices.
             let local = if !actor && skin.is_some() {
                 Some(rest[node])
@@ -248,6 +276,11 @@ impl Model {
                     for x in &mut color[..3] {
                         *x = x.max(0.).powf(1. / 2.2);
                     }
+                    if file.ends_with("arenas/05.glb") && !m.nodes[node].name.contains("moon") {
+                        for (c, k) in color.iter_mut().zip([0.76, 0.82, 0.98]) {
+                            *c *= k;
+                        }
+                    }
                     let material = match surface {
                         Surface::Actor => [0.08, 16., 0., 1.],
                         Surface::Scenery => [0.; 4],
@@ -264,7 +297,7 @@ impl Model {
             );
             let source = if dynamic { (lo..=hi).collect() } else { vec![] };
             let vertices = if dynamic { vertices } else { vec![] };
-            this.parts.push(Part { id, node, source, vertices, scroll, skin, local, film });
+            this.parts.push(Part { id, node, source, vertices, scroll, skin, local, film, plant });
         }
         m.indices.clear();
         m.prims.clear();
@@ -376,7 +409,7 @@ impl Model {
         Ok(())
     }
 
-    fn stage(&mut self, s: &mut Scene) -> Result<()> {
+    fn stage(&mut self, s: &mut Scene, plane: Option<(Vec2, Vec2)>) -> Result<()> {
         let m = &self.data;
         let mut nodes = m.nodes.clone();
         let seconds = s.tick as f32 / 60.;
@@ -419,6 +452,18 @@ impl Model {
                         v.pos = matrix.transform_point3(m.vertices[i].pos.into()).into();
                     }
                 }
+                // Thin out grass in front of the fight plane so the players' legs
+                // remain visible when the camera changes sides.
+                if p.plant {
+                    for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
+                        let [x, _, z] = v.pos;
+                        let opacity = plane.map_or(1., |(mid, toward)| {
+                            let depth = (Vec2::new(x, z) - mid).dot(toward);
+                            (0.72 - depth * 1.4).clamp(0.075, 1.)
+                        });
+                        v.color[3] = m.vertices[i].color[3] * opacity;
+                    }
+                }
                 if p.scroll != Vec2::ZERO {
                     for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
                         v.uv = (Vec2::from(m.vertices[i].uv) + p.scroll * seconds).into();
@@ -435,6 +480,7 @@ impl Model {
 #[derive(Default)]
 pub struct View {
     slots: [Option<Model>; 4],
+    studio: mannequin::Studio,
 }
 impl View {
     fn model(&mut self, slot: usize, file: &str) -> Result<&mut Model> {
@@ -454,16 +500,30 @@ impl View {
         s.lights[0] = Light { toward: dir, color: [0.54, 0.49, 0.44] };
         s.lights[1] = Light { toward: [-0.4, 0.44, -0.8], color: [0.23, 0.29, 0.38] };
         s.tick = g.game.as_ref().map_or(g.time, |f| f.ticks);
-        self.model(0, &data.stages[g.arena].file)?.stage(&mut s)?;
+        let preview = g.game.as_ref().is_some_and(|f| f.preview().is_some());
+        if preview {
+            self.studio.backdrop(&mut s)?;
+        } else {
+            let plane = g.game.as_ref().map(|f| {
+                let [a, b] = f.players.map(|p| p.pos);
+                ((a + b) * 0.5, f.axis().perp())
+            });
+            self.model(0, &data.stages[g.arena].file)?.stage(&mut s, plane)?;
+        }
         let mut points = [[0.; 3]; 2];
         if let Some(f) = &g.game {
             let axis = f.pair.map_or_else(|| f.axis(), |p| if p.attacker == 0 { p.axis } else { -p.axis });
             let [a, b] = f.players.map(|p| p.pos);
             let mut mid = (a + b) * 0.5;
             let distance = a.distance(b);
-            let mut d = ((distance + 2.2) / (aspect * 0.59)).max(4.27 + 0.18 * distance);
+            let mut d = ((distance + 1.77) / (aspect * 0.606)).max(4.47 + 0.10 * distance);
+            if g.arena == 5 && !preview {
+                s.ambient = [0.51, 0.57, 0.85];
+                s.lights[0].color = [0.39, 0.56, 0.91];
+                s.lights[1].color = [0.18, 0.35, 0.64];
+            }
             let mut yaw = 0.;
-            let mut height = 1.04;
+            let mut height = 1.12;
             let entrance = f.entrance();
             if let Some((i, frame)) = entrance {
                 let t = f32::from(frame) / 120.;
@@ -488,7 +548,7 @@ impl View {
                 .filter(|h| !h.blocked && h.age < 7)
                 .map_or(0., |h| 0.035 * (h.age as f32 * 2.1).sin() * (1. - h.age as f32 / 7.));
             let eye = mid + Vec2::from_angle(yaw).rotate(axis.perp()) * d;
-            s.eye = [eye.x, 1.23 + 0.11 * (d - 4.35) + shake, eye.y];
+            s.eye = [eye.x, 1.066 + 0.11 * (d - 4.7) + shake, eye.y];
             s.target = [mid.x, height + shake, mid.y];
             for (i, p) in f.players.iter().enumerate() {
                 if entrance.is_some_and(|(side, _)| side != i) {
@@ -520,7 +580,17 @@ impl View {
                     victim,
                 )?;
                 let bones = fighter.place(bones, p.pos, facing)?;
-                fighter.animate(&mut s, &bones, &[])?;
+                if preview && i == 1 {
+                    let (studio, slots) = (&mut self.studio, &self.slots);
+                    studio.draw(
+                        &mut s,
+                        &slots[i + 1].as_ref().context("Missing training target")?.data,
+                        &bones,
+                        facing,
+                    )?;
+                } else {
+                    fighter.animate(&mut s, &bones, &[])?;
+                }
                 points[i] = [p.pos.x, 0., p.pos.y];
             }
             if let Some(h) = f.impact {

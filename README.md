@@ -2,7 +2,7 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Version 0.2 requires a fresh conversion** (pak data version 2). The builder reads fighter commands, timing, damage, reactions, movement, paired throws, practice recordings and arena boundaries from the disc. OpenKumite simulates the fight. The behavior is experimental and has not been verified frame by frame against the PS2 game.
+**Version 0.3 can update a version 0.2 pak** without rereading the disc. Both use pak data version 2. Earlier paks need a fresh conversion. The [combat notes](docs/combat.md) cover the PCSX2 comparison, tested inputs and known differences.
 
 ## Build a pak
 
@@ -21,12 +21,25 @@ The full pak takes about 2.4 GB. Add `--without t5/music` to omit the 42 music t
 
 ## Play
 
-Use the arrows to choose a mode, fighter and arena. Press **Enter** to confirm, **U / I** to switch costumes and **Esc** to go back. At the main menu, **K** starts a quick fight and **J** starts a CPU demo. Press **Enter** during a demo to take control. Matches started through stage selection and Arcade include both fighters’ entrances. Press Start or an attack button to skip them.
+The game opens at **Mode Select**. Move with the arrows and confirm with **Enter**. **Esc** goes back. Press **J** at fighter selection for the second outfit, or **U / I** to browse costumes and Enter to choose one. Hidden roster slots reveal their fighters when selected. The first fighter, second fighter and stage have 30, 20 and 10 second timers.
 
-- **VS CPU** and **VS Player** let you pick both fighters and the arena. A knockout or a health lead at 60 seconds wins the round. Win two rounds to take the match.
-- **Practice** has a stationary opponent who recovers after two seconds without contact. Press **Enter**, then **K** to browse the command list. Up and Down move one row, Left and Right move eight. Press Enter to play the recorded input against the dummy. Use a direction or attack to take control. Jinpachi has no recorded list in this build.
-- **Arcade** has eight opponents. Press Enter after each match to advance or retry.
-- **Motion Gallery** starts in the selected fighter’s stance. Orbit and zoom with the arrows. Step through clips with U / I and change arena with K. J pauses playback. While paused, U / I jump ten clips and K cycles through the costume’s accessories one at a time. Enter returns to fighter selection.
+- **Story Battle** and **Arcade Battle** share an eight-match CPU ladder. Enter advances or retries after a match. Story movies, rival events and ranking are absent.
+- **Time Attack** tracks fighting time on the ladder. **Survival** carries health between single-round bouts, restoring up to 28 points per win.
+- **VS Battle** starts with two local players. Use Left or Right on the menu row to switch to the CPU. Choose both fighters and the arena. Win two rounds by knockout or leading on health when time runs out.
+- **Team Battle** takes three picks per side. The losing side sends in its next fighter after each round.
+- **Practice** starts in Freestyle. See the controls below.
+- **Customize** opens the motion gallery. Orbit and zoom with the arrows. U / I step through clips, K changes arena and J pauses. While paused, U / I jump ten clips and K cycles through accessories. Enter returns to fighter selection.
+- **Options** sets CPU difficulty. **Tekken Devil Within** and **Arcade History** are visible but unavailable.
+
+On the first row, **K** starts a quick fight and **J** starts a CPU demo. Press Enter to take control during a demo. Press Start or an attack button during the VS screen or entrances to skip to the round.
+
+### Practice
+
+Press **Enter** to pause. Move between settings with Up and Down, change a value with Left and Right, and confirm an action with J or K. Enter resumes. Freestyle supports a standing dummy, guard, crouch, low guard and CPU control. A standing dummy can attempt a jab after hit stun. Defensive training repeats a jab. Other settings show recent inputs, damage, spacing and animation frames. Health recovers after two seconds without contact.
+
+From the top row, **K** opens the command list and **J** resets the positions. Up and Down move one entry, Left and Right move six. Enter, J or K plays the recorded inputs against an articulated target on a separate practice floor. The demo returns to the same entry automatically. Press Esc to return early, then Esc to close the list. Jinpachi has no recorded list.
+
+### Fight controls
 
 | Action | Solo keyboard | Pad |
 | --- | --- | --- |
@@ -37,7 +50,7 @@ Use the arrows to choose a mode, fighter and arena. Press **Enter** to confirm, 
 | Kick | J / K | 3 / 4 |
 | Basic front throws | U + J or I + K | 1 + 3 or 2 + 4 |
 | Break a basic front throw | U or I as the grab starts | 1 or 2 as the grab starts |
-| Guard / low guard | Away / Down + away | Away / Down + away |
+| Guard / low guard | Neutral or away / Down + away | Neutral or away / Down + away |
 | Pause or resume | Enter | Start |
 | Restart while paused | J | 3 |
 | Return to menu | Esc | Back |
@@ -46,7 +59,7 @@ For two players on one keyboard, use WASD and F, G, V, B for player one. Player 
 
 ## What to try
 
-- Choose Jin in Practice. Press U and then I during the first punch to chain two hits. Compare it with the first command list replay. The game displays hit count, total damage and attack height.
+- Choose Jin and Kazuya in Practice. Walk forward for about half a second, release Right, then press U followed quickly by I. The two hits should deal 7 and 12 damage. Compare with the first command list replay. The game displays hit count, total damage and attack height.
 - Face right as Kazuya. Try Down + Right + I. Then tap Right, release to neutral, press Down and roll to Down + Right + I. These take different routes through the movement tables.
 - Move close and press U + J or I + K to see the two paired throws. A second player can break the corresponding grab by pressing the matching punch on their controller.
 
@@ -58,7 +71,7 @@ The fighter selector has 33 fighters and 79 named costumes. The converter’s ex
 
 The command list has 2,971 named entries across the roster. Each entry plays its first recorded input sequence. “Button sequence mapped” means the input checker found a route for the button presses. It cannot confirm the intended move, contact or damage. “Front throw input” includes the opening grab of some longer sequences. “Partial input support” means at least one step could not be resolved. The [combat notes](docs/combat.md) explain what is decoded and where the simulation still makes estimates.
 
-The pak omits story movies, Devil Within, the bundled arcade games, online play and saves. Use the converter’s standalone viewer to browse additional media.
+The pak omits story movies, Devil Within, the bundled arcade games, online play and saves. It skips the PS2 startup and memory card screens. Use the converter’s standalone viewer to browse additional media.
 
 ## Development
 
