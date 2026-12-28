@@ -1,0 +1,398 @@
+//! A motion gallery and experimental local matches for the player's disc.
+mod fight;
+mod glb;
+mod moves;
+mod ui;
+mod view;
+
+use anyhow::{Context, Result, ensure};
+use fight::{Event, Fight, Mode};
+use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
+use serde::Deserialize;
+
+const MODES: [Mode; 4] = [Mode::Solo, Mode::Versus, Mode::Practice, Mode::Arcade];
+const MENU: [&str; 5] = ["VS CPU", "VS PLAYER", "PRACTICE", "ARCADE", "MOTION GALLERY"];
+const LADDER: usize = 8;
+const COLUMNS: usize = 6;
+
+#[derive(Deserialize)]
+struct Catalog {
+    pack: String,
+    format: u32,
+    fighters: Vec<Costume>,
+    stages: Vec<Stage>,
+    items: Vec<Item>,
+    music: Vec<Song>,
+    #[serde(skip)]
+    roster: Vec<Person>,
+}
+struct Person {
+    name: String,
+    first: usize,
+    count: usize,
+}
+#[derive(Deserialize)]
+struct Item {
+    file: String,
+    costume: usize,
+    code: String,
+    hides: Vec<String>,
+}
+#[derive(Deserialize)]
+struct Costume {
+    costume: usize,
+    name: String,
+    file: String,
+    portrait: Option<String>,
+    stance: String,
+    clips: Vec<(String, u32)>,
+}
+#[derive(Deserialize)]
+struct Stage {
+    name: String,
+    file: String,
+}
+#[derive(Deserialize)]
+struct Song {
+    id: usize,
+    file: String,
+    loop_start: Option<f64>,
+}
+
+impl Catalog {
+    fn load() -> Result<Self> {
+        let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
+        let mut data: Self = serde_json::from_slice(&bytes)?;
+        ensure!(
+            data.pack == "t5" && data.format == 1 && data.stages.len() == 18 && data.fighters.len() == 80,
+            "Rebuild this pak from the Tekken 5 USA disc"
+        );
+        for (i, c) in data.fighters.iter().enumerate() {
+            if c.name == "Placeholder" {
+                continue;
+            }
+            let (name, number) = c.name.rsplit_once(' ').context("Missing costume number")?;
+            if number == "1" {
+                data.roster.push(Person { name: name.into(), first: i, count: 0 });
+            }
+            let fighter = data.roster.last_mut().context("Missing first costume")?;
+            fighter.count += 1;
+            ensure!(
+                name == fighter.name
+                    && fighter.first + fighter.count == i + 1
+                    && number.parse::<usize>()? == fighter.count,
+                "Unexpected costume order"
+            );
+            ensure!(c.clips.iter().any(|(n, _)| n == &c.stance), "Missing stance for {}", c.name);
+        }
+        ensure!(data.roster.len() == moves::STYLES.len(), "Incomplete roster");
+        Ok(data)
+    }
+    fn items(&self, p: Pick) -> impl Iterator<Item = &Item> {
+        let costume = self.model(p).costume;
+        self.items.iter().filter(move |i| i.costume == costume)
+    }
+    fn worn(&self, g: &Session) -> Option<&Item> {
+        self.items(g.picks[0]).nth(g.item.checked_sub(1)?)
+    }
+    fn model(&self, p: Pick) -> &Costume {
+        &self.fighters[self.roster[p.id].first + p.costume]
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Pick {
+    id: usize,
+    costume: usize,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    Menu,
+    Select(usize),
+    Stage,
+    Gallery,
+    Battle,
+    Clear,
+}
+struct Session {
+    page: Page,
+    cursor: usize,
+    picks: [Pick; 2],
+    arena: usize,
+    bout: usize,
+    game: Option<Fight>,
+    time: u32,
+    clip: usize,
+    item: usize,
+    paused: bool,
+    yaw: f32,
+    zoom: f32,
+    track: Option<usize>,
+}
+fn cycle(n: usize, delta: isize, len: usize) -> usize {
+    (n as isize + delta).rem_euclid(len as isize) as usize
+}
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            page: Page::Menu,
+            cursor: 0,
+            picks: [Pick { id: 10, costume: 0 }, Pick { id: 16, costume: 0 }],
+            arena: 0,
+            bout: 0,
+            game: None,
+            time: 0,
+            clip: 0,
+            item: 0,
+            paused: false,
+            yaw: 0.34,
+            zoom: 4.65,
+            track: None,
+        }
+    }
+}
+fn cue(bank: usize, slot: usize, volume: f32) {
+    let file = format!("assets/t5/effects/{bank:02}_{slot:02}.flac");
+    sdk::sound_file(sdk::SoundFile { path: &file, volume, speed: 1., voice: None, loop_at: None });
+}
+
+impl Session {
+    fn go(&mut self, page: Page) {
+        self.page = page;
+        self.time = 0;
+        self.paused = false;
+        if page != Page::Battle {
+            self.game = None;
+            sdk::share_keyboard(false);
+        }
+        sdk::duck(false);
+        sdk::release_keys();
+        sdk::touch_menu(page != Page::Battle);
+    }
+    fn music(&mut self, data: &Catalog) {
+        // Disc IDs, including the alternate takes and stage-specific loops.
+        const TRACK: [usize; 18] = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 48, 49, 49, 30];
+        let id = match self.page {
+            Page::Menu => 60,
+            Page::Select(_) | Page::Stage => 30,
+            Page::Clear => 64,
+            _ => TRACK[self.arena],
+        };
+        if self.track == Some(id) {
+            return;
+        }
+        self.track = Some(id);
+        if let Some(song) = data.music.iter().find(|song| song.id == id) {
+            sdk::music_file(Some(MusicFile {
+                path: &format!("assets/{}", song.file),
+                gain: 0.45,
+                looped: true,
+                start: 0.,
+                loop_at: song.loop_start.unwrap_or_default(),
+            }));
+        } else {
+            sdk::music_file(None);
+        }
+    }
+    fn start(&mut self, data: &Catalog, mode: Mode) {
+        if mode == Mode::Arcade {
+            let hero = self.picks[0].id;
+            let last = data.roster.len() - 1;
+            let boss = if hero == last { last - 1 } else { last };
+            let id = if self.bout == LADDER - 1 {
+                boss
+            } else {
+                (1..=last)
+                    .map(|i| (hero + 5 * i) % data.roster.len())
+                    .filter(|&i| i != boss)
+                    .nth(self.bout)
+                    .unwrap_or(boss)
+            };
+            self.picks[1] = Pick { id, costume: 0 };
+            self.arena = if self.bout == LADDER - 1 { 14 } else { (hero + self.bout * 3) % 14 };
+        }
+        if self.picks[0] == self.picks[1] {
+            let p = &mut self.picks[1];
+            p.costume = (p.costume + 1) % data.roster[p.id].count;
+        }
+        self.game = Some(Fight::new(mode, self.picks.map(|p| p.id)));
+        sdk::share_keyboard(mode == Mode::Versus);
+        self.go(Page::Battle);
+    }
+    fn tick(&mut self, data: &Catalog, input: &Input) {
+        if let Some(f) = self.game.as_mut() {
+            let was = f.paused;
+            let before = f.players.map(|p| p.hp);
+            let event = f.tick(input);
+            for (side, p) in f.players.iter().enumerate() {
+                if p.hp < before[side] {
+                    cue(p.fighter, (f.ticks % 3) as usize, 0.54);
+                    sdk::rumble(side as u8, 0.35, 0.35);
+                }
+            }
+            if was != f.paused {
+                sdk::duck(f.paused);
+                sdk::release_keys();
+            }
+            match event {
+                Event::Leave => self.go(Page::Menu),
+                Event::Continue => {
+                    let mode = f.mode;
+                    if mode == Mode::Arcade && f.wins[0] == 2 {
+                        self.bout += 1;
+                    }
+                    if self.bout == LADDER {
+                        self.go(Page::Clear);
+                    } else {
+                        self.start(data, mode);
+                    }
+                }
+                Event::Hit | Event::Finish(_) => cue(35, 2 + (f.ticks % 3) as usize, 0.72),
+                Event::Guard => cue(35, 5, 0.56),
+                _ => {}
+            }
+        } else {
+            if self.page == Page::Gallery {
+                let held = |b| f32::from(u8::from(input.pads.iter().any(|p| p & b != 0)));
+                self.yaw += (held(button::RIGHT) - held(button::LEFT)) * 0.045;
+                self.zoom = (self.zoom + (held(button::DOWN) - held(button::UP)) * 0.06).clamp(1.6, 9.);
+                if input.blurred {
+                    self.paused = true;
+                }
+            }
+            if !self.paused {
+                self.time = self.time.wrapping_add(1);
+            }
+            if let Some(&(_, key)) = input.keys.first() {
+                cue(34, usize::from(key == Key::Start), 0.25);
+                self.press(data, key);
+            }
+        }
+        self.music(data);
+    }
+    fn press(&mut self, data: &Catalog, key: Key) {
+        let delta = if matches!(key, Key::Up | Key::Left | Key::Button(0)) { -1 } else { 1 };
+        let confirm = matches!(key, Key::Start | Key::Button(2 | 3));
+        match self.page {
+            Page::Menu => match key {
+                Key::Up | Key::Down | Key::Left | Key::Right => self.cursor = cycle(self.cursor, delta, MENU.len()),
+                Key::Back => sdk::exit(""),
+                Key::Button(2 | 3) => {
+                    self.cursor = 0;
+                    self.bout = 0;
+                    self.start(data, if key == Key::Button(2) { Mode::Demo } else { Mode::Solo });
+                }
+                Key::Start | Key::Button(0 | 1) => {
+                    self.bout = 0;
+                    self.go(Page::Select(0));
+                }
+                _ => {}
+            },
+            Page::Select(side) => {
+                let p = &mut self.picks[side];
+                match key {
+                    Key::Left | Key::Right | Key::Up | Key::Down => {
+                        let step = if matches!(key, Key::Up | Key::Down) { COLUMNS as isize } else { 1 };
+                        p.id = cycle(p.id, delta * step, data.roster.len());
+                        p.costume = 0;
+                    }
+                    Key::Button(0 | 1) => p.costume = cycle(p.costume, delta, data.roster[p.id].count),
+                    Key::Back => self.go(if side == 0 { Page::Menu } else { Page::Select(0) }),
+                    _ if confirm => {
+                        if self.cursor == 4 {
+                            let c = data.model(*p);
+                            self.clip = c.clips.iter().position(|(n, _)| *n == c.stance).unwrap_or(0);
+                            self.item = 0;
+                            self.go(Page::Gallery);
+                        } else if self.cursor == 3 {
+                            self.start(data, Mode::Arcade);
+                        } else if side == 0 {
+                            self.go(Page::Select(1));
+                        } else {
+                            self.go(Page::Stage);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Page::Stage => match key {
+                Key::Left | Key::Right | Key::Up | Key::Down => {
+                    self.arena = cycle(self.arena, delta, data.stages.len())
+                }
+                Key::Back => self.go(Page::Select(1)),
+                _ if confirm => self.start(data, MODES[self.cursor]),
+                _ => {}
+            },
+            Page::Gallery => match key {
+                Key::Back | Key::Start => self.go(Page::Select(0)),
+                Key::Button(0 | 1) => {
+                    let stride = if self.paused { 10 } else { 1 };
+                    self.clip = cycle(self.clip, delta * stride, data.model(self.picks[0]).clips.len());
+                    self.time = 0;
+                }
+                Key::Button(2) => self.paused = !self.paused,
+                Key::Button(3) if self.paused => self.item = cycle(self.item, 1, 1 + data.items(self.picks[0]).count()),
+                Key::Button(3) => self.arena = cycle(self.arena, 1, data.stages.len()),
+                _ => {}
+            },
+            Page::Clear => self.go(Page::Menu),
+            Page::Battle => {}
+        }
+    }
+}
+
+struct Player {
+    data: Catalog,
+    session: Session,
+    view: view::View,
+}
+impl Player {
+    fn open() -> Result<Self> {
+        let data = Catalog::load()?;
+        view::portraits(&data)?;
+        let mut session = Session::default();
+        session.go(Page::Menu);
+        session.music(&data);
+        Ok(Self { data, session, view: Default::default() })
+    }
+    fn draw(&mut self, size: [f32; 2]) -> Result<()> {
+        let g = &self.session;
+        if matches!(g.page, Page::Battle | Page::Stage | Page::Gallery) {
+            self.view.draw(&self.data, g, size[0] / size[1].max(1.))?;
+        } else {
+            self.view = Default::default();
+            sdk::scene::show(None);
+        }
+        sdk::draw(ui::draw(&self.data, g, size));
+        Ok(())
+    }
+}
+struct App(Option<Player>);
+impl Game for App {
+    fn new() -> Self {
+        match Player::open() {
+            Ok(g) => Self(Some(g)),
+            Err(e) => {
+                sdk::exit(&format!("Tekken 5: {e:#}"));
+                Self(None)
+            }
+        }
+    }
+    fn tick(&mut self, input: &Input) {
+        if let Some(p) = &mut self.0 {
+            p.session.tick(&p.data, input);
+        }
+    }
+    fn draw(&mut self, size: [f32; 2]) {
+        if let Some(p) = &mut self.0
+            && let Err(e) = p.draw(size)
+        {
+            sdk::exit(&format!("Tekken 5: {e:#}"));
+            self.0 = None;
+        }
+    }
+}
+sdk::game!(App);
+
+#[cfg(test)]
+mod tests;
