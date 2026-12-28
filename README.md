@@ -2,7 +2,12 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Rebuild from your disc for updated combat, costumes, Story and Arcade Battle.** Combat format 11 adds Hwoarang’s right stance, follow-up attacks and movement after a forward right kick. Press both kicks together to switch stances. Hold back through the forward right kick to stay in left stance. Rebuild the pak so its combat data and game code use the same format. VS Battle now plays the disc camera, face, hand, speech and subtitle tracks for both entrances. The round opening settles into the gameplay camera before control starts. The camera follows launches, jumps and lateral movement. Fighters track the opponent’s face while upright and their upper body during a fall or roll. See the [Practice comparisons](docs/combat.md#jin-against-kazuya-at-moonlit-wilderness). The pak still uses data version 4. Belts, hems, scarves and other loose parts now follow each fighter across moves, throws and Story scenes. The motion gallery uses the same clothing settings. The builder now includes opponent names, ranks, costume palettes, camera paths, facial and hand animation, dialogue and subtitle timing for entrances and victories. It also includes Story routes, narrated prologues, animated rival encounters, character endings and throw camera cues. Save the new pak separately if you want to keep your earlier build. The [combat notes](docs/combat.md) cover the PCSX2 comparisons, tests and known differences.
+**Rebuild your pak from the disc for version 0.7.0.** The builder still uses pak data version 4. A fresh conversion pairs the updated logic with combat format 11, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
+
+- Devil Within has a playable opening encounter and a free camera for all five stages. See [controls and room list](#tekken-devil-within).
+- VS Battle plays disc camera, face, hand, speech and subtitle tracks for both entrances. The camera follows launches and lateral movement, fighters track their opponent, and loose clothing moves during fights, Story scenes and gallery playback.
+- Combat format 11 adds Hwoarang’s right stance and follow-ups. Press both kicks together to switch stances. Hold back through a forward right kick to stay in left stance.
+- Arcade Battle uses opponent names, ranks and costume palettes. Story Battle includes rival routes, narrated prologues, animated encounters and character endings. The [combat notes](docs/combat.md) cover PCSX2 comparisons and remaining differences.
 
 ## Build a pak
 
@@ -19,7 +24,7 @@ openkumite out/t5.pak
 
 **All 33 fighters and 18 arenas are unlocked by default.** For the starting selection from a fresh USA save, turn off **Unlock all characters and arenas** in the builder or add `--without t5/unlocks` to the conversion command. This leaves 20 fighters and 13 arenas selectable. The restriction applies to both players, Team Battle and the gallery. Arcade opponents and stage assignments stay intact. The selection is fixed when you build the pak. Arcade rank changes leave these unlock settings alone.
 
-The full pak takes about 3.9 GB. Add `--without t5/music` to omit the 42 music tracks and save about 524 MB. Voices, sound effects and the stereo audio in ending movies remain available. Conversion uses temporary files next to the pak. An archive needs another 4.5 GB for the unpacked image. A failed conversion leaves an existing finished pak intact.
+The full pak takes about 4.1 GB. Add `--without t5/music` to omit the 42 music tracks and save about 524 MB. Voices, sound effects and the stereo audio in ending movies remain available. Conversion uses temporary files next to the pak. An archive needs another 4.5 GB for the unpacked image. A failed conversion leaves an existing finished pak intact.
 
 ## Play
 
@@ -33,13 +38,34 @@ On first launch, choose a difficulty with Up or Down and press **Enter**. The ga
 - **VS Battle** starts with two local players. Use Left or Right on the menu row to switch to the CPU. Choose both fighters and the arena. Win two rounds by knockout or leading on health when time runs out.
 - **Team Battle** takes three picks per side. The losing side sends in its next fighter after each round.
 - **Practice** starts in Freestyle. See the controls below.
-- **Tekken Devil Within** opens the first playable section of Laboratory A. Rebuild the pak from your disc to include the new room, characters and motions.
+- **Tekken Devil Within** starts in Laboratory A. Use Left or Right on its menu row to switch between Play and five stage previews.
 - **Customize** opens the motion gallery. Orbit and zoom with the arrows. U / I step through clips, K changes arena and J pauses. While paused, U / I jump ten clips and K cycles through accessories. Enter returns to fighter selection.
 - **Options** sets CPU difficulty. **Arcade History** is still unavailable.
 
 On the first row, hold **H** and press **K** for a quick fight or **J** for a CPU demo. Press Enter to take control during a demo. In VS Battle, press Start or an attack button to advance past the matchup screen. Each further press skips one entrance.
 
 ### Tekken Devil Within
+
+#### Explore the stages
+
+Highlight **Tekken Devil Within**, press **Left** or **Right** to choose **Stage 1** through **Stage 5**, then press **Enter**. Each preview starts at the player entrance. The free camera can pass through doors and walls. Only **Play** runs the opening encounter.
+
+| Stage | Location | Rooms |
+| --- | --- | ---: |
+| 1 | Laboratory A | 6 |
+| 2 | Laboratory B | 6 |
+| 3 | Egypt | 7 |
+| 4 | Blue Ruins A | 9 |
+| 5 | Blue Ruins B | 9 |
+
+Every stage has four main rooms, a boss room and a save room. Egypt has one side room and each Blue Ruins stage has three.
+
+- **U / I** move to the previous or next room across all five stages.
+- **Up / Down** move forward and back. **Left / Right** turn. Hold **H** with the arrows to look up or down and strafe.
+- **J / K** lower or raise the camera. **Enter** resets the view to the entrance.
+- **Esc** returns to Mode Select. Use Left or Right to choose **Play** again.
+
+#### Play the opening encounter
 
 Move with **WASD** or the arrows. A held direction stays steady as the chase camera turns. Release and press again to move in the new camera direction.
 
@@ -133,7 +159,7 @@ The fighter selector has 33 fighters and 79 named costumes. The converter’s ex
 
 The command list has 2,971 named entries and 3,252 recorded input sequences. Demonstrations use the first recording. Defensive Training offers 2,687 entries, including 131 that use a different recording for the drill. “Button sequence mapped” means the input checker found a route for the button presses. It cannot confirm the intended move, contact or damage. “Throw input” includes positional grabs and the opening grab of some longer sequences. “Partial input support” means at least one step could not be resolved. The [combat notes](docs/combat.md) explain what is decoded and where the simulation still makes estimates.
 
-The pak omits the rest of the Devil Within campaign, the bundled arcade games, online play and PS2 memory card import. It skips the PS2 startup and memory card screens. Use the converter’s standalone viewer to browse additional media.
+Devil Within gameplay ends on the first walkway. The remaining rooms are available as previews. The pak omits the bundled arcade games, online play and PS2 memory card import. It skips the PS2 startup and memory card screens. Use the converter’s standalone viewer to browse additional media.
 
 ## Development
 

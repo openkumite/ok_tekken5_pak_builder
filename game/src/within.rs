@@ -6,6 +6,8 @@ use kumite_sdk::{self as sdk, Input, Key, button};
 
 #[derive(serde::Deserialize)]
 pub struct Assets {
+    #[serde(default)]
+    pub stages: Vec<tour::Stage>,
     pub hud: Vec<Hud>,
     pub room: crate::script::Asset,
     pub jin: crate::script::Asset,
@@ -22,8 +24,10 @@ const OBJECTS: [(&str, Vec2); 3] = [
 ];
 const DOOR: usize = 2;
 mod moves;
+mod tour;
 use crate::fight::Impact;
 use moves::Strike;
+pub use tour::Tour;
 
 #[derive(serde::Deserialize)]
 pub struct Hud {

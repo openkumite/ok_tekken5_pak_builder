@@ -114,6 +114,9 @@ impl Catalog {
             data.pack == "t5" && data.format == 1 && data.stages.len() == 18 && data.fighters.len() == 80,
             "Rebuild this pak from the Tekken 5 USA disc"
         );
+        if let Some(assets) = &data.within {
+            ensure!(assets.stages.iter().all(|s| !s.rooms.is_empty()), "Empty Devil Within stage");
+        }
         for (i, c) in data.fighters.iter().enumerate() {
             if c.name == "Placeholder" {
                 continue;
@@ -214,6 +217,7 @@ enum Page {
 }
 struct Session {
     within: within::Run,
+    tour: Option<within::Tour>,
     story: Option<story::Run>,
     arcade: arcade::Arcade,
     page: Page,
@@ -249,6 +253,7 @@ impl Default for Session {
     fn default() -> Self {
         Self {
             within: Default::default(),
+            tour: None,
             story: None,
             arcade: Default::default(),
             page: Page::Menu,
@@ -425,7 +430,13 @@ impl Session {
     }
     fn tick(&mut self, data: &Catalog, input: &Input) {
         if self.page == Page::Within {
-            self.within_tick(input);
+            if self.tour.is_some()
+                && let Some(assets) = &data.within
+            {
+                self.tour_tick(assets, input);
+            } else {
+                self.within_tick(input);
+            }
         } else if matches!(self.page, Page::Continue | Page::GameOver | Page::Rankings) {
             self.continue_tick(input);
         } else if matches!(self.page, Page::Prologue(_) | Page::Dialogue(_) | Page::Ending) {
@@ -565,11 +576,20 @@ impl Session {
             },
             Page::Menu => match key {
                 Key::Up | Key::Down => {
+                    self.tour = None;
                     self.cursor = cycle(self.cursor, delta, MENU.len());
                     self.unavailable = false;
                 }
+                Key::Left | Key::Right if self.cursor == 7 => {
+                    if let Some(assets) = &data.within {
+                        self.choose_within_stage(assets, delta);
+                    }
+                }
                 Key::Left | Key::Right if self.cursor == 3 => self.solo = !self.solo,
-                Key::Back => self.go(Page::Title),
+                Key::Back => {
+                    self.tour = None;
+                    self.go(Page::Title);
+                }
                 Key::Start | Key::Button(2 | 3) if self.cursor == EXIT_GAME => sdk::exit(""),
                 Key::Button(_) if self.cursor == EXIT_GAME => {}
                 Key::Button(2 | 3) if self.cursor == 0 && select => {

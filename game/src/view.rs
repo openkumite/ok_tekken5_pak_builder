@@ -973,7 +973,27 @@ impl View {
         s.lights[0] = Light { toward: dir, color: [0.54, 0.49, 0.44] };
         s.lights[1] = Light { toward: [-0.4, 0.44, -0.8], color: [0.23, 0.29, 0.38] };
         if g.page == Page::Within {
-            self.laboratory(data.within.as_ref().context("missing laboratory assets")?, &g.within, &mut s)?;
+            let assets = data.within.as_ref().context("missing Devil Within assets")?;
+            if let Some(tour) = &g.tour {
+                let room = tour.room(assets);
+                s.eye = tour.eye.into();
+                s.target = (tour.eye + tour.forward()).into();
+                s.fov = vertical(76.);
+                s.clip = [0.06, 400.];
+                s.ambient = [0.62, 0.66, 0.71];
+                if let Some([r, g, b, near, far]) = room.fog
+                    && far > near
+                {
+                    // The EVB distances and the scene fog coefficient use millimetres.
+                    let slope = -255. / (far - near);
+                    s.fog = Some(([r, g, b], [255. - near * slope, slope, 0.]));
+                    s.background = Some([r, g, b].map(|v| (255. * v) as u8));
+                }
+                let model = self.model(0, &room.file)?;
+                s.meshes.extend(model.parts.iter().map(|p| p.id));
+            } else {
+                self.laboratory(assets, &g.within, &mut s)?;
+            }
             scene::show(Some(s.clone()));
             return Ok(s);
         }
@@ -1460,6 +1480,60 @@ mod tests {
             _ => Some(vec![]),
         });
         Ok(Some(Catalog::load()?))
+    }
+
+    #[test]
+    fn all_campaign_rooms_load_without_the_laboratory_encounter() -> Result<()> {
+        use kumite_sdk::{Input, Key, button};
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let assets = data.within.as_ref().context("missing Devil Within")?;
+        let mut g = Session { cursor: 7, ..Default::default() };
+        let mut view = View::default();
+        let key = |k| Input { keys: vec![(0, k)], ..Default::default() };
+        g.tick(&data, &key(Key::Right));
+        g.tick(&data, &key(Key::Start));
+        assert_eq!(g.page, Page::Within);
+        let mut count = 0;
+        for (stage, level) in assets.stages.iter().enumerate() {
+            for (area, room) in level.rooms.iter().enumerate() {
+                let t = g.tour.as_ref().context("expected a free camera")?;
+                assert_eq!((t.stage, t.area), (stage, area));
+                assert_eq!(t.eye, Vec3::from(room.start) + Vec3::Y * 1.65);
+                let scene = view.draw(&data, &g, 4. / 3.)?;
+                assert!(scene.meshes.len() > 1 && scene.meshes.iter().all(|id| *id < 4096));
+                assert!(view.slots[1..].iter().all(Option::is_none));
+                let m = view.slots[0].as_ref().unwrap();
+                assert_eq!(m.file, room.file);
+                let markers =
+                    m.data.nodes.iter().filter(|n| n.parent.is_some_and(|p| m.data.nodes[p].name == "enemies")).count();
+                assert_eq!(markers, room.enemies, "{}", room.file);
+                assert_eq!(scene.fog.is_some(), room.fog.is_some());
+                assert!(scene.target.iter().all(|v| v.is_finite()));
+                g.tick(&data, &key(Key::Button(1)));
+                count += 1;
+            }
+        }
+        assert_eq!(count, 37);
+        let first = &assets.stages[0].rooms[0];
+        let eye = Vec3::from(first.start) + Vec3::Y * 1.65;
+        assert_eq!(g.tour.as_ref().unwrap().eye, eye);
+        g.tick(&data, &Input { pads: [button::UP, 0, 0, 0], ..Default::default() });
+        let moved = g.tour.as_ref().unwrap().eye;
+        assert!(moved.x < eye.x && moved.y == eye.y);
+        g.tick(&data, &key(Key::Start));
+        assert_eq!(g.tour.as_ref().unwrap().eye, eye);
+        g.tick(&data, &key(Key::Button(0)));
+        let t = g.tour.as_ref().unwrap();
+        assert_eq!((t.stage, t.area), (4, 8));
+        assert_eq!(g.within.ticks, 0);
+        g.tick(&data, &key(Key::Back));
+        assert_eq!(g.page, Page::Menu);
+        g.tick(&data, &key(Key::Right));
+        assert!(g.tour.is_none());
+        g.tick(&data, &key(Key::Start));
+        assert_eq!(g.page, Page::Within);
+        assert!(view.draw(&data, &g, 4. / 3.)?.meshes.iter().any(|id| *id >= 4096));
+        Ok(())
     }
 
     #[test]

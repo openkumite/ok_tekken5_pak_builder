@@ -1,7 +1,7 @@
-//! Laboratory A, first area. The BDPK, EVB and GYM readers below are
-//! adapted from ok_tekken5_converter/src/devil.rs (MIT, portvex 2026).
-//! The converter's full exporter is CLI-only and depends on native Vorbis
-//! and threads. The installable builder needs just this room and two rigs.
+//! Devil Within campaign rooms and the opening encounter's actors.
+//! BDPK, EVB and GYM readers adapted from ok_tekken5_converter/src/devil.rs
+//! (MIT, portvex 2026). The installable builder targets WASI, so the rooms
+//! are converted one at a time without the CLI's Vorbis and Rayon dependencies.
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::Vfs;
 use ok_tekken5_converter::{
@@ -14,7 +14,7 @@ use ok_tekken5_converter::{
     skeleton::Bone,
     tim2::{self, Picture},
 };
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
 /// The program's load address (less its place in the file), and the addresses of the archive's index and names.
@@ -65,9 +65,20 @@ fn unpak(d: &[u8]) -> Result<Files<'_>> {
     Ok(out)
 }
 
+// Campaign order and final area numbers for the supported SLUS-21059 disc.
+// Area 000 contains shared resources, without a playable room layout.
+const LEVELS: [(&str, &str, usize); 5] = [
+    ("lab_A", "Laboratory A", 6),
+    ("lab_B", "Laboratory B", 6),
+    ("egy_A", "Egypt", 7),
+    ("blu_A", "Blue Ruins A", 9),
+    ("blu_B", "Blue Ruins B", 9),
+];
+
 struct Node {
     name: String,
     kind: u32,
+    parent: String,
     values: BTreeMap<u32, u32>,
 }
 
@@ -86,7 +97,8 @@ fn nodes(d: &[u8]) -> Result<Vec<Node>> {
             let values = (0..u32_at(d, o + 8)? as usize)
                 .map(|k| Ok((u32_at(d, o + 16 + 8 * k)?, u32_at(d, o + 20 + 8 * k)?)))
                 .collect::<Result<BTreeMap<_, _>>>()?;
-            Ok(Node { name: text(d, o + u32_at(d, o)? as usize)?, kind: u32_at(d, o + 4)?, values })
+            let parent = values.get(&0x32).map_or(Ok(String::new()), |p| text(d, o + *p as usize))?;
+            Ok(Node { name: text(d, o + u32_at(d, o)? as usize)?, kind: u32_at(d, o + 4)?, parent, values })
         })
         .collect()
 }
@@ -244,40 +256,70 @@ fn pictures(paks: &BTreeMap<&str, Files>, pak: &str, files: &Files) -> Pictures 
         .collect()
 }
 
-fn room(paks: &BTreeMap<&str, Files>, evb: &[u8], out: &dyn Vfs) -> Result<()> {
-    let pak = "area/lab_A/lab_A_001.pak";
-    let files = paks.get(pak).context("missing laboratory")?;
+fn room(paks: &BTreeMap<&str, Files>, base: &str, evb: &[u8], out: &dyn Vfs) -> Result<Value> {
+    let pak = format!("{base}.pak");
+    let files = paks.get(pak.as_str()).context("missing area pak")?;
     let mut have = paks.get("common/base.pak").context("no base pak")?.clone();
     have.extend(files.iter().map(|(n, d)| (n.clone(), *d)));
+    // Collision-only records can have the same name as a visual mesh.
     have.retain(|_, d| d.starts_with(b"NUDP"));
-    let pics = pictures(paks, pak, files);
+    let pics = pictures(paks, &pak, files);
     let mut g = Glb::default();
     let mut meshes = HashMap::new();
-    let mut top = Vec::new();
+    let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut fog = None;
+    let mut entry = None;
     for node in nodes(evb)? {
-        if !matches!(node.kind, 2..=4) || node.name.contains("_hit") {
+        let group = match node.kind {
+            2 => "rooms",
+            3 if !node.name.contains("_hit") => "things",
+            4 => "gimmicks",
+            8 if fog.is_none() && node.float(0x1ba) > 0. => {
+                fog = Some([0x1b6, 0x1b7, 0x1b8, 0x1b9, 0x1ba].map(|k| node.float(k)));
+                continue;
+            }
+            // Point masters also have slaves, but those are motion paths.
+            16 if entry.is_none() && !node.parent.starts_with("point_master") => {
+                let pos = [13, 14, 15].map(|k| node.float(k) / 1000.);
+                let facing = [node.float(9), node.float(11)];
+                entry = Some((pos, facing));
+                continue;
+            }
+            17 => "enemies",
+            _ => continue,
+        };
+        let matrix: [f32; 16] = std::array::from_fn(|k| node.float(k as u32 + 1));
+        if node.kind == 17 {
+            let at = g.node(json!({"name":node.name,"matrix":matrix}));
+            groups.entry(group).or_default().push(at);
             continue;
         }
-        let matrix: [f32; 16] = std::array::from_fn(|k| node.float(k as u32 + 1));
         for model in models(&node, &have) {
             let mesh = if let Some(m) = meshes.get(&model) {
                 *m
             } else {
-                let polys = nud::parse(have[&model])?;
+                let polys = nud::parse(have[&model]).with_context(|| model.clone())?;
                 let (m, _) = g.mesh(&model, &polys.iter().collect::<Vec<_>>(), &pics, true)?;
                 meshes.insert(model, m);
                 m
             };
             if let Some(mesh) = mesh {
-                top.push(g.node(json!({"name": node.name, "mesh": mesh, "matrix": matrix})));
+                let at = g.node(json!({"name":node.name,"mesh":mesh,"matrix":matrix}));
+                groups.entry(group).or_default().push(at);
             }
         }
     }
-    ensure!(!top.is_empty(), "empty laboratory");
-    arena::write(g, top, out, "t5/within/lab_A_001.glb")
+    let (start, facing) = entry.context("missing player entry")?;
+    ensure!(groups.contains_key("rooms"), "no room geometry");
+    let enemies = groups.get("enemies").map_or(0, Vec::len);
+    let top = groups.into_iter().map(|(name, children)| g.node(json!({"name":name,"children":children}))).collect();
+    let id = base.rsplit('/').next().context("missing room name")?;
+    let file = format!("t5/within/{id}.glb");
+    arena::write(g, top, out, &file)?;
+    Ok(json!({"file":file,"start":start,"facing":facing,"enemies":enemies,"fog":fog}))
 }
 
-pub fn add(disc: &Disc, out: &dyn Vfs) -> Result<serde_json::Value> {
+pub fn add(disc: &Disc, out: &dyn Vfs, checkpoint: impl Fn() -> Result<()>) -> Result<serde_json::Value> {
     let program = lz::unpack(&disc.part(4)?)?;
     let data = disc.devil()?;
     let files = index(&program, &data)?;
@@ -288,8 +330,19 @@ pub fn add(disc: &Disc, out: &dyn Vfs) -> Result<serde_json::Value> {
         }
     }
     let all: Files = paks.values().flatten().map(|(n, d)| (n.clone(), *d)).collect();
-    let evb = files.get("area/lab_A/lab_A_001.evb").context("missing laboratory layout")?;
-    room(&paks, evb, out)?;
+    let mut stages = Vec::new();
+    for (code, title, count) in LEVELS {
+        let mut rooms = Vec::with_capacity(count);
+        for n in 1..=count {
+            checkpoint()?;
+            let base = format!("area/{code}/{code}_{n:03}");
+            let layout = format!("{base}.evb");
+            let evb = files.get(&layout).with_context(|| format!("missing {layout}"))?;
+            rooms.push(room(&paks, &base, evb, out).with_context(|| format!("converting {layout}"))?);
+        }
+        stages.push(json!({"name":title,"rooms":rooms}));
+    }
+    checkpoint()?;
     actor(
         &paks,
         &all,
@@ -333,7 +386,8 @@ pub fn add(disc: &Disc, out: &dyn Vfs) -> Result<serde_json::Value> {
     }
     Ok(json!({
         "hud":hud,
-        "room": {"file": "t5/within/lab_A_001.glb"},
+        "room": {"file":stages[0]["rooms"][0]["file"]},
+        "stages": stages,
         "jin": {"file": "t5/within/jin.glb"},
         "soldier": {"file": "t5/within/tk_standard1.glb"}
     }))

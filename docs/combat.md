@@ -285,7 +285,11 @@ Repeated frames hold still during pause and hit stop. The renderer interpolates 
 
 ## Tekken Devil Within
 
-The [builder](../src/within.rs) reads the TK5DATA2 index from part 4 of TK5DATA3. It exports Laboratory A area 1, Jin and the standard soldier to three GLBs in `t5/within/`. The `within` manifest also lists the TIM2 images from `nut_base` used for the gauge, item count, hit counter and targeting ring.
+The [builder](../src/within.rs) reads the TK5DATA2 index from part 4 of TK5DATA3. It exports all 37 campaign rooms, Jin and the standard soldier as separate GLBs in `t5/within/`. The `within` manifest also lists the TIM2 images from `nut_base` used for the gauge, item count, hit counter and targeting ring.
+
+Each entry in `within.stages` lists the stage name and its rooms in disc order. A room contains its GLB path, player start in metres, horizontal facing, fog parameters and enemy spawn count. The room GLB preserves the converter’s groups for scenery, objects, interactive props and enemy markers. Those markers carry the EVB names and placement matrices. Some objects have multiple states. The preview shows their initial models. The builder requires every campaign layout and checks for cancellation between rooms.
+
+The [free camera](../game/src/within/tour.rs) reads the player entrance from a point outside the motion paths. The renderer loads one room at a time and applies its fog distances. Previewing a room leaves the combat simulation stopped. The disc-backed test visits every room, counts enemy markers, checks the transition between the last and first rooms and returns to Play. The 37 room files were also compared byte for byte with the standalone converter output on the USA disc.
 
 The [encounter](../game/src/within.rs) starts at (120, 8, 16) in metres. In the SLUS-21059 PCSX2 capture the first active pair had spawn positions (91, 8, 41) and (91, 8, 43). They advanced to about x = 94.7 before closing for the first exchange. The game uses the corresponding EVB records 360 and 361. Collision follows the straight floor strips and the two radii of the first curved pipe. The chase camera checks the line to Jin and slides sideways along the corridor during lock-on.
 

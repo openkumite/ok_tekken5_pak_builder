@@ -84,6 +84,7 @@ impl Session {
                 s.item,
                 s.paused,
                 s.unavailable,
+                s.tour.as_ref().map(|t| t.stage),
             )
         };
         let before = state(self);

@@ -49,7 +49,7 @@ const CAPTION: [&str; MENU.len()] = [
     "Choose three fighters per side. The last team standing wins.",
     "Defeat as many opponents as you can with one life bar.",
     "Practice different moves and techniques.\nPress START during play to change various functions and settings.",
-    "Enter Laboratory A as Jin and fight your way past the guards.",
+    "Enter Laboratory A as Jin and fight your way past the guards.\nLeft or Right selects a stage to explore with a free camera.",
     "The original arcade games are unavailable in this build.",
     "View fighter costumes, accessories and animations.",
     "Set the computer opponent's difficulty.",
@@ -171,7 +171,7 @@ impl Screen {
         }
         self.letters(110., y, text, if selected { [255, 239, 0, 255] } else { [203, 207, 222, 255] }, Align::Left);
     }
-    pub(super) fn menu(&mut self, g: &Session) {
+    pub(super) fn menu(&mut self, data: &Catalog, g: &Session) {
         let options = g.page == Page::Options;
         self.background(g.time);
         if options {
@@ -186,6 +186,10 @@ impl Screen {
         if !options && g.cursor == 3 {
             self.letters(1212., 269., if g.solo { "CPU" } else { "PLAYER" }, [52, 255, 22, 255], Align::Right);
         }
+        if !options && cursor == 7 && data.within.as_ref().is_some_and(|a| !a.stages.is_empty()) {
+            let choice = g.tour.as_ref().map_or_else(|| "PLAY".to_owned(), |t| format!("STAGE {}", t.stage + 1));
+            self.letters(1212., 492., &choice, [52, 255, 22, 255], Align::Right);
+        }
         self.bar([0., 787., 1280., 173.], [0, 0, 0, 144]);
         self.bar([0., 786., 1280., 1.], [255, 255, 255, 55]);
         let description;
@@ -196,6 +200,16 @@ impl Screen {
                     [cursor];
             description = format!(
                 "Set CPU difficulty by pressing Up or Down.\nBegin game on {level} ({detail}).\nPress Enter to apply.\nYou can change this setting in Options."
+            );
+            description.as_str()
+        } else if cursor == 7
+            && let (Some(t), Some(assets)) = (&g.tour, &data.within)
+        {
+            let stage = &assets.stages[t.stage];
+            description = format!(
+                "Explore {} with a free camera. {} rooms.\nLeft or Right changes stage. Select Play to return to the fight.",
+                stage.name,
+                stage.rooms.len()
             );
             description.as_str()
         } else if cursor == 7 && g.unavailable {

@@ -416,7 +416,7 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
                 s.pic(TITLE + 2, [280., 752., 720., 69.]);
             }
         }
-        Page::Menu | Page::Options => s.menu(g),
+        Page::Menu | Page::Options => s.menu(data, g),
         Page::Select(_) | Page::Stage | Page::Versus(_) => s.roster(data, g),
         Page::Gallery => {
             let fighter = data.model(g.picks[0]);
@@ -445,7 +445,43 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
             }
         }
         Page::Prologue(_) | Page::Dialogue(_) => s.story(data, g),
-        Page::Within => s.laboratory(&g.within),
+        Page::Within => {
+            if let (Some(t), Some(assets)) = (&g.tour, &data.within) {
+                let stage = &assets.stages[t.stage];
+                let room = t.room(assets);
+                s.bar([32., 36., 520., 92.], INK);
+                s.label(52., 65., 29., Align::Left, GOLD, format!("{}   /   {}", t.stage + 1, stage.name));
+                s.label(
+                    52.,
+                    102.,
+                    22.,
+                    Align::Left,
+                    WHITE,
+                    format!(
+                        "{}    ·    {} / {}    ·    {} spawns",
+                        t.label(),
+                        t.area + 1,
+                        stage.rooms.len(),
+                        room.enemies
+                    ),
+                );
+                s.bar([32., 852., 1216., 76.], INK);
+                s.center(
+                    875.,
+                    22.,
+                    WHITE,
+                    "Arrows   Move / turn       H + arrows   Look / strafe       J / K   Descend / rise",
+                );
+                s.center(
+                    905.,
+                    22.,
+                    GOLD,
+                    "U / I   Previous / next room       Enter   Reset view       Esc   Mode Select",
+                );
+            } else {
+                s.laboratory(&g.within);
+            }
+        }
         Page::Battle => s.battle(data, g),
         Page::Continue | Page::GameOver => s.game_end(g),
         Page::Rankings => s.rankings(g),

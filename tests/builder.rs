@@ -73,6 +73,19 @@ fn verify(path: &Path, music: bool, locked: Option<bool>) -> Result<()> {
     for (key, name) in [("room", "lab_A_001"), ("jin", "jin"), ("soldier", "tk_standard1")] {
         assert_eq!(index["within"][key]["file"], format!("t5/within/{name}.glb"));
     }
+    let levels = index["within"]["stages"].as_array().unwrap();
+    let expected = [("lab_A", 6, 179), ("lab_B", 6, 211), ("egy_A", 7, 260), ("blu_A", 9, 278), ("blu_B", 9, 296)];
+    assert_eq!(levels.len(), expected.len());
+    for (stage, (code, count, enemies)) in levels.iter().zip(expected) {
+        let rooms = stage["rooms"].as_array().unwrap();
+        assert_eq!(rooms.len(), count);
+        assert_eq!(rooms.iter().map(|r| r["enemies"].as_u64().unwrap()).sum::<u64>(), enemies);
+        for (index, room) in rooms.iter().enumerate() {
+            assert_eq!(room["file"], format!("t5/within/{code}_{:03}.glb", index + 1));
+            assert_eq!(room["start"].as_array().unwrap().len(), 3);
+            assert_eq!(room["facing"].as_array().unwrap().len(), 2);
+        }
+    }
     assert_eq!(index["arcade"]["names"].as_array().unwrap().len(), 780);
     assert_eq!(index["arcade"]["ranks"].as_array().unwrap().len(), 26);
     assert_eq!(index["arcade"]["ranks"][0], "Beginner");
@@ -273,6 +286,8 @@ fn render_in_openkumite() -> Result<()> {
         ("pause", "202", "520,0,1,256"),
         ("exit_game", "18", "16"),
         ("within_entry", "834", "32,0,32,0,32,0,32,0,32,0,32,0,32,256"),
+        ("within_last_stage", "990", "32,0,32,0,32,0,32,0,32,0,32,0,32,64,0,256,0"),
+        ("within_side_room", "1110", "32,0,32,0,32,0,32,0,32,0,32,0,32,128,0,256,0,1,0"),
         ("within_door", "1103", lab),
         ("within_bend", "1347", lab),
         ("within_guards", "1425", lab),

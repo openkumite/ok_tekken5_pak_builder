@@ -30,12 +30,12 @@ pub const GAME: Game = Game {
     inputs: &[Input {
         id: pack::KIND,
         name: "Tekken 5",
-        about: "PlayStation 2, USA (SLUS-21059). Story Battle, Arcade, local fights, practice, motion gallery and the opening of Devil Within.",
+        about: "PlayStation 2, USA (SLUS-21059). Story Battle, Arcade, local fights, practice, motion gallery and the opening of Devil Within and its five stages to explore.",
         choose: "Choose the USA disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
         required: true,
         kind: InputKind::Image,
         types: &[],
-        bytes: 3_920_000_000,
+        bytes: 4_050_000_000,
         optional: &[
             Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES },
             Part { id: UNLOCKS, name: "Unlock all characters and arenas", bytes: 0 },
@@ -90,8 +90,8 @@ impl PakBuilder for Tekken5 {
         (job.log)("[t5] Preparing Story Battle endings");
         labels["endings"] = serde_json::to_value(ending::add(&disc, &files, job)?)?;
         job.go()?;
-        (job.log)("[t5] Preparing Devil Within Laboratory A");
-        let within = within::add(&disc, &files)?;
+        (job.log)("[t5] Converting all five Devil Within stages");
+        let within = within::add(&disc, &files, || job.go())?;
         combat::add(&disc, &files, locked, labels, within)?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
