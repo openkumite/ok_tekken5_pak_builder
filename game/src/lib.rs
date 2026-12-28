@@ -1,4 +1,5 @@
 //! A motion gallery and experimental local matches for the player's disc.
+mod book;
 mod fight;
 mod glb;
 mod moves;
@@ -9,6 +10,7 @@ use anyhow::{Context, Result, ensure};
 use fight::{Event, Fight, Mode};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
 use serde::Deserialize;
+use std::rc::Rc;
 
 const MODES: [Mode; 4] = [Mode::Solo, Mode::Versus, Mode::Practice, Mode::Arcade];
 const MENU: [&str; 5] = ["VS CPU", "VS PLAYER", "PRACTICE", "ARCADE", "MOTION GALLERY"];
@@ -25,6 +27,8 @@ struct Catalog {
     music: Vec<Song>,
     #[serde(skip)]
     roster: Vec<Person>,
+    #[serde(skip)]
+    combat: Rc<book::Combat>,
 }
 struct Person {
     name: String,
@@ -85,7 +89,14 @@ impl Catalog {
             );
             ensure!(c.clips.iter().any(|(n, _)| n == &c.stance), "Missing stance for {}", c.name);
         }
-        ensure!(data.roster.len() == moves::STYLES.len(), "Incomplete roster");
+        let bytes =
+            sdk::file("assets/t5/combat.t5").context("Rebuild the pak with the v0.2 builder for disc fight data")?;
+        let combat: book::Combat = postcard::from_bytes(&bytes)?;
+        ensure!(
+            data.roster.len() == 33 && combat.fighters.len() == 33 && combat.arenas.len() == 18,
+            "Incomplete combat data"
+        );
+        data.combat = Rc::new(combat);
         Ok(data)
     }
     fn items(&self, p: Pick) -> impl Iterator<Item = &Item> {
@@ -215,13 +226,18 @@ impl Session {
             let p = &mut self.picks[1];
             p.costume = (p.costume + 1) % data.roster[p.id].count;
         }
-        self.game = Some(Fight::new(mode, self.picks.map(|p| p.id)));
+        let mut fight = Fight::new(mode, self.picks.map(|p| p.id), data.combat.clone(), self.arena);
+        if mode == Mode::Arcade || (self.page == Page::Stage && mode != Mode::Practice) {
+            fight.phase = fight::Phase::Intro(0);
+        }
+        self.game = Some(fight);
         sdk::share_keyboard(mode == Mode::Versus);
         self.go(Page::Battle);
     }
     fn tick(&mut self, data: &Catalog, input: &Input) {
         if let Some(f) = self.game.as_mut() {
             let was = f.paused;
+            let list = f.list.is_some();
             let before = f.players.map(|p| p.hp);
             let event = f.tick(input);
             for (side, p) in f.players.iter().enumerate() {
@@ -230,7 +246,8 @@ impl Session {
                     sdk::rumble(side as u8, 0.35, 0.35);
                 }
             }
-            if was != f.paused {
+            if was != f.paused || list != f.list.is_some() {
+                sdk::touch_menu(f.paused);
                 sdk::duck(f.paused);
                 sdk::release_keys();
             }

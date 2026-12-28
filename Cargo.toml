@@ -3,7 +3,7 @@ members = ["game"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -41,6 +41,8 @@ path = "src/module.rs"
 crate-type = ["cdylib"]
 
 [dependencies]
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 anyhow.workspace = true
 ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["psx"] }

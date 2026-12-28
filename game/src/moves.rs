@@ -1,91 +1,189 @@
-//! A small sparring vocabulary, independent of the game's undecoded command tables.
-//! Clip numbers address bank A by slot, not by index in the deduplicated clip list.
-//! Estimate contact from the forward extension of the wrists and ankles.
-use crate::fight::Action;
+//! Pad notation is relative to the opponent. The nine direction mask bits
+//! run from down-back (2), through neutral (32), to up-forward (512).
+use crate::book::{Book, Link};
+use kumite_sdk::button::*;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Attack {
-    Jab,
-    Cross,
-    Kick,
-    Power,
-    Sweep,
+#[derive(Clone, Copy, Default)]
+pub struct Footwork {
+    state: u16,
+    frame: u16,
+    tap: (u16, u8),
+    history: [(u16, u16); 8],
 }
-
-pub const ATTACKS: [Attack; 5] = [Attack::Jab, Attack::Cross, Attack::Kick, Attack::Power, Attack::Sweep];
-
-pub struct Move {
-    pub startup: u16,
-    pub reach: f32,
-    pub recovery: u16,
-    pub damage: u8,
-}
-
-pub struct Style {
-    attacks: [u16; 5],
-    peaks: [u16; 5],
-    // Advance, retreat, guard, crouch, stagger, fall.
-    other: [u16; 6],
-}
-impl Style {
-    const fn new(attacks: [u16; 5], peaks: [u16; 5], other: [u16; 6]) -> Self {
-        Self { attacks, peaks, other }
+impl Footwork {
+    fn matches(&self, command: &crate::book::Sequence, buttons: u16, dir: u16) -> bool {
+        let l = command.input;
+        if buttons != l.buttons || (l.directions != 0 && l.directions & dir == 0) {
+            return false;
+        }
+        if command.prefix.is_empty() {
+            return true;
+        }
+        // The last direction and its button can arrive on different ticks.
+        // A quiet controller before the first input is neutral.
+        let skip = usize::from(self.history[0].0 == dir);
+        let mut time = 1;
+        if skip == 1 {
+            time += u32::from(self.history[0].1);
+        }
+        for (i, &want) in command.prefix.iter().rev().enumerate() {
+            let (got, held) = self.history[i + skip];
+            let initial = i + 1 == command.prefix.len();
+            if want & (if got == 0 && initial { 32 } else { got }) == 0 {
+                return false;
+            }
+            if !initial {
+                time += u32::from(held);
+            }
+        }
+        time <= u32::from(command.ticks)
     }
-    pub fn attack(&self, a: Attack) -> Move {
-        let (reach, recovery, damage) = match a {
-            Attack::Jab => (1.23, 14, 8),
-            Attack::Cross => (1.33, 19, 12),
-            Attack::Kick => (1.53, 23, 15),
-            Attack::Power => (1.48, 29, 19),
-            Attack::Sweep => (1.42, 27, 13),
-        };
-        Move { startup: self.peaks[a as usize], reach, recovery, damage }
+    pub fn grab(&self, b: &Book, buttons: u16, dir: u16) -> Option<usize> {
+        b.throws.iter().position(|t| self.matches(&t.command, buttons, dir))
     }
-    pub fn slot(&self, action: Action) -> Option<u16> {
-        Some(match action {
-            Action::Idle => return None,
-            Action::Attack(a) => self.attacks[a as usize],
-            Action::Step(forward) => self.other[usize::from(!forward)],
-            Action::Block(low) => self.other[2 + usize::from(low)],
-            Action::Hit => self.other[4],
-            Action::Down => self.other[5],
-        })
+    pub fn button(&self, b: &Book, buttons: u16, dir: u16) -> Option<Link> {
+        if let Some(command) = b.techniques.iter().find(|t| self.matches(t, buttons, dir)) {
+            return Some(command.input);
+        }
+        let state = b.states.get(&self.state)?;
+        find(&state.attacks, buttons, dir, self.frame.saturating_add(1))
+    }
+    pub fn step(&mut self, b: &Book, dir: u16, press: bool) {
+        if self.history[0].0 == dir {
+            self.history[0].1 = self.history[0].1.saturating_add(1)
+        } else {
+            self.history.rotate_right(1);
+            self.history[0] = (dir, 1);
+        }
+        let mut dash = None;
+        self.tap.1 = self.tap.1.saturating_sub(1);
+        if press && matches!(dir, 16 | 64) {
+            if self.tap.0 == dir && self.tap.1 > 0 {
+                dash = Some(if dir == 64 { 0x8001 } else { 0x8002 });
+                self.tap = (0, 0);
+            } else {
+                self.tap = (dir, 13)
+            }
+        }
+        self.frame = self.frame.saturating_add(1);
+        let Some(s) = b.states.get(&self.state).or_else(|| b.states.get(&b.base)) else { return };
+        let next = s.next.iter().find(|l| {
+            (l.first..=l.last).contains(&self.frame)
+                && (l.directions < 128 && l.directions & dir != 0 || Some(l.directions) == dash)
+        });
+        if let Some(l) = next {
+            self.state = l.to;
+            self.frame = 0;
+        } else if self.frame >= s.end {
+            self.state = s.rest;
+            self.frame = 0;
+        }
     }
 }
 
-#[rustfmt::skip]
-pub const STYLES: [Style;33] = [
-    Style::new([103, 227, 208, 291, 139], [9, 13, 15, 14, 15], [27, 23, 20, 33, 112, 4]), // Paul Phoenix
-    Style::new([305, 141, 166, 167, 250], [12, 12, 19, 15, 23], [26, 21, 18, 33, 329, 0]), // Marshall Law
-    Style::new([98, 111, 144, 145, 167], [9, 12, 18, 15, 20], [27, 24, 20, 33, 76, 0]), // Lei Wulong
-    Style::new([224, 134, 104, 161, 107], [10, 10, 13, 14, 15], [18, 15, 13, 24, 192, 1]), // King
-    Style::new([130, 123, 78, 139, 159], [9, 15, 8, 13, 15], [50, 46, 26, 56, 138, 0]), // Yoshimitsu
-    Style::new([151, 152, 136, 388, 275], [9, 12, 16, 14, 19], [37, 33, 29, 43, 316, 3]), // Nina Williams
-    Style::new([262, 113, 118, 158, 247], [9, 11, 17, 14, 16], [30, 26, 21, 37, 379, 3]), // Hwoarang
-    Style::new([122, 123, 172, 115, 153], [7, 10, 13, 14, 15], [40, 35, 27, 25, 86, 10]), // Ling Xiaoyu
-    Style::new([108, 110, 114, 115, 149], [9, 11, 19, 14, 23], [65, 63, 27, 131, 354, 18]), // Christie Monteiro
-    Style::new([102, 104, 108, 109, 246], [9, 11, 19, 14, 16], [59, 57, 21, 155, 142, 18]), // Eddy Gordo
-    Style::new([330, 357, 148, 77, 174], [9, 13, 15, 14, 18], [23, 20, 17, 29, 388, 2]), // Jin Kazama
-    Style::new([101, 102, 62, 113, 137], [11, 11, 8, 18, 19], [35, 31, 27, 41, 145, 9]), // Julia Chang
-    Style::new([167, 195, 44, 59, 127], [7, 16, 8, 10, 22], [17, 12, 8, 24, 276, 316]), // Kuma
-    Style::new([167, 195, 44, 59, 127], [7, 16, 8, 10, 22], [17, 12, 8, 24, 276, 316]), // Panda
-    Style::new([96, 170, 115, 229, 222], [7, 12, 15, 14, 18], [33, 29, 20, 39, 122, 4]), // Bryan Fury
-    Style::new([99, 323, 151, 121, 192], [9, 13, 17, 15, 15], [24, 21, 17, 30, 133, 2]), // Heihachi Mishima
-    Style::new([157, 156, 160, 87, 98], [13, 11, 17, 15, 15], [22, 18, 15, 28, 246, 3]), // Kazuya Mishima
-    Style::new([174, 89, 214, 206, 118], [12, 12, 13, 16, 17], [26, 23, 19, 33, 228, 0]), // Lee Chaolan
-    Style::new([220, 9, 53, 52, 381], [8, 13, 12, 12, 18], [65, 61, 58, 97, 262, 52]), // Steve Fox
-    Style::new([219, 128, 211, 130, 133], [8, 12, 16, 13, 15], [33, 29, 26, 24, 354, 20]), // Craig Marduk
-    Style::new([157, 156, 160, 87, 98], [13, 11, 17, 15, 15], [22, 18, 15, 28, 246, 3]), // Mokujin
-    Style::new([170, 185, 53, 137, 133], [15, 15, 8, 15, 17], [23, 19, 16, 29, 300, 4]), // Jack-5
-    Style::new([89, 221, 97, 96, 213], [10, 13, 9, 14, 18], [30, 27, 25, 36, 209, 0]), // Roger Jr.
-    Style::new([114, 115, 140, 229, 175], [9, 12, 13, 10, 22], [36, 32, 28, 42, 202, 0]), // Anna Williams
-    Style::new([99, 221, 187, 135, 195], [7, 13, 13, 15, 17], [29, 25, 22, 35, 167, 1]), // Wang Jinrei
-    Style::new([274, 276, 59, 156, 146], [10, 13, 8, 13, 19], [26, 21, 15, 13, 108, 1]), // Ganryu
-    Style::new([99, 256, 102, 308, 154], [9, 13, 14, 14, 17], [34, 30, 27, 40, 258, 0]), // Asuka Kazama
-    Style::new([148, 158, 153, 267, 196], [7, 12, 14, 15, 20], [79, 76, 64, 85, 308, 48]), // Bruce Irvin
-    Style::new([96, 233, 165, 121, 163], [9, 13, 15, 15, 11], [24, 21, 18, 30, 253, 1]), // Baek Doo San
-    Style::new([89, 328, 55, 388, 196], [9, 13, 8, 14, 20], [26, 23, 19, 32, 219, 3]), // Devil Jin
-    Style::new([126, 315, 200, 185, 168], [8, 13, 15, 14, 17], [32, 22, 18, 44, 84, 3]), // Raven
-    Style::new([105, 324, 71, 314, 268], [9, 13, 8, 14, 18], [41, 25, 21, 48, 145, 16]), // Feng Wei
-    Style::new([80, 114, 125, 141, 142], [9, 12, 15, 17, 15], [19, 15, 10, 8, 151, 200]), // Jinpachi Mishima
-];
+pub fn direction(pad: u16, side: usize) -> u16 {
+    let axis = |a, b| i32::from(pad & a != 0) - i32::from(pad & b != 0);
+    let f = if side == 0 { axis(RIGHT, LEFT) } else { axis(LEFT, RIGHT) };
+    1 << (5 + f + 3 * axis(UP, DOWN))
+}
+pub fn find(links: &[Link], buttons: u16, direction: u16, frame: u16) -> Option<Link> {
+    links.iter().copied().find(|l| {
+        l.buttons == buttons
+            && (l.directions == 0 || l.directions & direction != 0)
+            && (l.first..=l.last).contains(&frame)
+    })
+}
+pub fn opener(b: &Book, buttons: u16, dir: u16) -> Option<Link> {
+    find(&b.openers, buttons, dir, 1)
+        .or_else(|| find(&b.openers, buttons, 32, 1))
+        .or_else(|| find(&b.openers, 1 << (buttons.trailing_zeros().min(3)), 32, 1))
+}
+pub fn describe(pad: u16) -> String {
+    let mut s = match direction(pad, 0) {
+        2 => "db",
+        4 => "d",
+        8 => "df",
+        16 => "b",
+        64 => "f",
+        128 => "ub",
+        256 => "u",
+        512 => "uf",
+        _ => "",
+    }
+    .to_string();
+    for (i, bit) in ATTACKS.iter().enumerate() {
+        if pad & bit != 0 {
+            if !s.is_empty() {
+                s.push('+')
+            }
+            s.push(char::from(b'1' + i as u8));
+        }
+    }
+    s
+}
+
+pub fn notation(c: &crate::book::Command) -> String {
+    let mut before = 0;
+    let mut keys = vec![];
+    for &(pad, _) in &c.pads {
+        if pad & !before != 0 {
+            keys.push(describe(pad))
+        }
+        before = pad;
+    }
+    keys.join("  ")
+}
+
+// Only mark a string as mapped if every button edge resolves in order,
+// including its activation window. This does not predict damage or hits.
+pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
+    let mut previous = 0;
+    let mut active = None;
+    let mut steps = Footwork::default();
+    let mut found = false;
+    let mut frame = 0;
+    let mut pending: Option<Link> = None;
+    for &(pad, n) in &c.pads {
+        for _ in 0..n {
+            let press = pad & !previous;
+            let edge = press & 15;
+            previous = pad;
+            frame += 1;
+            if let Some(id) = active {
+                let m = &b.strikes[&id];
+                if let Some(l) = pending
+                    && frame > l.switch.max(m.first)
+                {
+                    active = Some(l.to);
+                    frame = 0;
+                    pending = None;
+                } else if frame >= m.end {
+                    active = None;
+                }
+            }
+            if edge == 0 {
+                if active.is_none() {
+                    steps.step(b, direction(pad, 0), press & (RIGHT | LEFT) != 0);
+                }
+                continue;
+            }
+            found = true;
+            let dir = direction(pad, 0);
+            if let Some(id) = active {
+                let Some(l) = find(&b.strikes[&id].links, pad & 15, dir, frame) else { return "Partial input support" };
+                pending = Some(l);
+            } else {
+                if steps.grab(b, pad & 15, dir).is_some() {
+                    return "Front throw input";
+                }
+                let Some(l) = steps.button(b, pad & 15, dir).or_else(|| find(&b.openers, pad & 15, dir, 1)) else {
+                    return "Partial input support";
+                };
+                active = Some(l.to);
+                steps = Footwork::default();
+                frame = 0;
+            }
+        }
+    }
+    if found { "Button sequence mapped" } else { "Directional inputs only" }
+}

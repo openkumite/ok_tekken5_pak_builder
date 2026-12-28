@@ -11,7 +11,10 @@ crate-type = ["cdylib", "rlib"]
 doctest = false
 
 [dependencies]
+ok_tekken5_converter = { git = "https://github.com/openkumite/ok_tekken5_converter", branch = "main", default-features = false }
+postcard = { version = "1", default-features = false, features = ["alloc"] }
 anyhow.workspace = true
+bytemuck = "1"
 glam = { version = "=0.34.3", features = ["libm", "scalar-math"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 kumite_assets = { git = "https://github.com/openkumite/openkumite", branch = "main" }
@@ -24,4 +27,3 @@ workspace = true
 
 [dev-dependencies]
 kumite_pak = { git = "https://github.com/openkumite/openkumite", branch = "main" }
-postcard = { version = "1", default-features = false, features = ["alloc"] }

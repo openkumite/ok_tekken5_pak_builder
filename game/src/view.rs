@@ -2,22 +2,75 @@
 //! Fighter vertices have up to four joint influences. Crowd members each
 //! have their own skeleton, and share geometry in the original GLB.
 use crate::{Catalog, Page, Session, fight::Action, glb};
+use crate::{book::Book, fight::Phase};
 use anyhow::{Context, Result, anyhow, ensure};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Mat4, Quat, Vec2, Vec3};
 use kumite_assets::console::formats::gltf_model::{self as model, ModelData, Track};
 use kumite_sdk::{
     self as sdk,
     scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex},
 };
+use ok_tekken5_converter::{helpers, math, motion, skeleton};
 
 fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
 }
 
+// Keep the impact materials outside the four model slots.
+const IMPACT: u32 = 4 * 4096;
+fn sparks(scene: &mut Scene, hit: crate::fight::Impact) {
+    let age = f32::from(hit.age);
+    let radius = if hit.blocked { 0.34 } else { 0.24 + 0.09 * age.min(5.) };
+    let normal = (Vec3::from(scene.eye) - Vec3::from(scene.target)).normalize();
+    let right = Vec3::Y.cross(normal).normalize();
+    let up = normal.cross(right);
+    // Put the effect just in front of the contact, clear of the fist.
+    let center = Vec3::new(hit.point.x, hit.height, hit.point.y) + normal * 0.32;
+    let alpha = 1. - (age / 15.).powi(2);
+    let color = if hit.blocked { [0.77, 0.91, 1., alpha] } else { [1.2, 1.07, 0.88, alpha] };
+    let v = |x: f32, y: f32| Vertex {
+        pos: (center + (right * x + up * y) * radius).into(),
+        uv: [0.5 + 0.499 * x, 0.5 - 0.499 * y],
+        color,
+        ..Default::default()
+    };
+    let [a, b, c, d] = [v(-1., -1.), v(1., -1.), v(1., 1.), v(-1., 1.)];
+    let texture = IMPACT + if hit.blocked { 17 } else { 0 } + u32::from(hit.age.min(15));
+    scene.sparks = Some((texture, bytemuck::cast_slice(&[a, b, c, a, c, d]).to_vec()));
+}
+
 pub fn portraits(data: &Catalog) -> Result<()> {
-    for (id, file) in [(crate::ui::TITLE, "t5/textures/0072_10.png"), (crate::ui::BACK, "t5/textures/0073_26.png")] {
+    for slot in 0..=32 {
+        let file = format!("t5/textures/0017_{slot:02}.png");
+        let img = image::load_from_memory_with_format(&read(&file)?, image::ImageFormat::Png)?.into_rgba8();
+        ensure!(
+            scene::material(IMPACT + slot, [img.width(), img.height()], Filter::Smooth, &img),
+            "Cannot load {file}"
+        );
+    }
+    for (id, file) in [
+        (crate::ui::EDDY, "t5/textures/0075_45.png"),
+        (crate::ui::PANDA, "t5/textures/0075_46.png"),
+        (crate::ui::TITLE, "t5/textures/0072_10.png"),
+        (crate::ui::BACK, "t5/textures/0073_26.png"),
+    ] {
         let img = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
         ensure!(sdk::texture(id, [img.width(), img.height()], true, &img), "Cannot load {file}");
+    }
+    for (bank, base, slots) in [
+        (17, crate::ui::LEVEL - 113, 113..116),
+        (1231, crate::ui::HUD, 0..55),
+        (1230, crate::ui::ROUND, 0..65),
+        (81, crate::ui::SELECT, 1..128),
+        (1232, crate::ui::PAUSE, 0..1),
+        (1233, crate::ui::LIST, 0..1),
+        (73, crate::ui::MODE, 3..4),
+    ] {
+        for slot in slots {
+            let file = format!("t5/textures/{bank:04}_{slot:02}.png");
+            let img = image::load_from_memory_with_format(&read(&file)?, image::ImageFormat::Png)?.into_rgba8();
+            ensure!(sdk::texture(base + slot, [img.width(), img.height()], true, &img), "Cannot load {file}");
+        }
     }
     for (i, person) in data.roster.iter().enumerate() {
         if let Some(file) = &data.fighters[person.first].portrait {
@@ -40,7 +93,22 @@ struct Part {
     film: bool,
 }
 
+struct Shared {
+    slot: u16,
+    frames: Vec<motion::Frame>,
+    rig: Vec<skeleton::Bone>,
+    scale: f32,
+}
+
+struct Blend {
+    slot: u16,
+    from: Vec<model::Node>,
+    current: Vec<model::Node>,
+}
+
 struct Model {
+    shared: Option<Shared>,
+    blend: Option<Blend>,
     file: String,
     data: ModelData,
     parts: Vec<Part>,
@@ -84,7 +152,15 @@ impl Model {
         let actor = slot != 0;
         ensure!(!data.prims.is_empty() && data.prims.len() < 4096 && data.images.len() < 4096, "Invalid model {file}");
         let base = slot as u32 * 4096;
-        let mut this = Self { file: file.into(), data, parts: vec![], materials: vec![], skins: vec![] };
+        let mut this = Self {
+            shared: None,
+            blend: None,
+            file: file.into(),
+            data,
+            parts: vec![],
+            materials: vec![],
+            skins: vec![],
+        };
         let m = &mut this.data;
         let mut looks = vec![None; m.images.len()];
         for mat in &info.materials {
@@ -200,7 +276,83 @@ impl Model {
         let clip = m.clips.get(name).with_context(|| format!("Missing {name} in {}", self.file))?;
         let time = frame as f32 / 60.;
         let t = if looped && clip.duration > 0. { time % clip.duration } else { time.min(clip.duration) };
-        let mut bones = model::pose(m, Some(clip), t, false);
+        self.place(model::pose(m, Some(clip), t, false), pos, facing)
+    }
+    // The common motions have no copies in the costume GLBs. Decode one
+    // clip on demand, then apply its local rotations to this fighter's rig.
+    fn battle(
+        &mut self,
+        book: &Book,
+        common: &[u8],
+        slot: u16,
+        frame: u16,
+        looped: bool,
+        victim: Option<&[motion::Frame]>,
+    ) -> Result<Vec<Mat4>> {
+        let mut nodes = self.data.nodes.clone();
+        if slot & 0x8000 != 0 || victim.is_some() {
+            if self.shared.as_ref().is_none_or(|c| c.slot != slot) {
+                let bank = motion::Bank::parse(common)?;
+                let frames = if victim.is_some() {
+                    vec![]
+                } else {
+                    let offset = bank.offsets.get((slot & 0x7fff) as usize).context("unknown common motion")?;
+                    bank.decode(*offset)?
+                };
+                self.shared = Some(Shared {
+                    slot,
+                    frames,
+                    rig: skeleton::parse(&book.skeleton)?,
+                    scale: skeleton::scale(&book.skeleton)?,
+                });
+            }
+            let c = self.shared.as_ref().context("missing shared clip")?;
+            let frames = victim.unwrap_or(&c.frames);
+            let count = frames.len();
+            let i = if looped { usize::from(frame) % count } else { usize::from(frame).min(count - 1) };
+            let (place, mut rot) = motion::pose(&frames[i], c.scale);
+            rot.extend(helpers::turns_for(&c.rig, &rot, &book.helpers));
+            for (j, r) in rot {
+                if let Some(&k) = self.data.joints.get(j) {
+                    nodes[k].r = Quat::from_array(math::quat(r)).normalize();
+                }
+            }
+            nodes[self.data.joints[0]].t = place.into();
+        } else {
+            let name = format!("a_{slot:04}");
+            let c = self.data.clips.get(&name).with_context(|| format!("Missing {name} in {}", self.file))?;
+            let t = f32::from(frame) / 60.;
+            let t = if looped && c.duration > 0. { t % c.duration } else { t.min(c.duration) };
+            for ch in &c.channels {
+                let (a, b, f) = model::sample_index(&ch.times, t);
+                let n = &mut nodes[ch.node];
+                match &ch.track {
+                    Track::T(v) => n.t = v[a].lerp(v[b], f),
+                    Track::R(v) => n.r = v[a].slerp(v[b], f),
+                    Track::S(v) => n.s = v[a].lerp(v[b], f),
+                }
+            }
+        }
+        // Blend joint-local poses before skinning so a switch never shortens
+        // a limb. During hit stop, repeated draws use the same source pose.
+        let history = self.blend.get_or_insert_with(|| Blend { slot, from: vec![], current: vec![] });
+        if history.slot != slot {
+            history.from = std::mem::take(&mut history.current);
+            history.slot = slot;
+        }
+        if frame < 4 {
+            let t = (frame + 1) as f32 * 0.2;
+            for (n, prev) in nodes.iter_mut().zip(&history.from) {
+                n.r = prev.r.slerp(n.r, t);
+                n.t = prev.t.lerp(n.t, t);
+            }
+        }
+        history.current = nodes;
+        let globals = model::rest_globals(&history.current);
+        Ok(self.data.joints.iter().zip(&self.data.inverse_bind).map(|(&j, ib)| globals[j] * *ib).collect())
+    }
+    fn place(&self, mut bones: Vec<Mat4>, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
+        let m = &self.data;
         // Remove root travel in the fight plane. Simulation controls spacing.
         let hip = (*bones.first().context("missing hips")? * m.inverse_bind[0].inverse()).w_axis;
         let place = Mat4::from_translation(Vec3::new(pos.x, 0., pos.y))
@@ -305,32 +457,77 @@ impl View {
         self.model(0, &data.stages[g.arena].file)?.stage(&mut s)?;
         let mut points = [[0.; 3]; 2];
         if let Some(f) = &g.game {
-            let axis = f.axis();
+            let axis = f.pair.map_or_else(|| f.axis(), |p| if p.attacker == 0 { p.axis } else { -p.axis });
             let [a, b] = f.players.map(|p| p.pos);
-            let mid = (a + b) * 0.5;
+            let mut mid = (a + b) * 0.5;
             let distance = a.distance(b);
-            let d = ((distance + 2.2) / (aspect * 0.59)).max(4.35 + 0.18 * distance);
-            let eye = mid + axis.perp() * d;
-            s.eye = [eye.x, 1.23 + 0.11 * (d - 4.35), eye.y];
-            s.target = [mid.x, 1.06, mid.y];
+            let mut d = ((distance + 2.2) / (aspect * 0.59)).max(4.27 + 0.18 * distance);
+            let mut yaw = 0.;
+            let mut height = 1.04;
+            let entrance = f.entrance();
+            if let Some((i, frame)) = entrance {
+                let t = f32::from(frame) / 120.;
+                mid = f.players[i].pos;
+                d = 3.68 - 1.35 * t;
+                yaw = (0.88 + 0.65 * t) * if i == 0 { -1. } else { 1. };
+                height = 1.04 + 0.29 * t;
+            }
+            if let Phase::Result(n) = f.phase
+                && f.finished()
+                && let Some(i) = f.winner()
+            {
+                let t = (f32::from(n.saturating_sub(30)) / 55.).min(1.);
+                let fade = t * t * (3. - 2. * t);
+                mid = mid.lerp(f.players[i].pos, fade);
+                d += (3.45 - d) * fade;
+                yaw = fade * if i == 0 { -1.15 } else { 1.15 };
+                height += fade * 0.14;
+            }
+            let shake = f
+                .impact
+                .filter(|h| !h.blocked && h.age < 7)
+                .map_or(0., |h| 0.035 * (h.age as f32 * 2.1).sin() * (1. - h.age as f32 / 7.));
+            let eye = mid + Vec2::from_angle(yaw).rotate(axis.perp()) * d;
+            s.eye = [eye.x, 1.23 + 0.11 * (d - 4.35) + shake, eye.y];
+            s.target = [mid.x, height + shake, mid.y];
             for (i, p) in f.players.iter().enumerate() {
+                if entrance.is_some_and(|(side, _)| side != i) {
+                    continue;
+                }
                 let c = data.model(g.picks[i]);
-                let slot = p.style().slot(p.action);
-                let clip = slot.map_or_else(|| c.stance.clone(), |n| format!("a_{n:04}"));
-                let frame = u32::from(p.frame);
+                let book = f.book(i);
                 let looped = matches!(p.action, Action::Idle | Action::Step(_) | Action::Block(_));
-                let facing = p.facing(if i == 0 { axis } else { -axis });
+                let mut facing = p.facing(if i == 0 { axis } else { -axis });
+                let (mut slot, frame) = entrance.map_or((p.slot(book), p.frame), |(_, frame)| (book.intro, frame));
+                let mut victim = None;
+                if let Some(pair) = f.pair {
+                    let t = &f.book(pair.attacker).throws[pair.hand];
+                    facing = pair.axis;
+                    if i == pair.attacker {
+                        slot = t.attacker;
+                    } else {
+                        victim = Some(t.victim.as_slice());
+                        slot = 0xffff;
+                    }
+                }
                 let fighter = self.model(i + 1, &c.file)?;
-                let bones = fighter.pose(&clip, frame, looped, p.pos, facing)?;
+                let bones = fighter.battle(
+                    book,
+                    &data.combat.common,
+                    slot,
+                    frame,
+                    looped && f.pair.is_none() && entrance.is_none(),
+                    victim,
+                )?;
+                let bones = fighter.place(bones, p.pos, facing)?;
                 fighter.animate(&mut s, &bones, &[])?;
                 points[i] = [p.pos.x, 0., p.pos.y];
             }
             if let Some(h) = f.impact {
-                let color = if h.blocked { [0.3, 0.6, 1.] } else { [1.6, 0.68, 0.15] };
-                s.flash = Some((
-                    [h.point.x, if h.low { 0.46 } else { 1.28 }, h.point.y],
-                    color.map(|c| c * (1. - f32::from(h.age) / 15.)),
-                ));
+                sparks(&mut s, h);
+                s.flash_radius = 0.55;
+                let color = if h.blocked { [0.3, 0.6, 1.] } else { [1.6, 0.55, 0.15] };
+                s.flash = Some(([h.point.x, h.height, h.point.y], color.map(|c| c * (1. - f32::from(h.age) / 15.))));
             }
         } else if g.page == Page::Gallery {
             let c = data.model(g.picks[0]);

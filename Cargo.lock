@@ -759,13 +759,15 @@ dependencies = [
 
 [[package]]
 name = "ok_tekken5_pak_builder"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "kumite_pak",
  "ok_converter_common",
  "ok_pak_common",
  "ok_tekken5_converter",
+ "postcard",
+ "serde",
  "serde_json",
  "tempfile",
 ]
@@ -1007,14 +1009,16 @@ dependencies = [
 
 [[package]]
 name = "tekken5_pak"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "glam",
  "image",
  "kumite_assets",
  "kumite_pak",
  "kumite_sdk",
+ "ok_tekken5_converter",
  "postcard",
  "serde",
  "serde_json",

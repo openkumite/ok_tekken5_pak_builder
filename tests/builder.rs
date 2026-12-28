@@ -26,7 +26,7 @@ fn build(id: &str, path: Option<&Path>, dest: &Path, stop: bool, skip: &[&str]) 
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
     let [disc] = game.inputs else { panic!("expected one image") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 1, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("t5", 2, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music"]);
     let wasm = Tekken5.logic();
@@ -67,9 +67,11 @@ fn verify(path: &Path, music: bool) -> Result<()> {
     assert_eq!(pak.manifest().id, GAME.id);
     assert_eq!(pak.manifest().version, GAME.version);
     assert_eq!(pak.manifest().data, GAME.data);
-    assert_eq!(pak.logic()?, Tekken5.logic());
+    assert!(pak.logic()? == Tekken5.logic(), "the pak was built with different game logic");
     let index: Value = serde_json::from_slice(&pak.read("assets/manifest.json")?)?;
     assert_eq!(index["pack"], GAME.id);
+    assert_eq!(index["combat"]["version"], 1);
+    assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
     for (key, count) in [
@@ -103,6 +105,10 @@ fn verify(path: &Path, music: bool) -> Result<()> {
     }
     collect(&index, &mut paths);
     for path in &paths {
+        if path == "assets/t5/combat.t5" {
+            assert!(pak.size(path).is_some());
+            continue;
+        }
         let magic = match path.rsplit('.').next().unwrap() {
             "glb" => b"glTF",
             "png" => b"\x89PNG",
@@ -153,6 +159,10 @@ fn render_in_openkumite() -> Result<()> {
         ("battle", "137", "8,0,1"),
         ("pause", "202", "8,0,1,256"),
         ("gallery", "200", "16,256,0,256"),
+        ("intro", "451", "256,0,256,0,256,0,256"),
+        ("practice_combo", "991", "32,0,32,0,256,0,256,0,256,0,256,0,256,0,8,0,256"),
+        ("list", "860", "32,0,32,0,256,0,256,0,256,0,256,0,256,0,8"),
+        ("throw", "809", "32,0,32,0,256,0,256,0,256,0,256,128,10"),
     ] {
         let file = tmp.path().join(format!("{screen}.png"));
         let result = std::process::Command::new(&engine)

@@ -1,4 +1,7 @@
 //! The CLI and OpenKumite's installable module share one disc-to-pak pipeline.
+#[path = "../game/src/book.rs"]
+mod book;
+mod combat;
 mod effects;
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
@@ -11,12 +14,12 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Tekken 5",
     version: env!("CARGO_PKG_VERSION"),
-    data: 1,
+    data: 2,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
         name: "Tekken 5",
-        about: "PlayStation 2, USA (SLUS-21059). Motion gallery and experimental local fights.",
+        about: "PlayStation 2, USA (SLUS-21059). Local fights, practice command lists and motion gallery.",
         choose: "Choose the USA disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
         required: true,
         kind: InputKind::Image,
@@ -57,7 +60,11 @@ impl PakBuilder for Tekken5 {
         (job.log)("[t5] Converting the USA disc");
         pack::convert(&job.ctx(&dest), disc.data()?, &skip)?;
         (job.log)("[t5] Decoding battle voices and sound effects");
-        effects::add(&Disc::open(disc.data()?)?, &files)?;
+        let disc = Disc::open(disc.data()?)?;
+        effects::add(&disc, &files)?;
+        job.go()?;
+        (job.log)("[t5] Reading fighter commands, attack frames and arena walls");
+        combat::add(&disc, &files)?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;
