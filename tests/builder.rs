@@ -26,9 +26,9 @@ fn build(id: &str, path: Option<&Path>, dest: &Path, stop: bool, skip: &[&str]) 
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
     let [disc] = game.inputs else { panic!("expected one image") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 3, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("t5", 4, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
-    assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music"]);
+    assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "unlocks"]);
     let wasm = Tekken5.logic();
     assert!(wasm.starts_with(b"\0asm"));
     for export in ["kumite_api", "kumite_start", "kumite_tick", "kumite_draw"] {
@@ -61,7 +61,7 @@ fn failure_and_cancellation_are_atomic() -> Result<()> {
     Ok(())
 }
 
-fn verify(path: &Path, music: bool) -> Result<()> {
+fn verify(path: &Path, music: bool, locked: Option<bool>) -> Result<()> {
     let mut pak = Pak::open(BufReader::new(File::open(path)?))?;
     pak.verify()?;
     assert_eq!(pak.manifest().id, GAME.id);
@@ -70,7 +70,11 @@ fn verify(path: &Path, music: bool) -> Result<()> {
     assert!(pak.logic()? == Tekken5.logic(), "the pak was built with different game logic");
     let index: Value = serde_json::from_slice(&pak.read("assets/manifest.json")?)?;
     assert_eq!(index["pack"], GAME.id);
-    assert_eq!(index["combat"]["version"], 2);
+    assert!(index["locked"].is_boolean());
+    if let Some(locked) = locked {
+        assert_eq!(index["locked"], locked);
+    }
+    assert_eq!(index["combat"]["version"], 5);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
@@ -79,10 +83,18 @@ fn verify(path: &Path, music: bool) -> Result<()> {
         ("fighters", 80),
         ("items", 693),
         ("pictures", 123),
-        ("effects", 105),
+        ("effects", 170),
         ("music", if music { 42 } else { 0 }),
     ] {
         assert_eq!(index[key].as_array().unwrap().len(), count, "{key}");
+    }
+    for slot in ["03", "05", "06", "08", "select"] {
+        let file = format!("assets/t5/effects/33_{slot}.flac");
+        let info = pak.read_part(&file, 18, 4)?;
+        let format = u32::from_be_bytes(info.try_into().unwrap());
+        // FLAC STREAMINFO includes a 20-bit rate and channel count minus one.
+        assert_eq!(format >> 12, 48000);
+        assert_eq!((format >> 9) & 7, 1);
     }
     let mut paths = HashSet::new();
     fn collect(v: &Value, paths: &mut HashSet<String>) {
@@ -127,9 +139,9 @@ fn optional_disc_builds() -> Result<()> {
     let Some(disc) = std::env::var_os("T5_DISC") else { return Ok(()) };
     let tmp = tempfile::tempdir()?;
     let out = tmp.path().join("t5.pak");
-    for skip in [&["music"][..], &[]] {
+    for skip in [&["music", "unlocks"][..], &[]] {
         build(GAME.id, Some(Path::new(&disc)), &out, false, skip)?;
-        verify(&out, skip.is_empty())?;
+        verify(&out, !skip.contains(&"music"), Some(skip.contains(&"unlocks")))?;
         // Release the temporary pak before staging the next disc conversion.
         fs::remove_file(&out)?;
     }
@@ -141,7 +153,7 @@ fn local_pak() -> Result<()> {
     if let Some(path) = std::env::var_os("OK_T5_PAK") {
         let pak = Pak::open(BufReader::new(File::open(&path)?))?;
         let music = pak.size("assets/t5/music/30.flac").is_some();
-        verify(Path::new(&path), music)?;
+        verify(Path::new(&path), music, None)?;
     }
     Ok(())
 }
@@ -167,7 +179,7 @@ fn render_in_openkumite() -> Result<()> {
         ("battle", "137", "520,0,1"),
         ("pause", "202", "520,0,1,256"),
         ("gallery", "320", "16,0,16,256,0,256"),
-        ("intro", "297", "256,0,256,0,0,0,0"),
+        ("intro", "458", "256,0,256,0,0,0,0"),
         ("difficulty", "145", "16,256,32"),
         ("practice_stage", "1751", practice),
         ("practice_vs", "1836", practice),
@@ -185,6 +197,13 @@ fn render_in_openkumite() -> Result<()> {
         ("practice_axe", "2242", &format!("{practice},256,8,32,256,0")),
         ("practice_rise", "2291", &format!("{practice},256,8,32,256,0,0")),
         ("throw", "2068", &format!("{practice},128,10")),
+        ("stance", "2708", &format!("{practice},256,8,128,0,128,0,128,0,128,0,128,256,0")),
+        ("juggle", "3333", &format!("{practice},256,8,128,0,128,0,128,0,128,0,128,0,128,0,128,32,0,32,0,32,256,0")),
+        (
+            "ten_hit",
+            "3586",
+            &format!("{practice},256,8,128,0,128,0,128,0,128,0,128,0,128,0,128,0,128,0,128,32,256,0,0,0,0,0"),
+        ),
     ] {
         if screen == "menu" {
             // The engine deliberately disables writes during screenshot runs.

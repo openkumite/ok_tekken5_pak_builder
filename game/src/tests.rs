@@ -1,5 +1,5 @@
 use super::*;
-use crate::book::{Book, Combat, Command, Link, Strike, Wall};
+use crate::book::{Book, Combat, Command, Link, Recording, Strike, Wall};
 use crate::fight::{Action, LIFE, Phase, PracticeMode};
 use sdk::Call;
 use std::{fs::File, io::BufReader};
@@ -9,6 +9,9 @@ fn key(k: Key) -> Input {
 }
 fn pads(a: u16, b: u16) -> Input {
     Input { pads: [a, b, 0, 0], ..Default::default() }
+}
+fn mirror_pad(pad: u16) -> u16 {
+    (pad & !(button::LEFT | button::RIGHT)) | ((pad & button::LEFT) << 1) | ((pad & button::RIGHT) >> 1)
 }
 fn example() -> Rc<Combat> {
     let mut b = Book::default();
@@ -21,8 +24,16 @@ fn example() -> Rc<Combat> {
     b.strikes.get_mut(&1).unwrap().links.push(Link { buttons: 2, directions: 0, first: 1, last: 12, switch: 8, to: 2 });
     b.commands.push(Command {
         name: "Two strikes".into(),
-        distance: 1040,
-        pads: vec![(1, 1), (0, 4), (2, 1), (0, 34)],
+        notation: String::new(),
+        prerequisites: vec![],
+        drill: 1,
+        recordings: vec![Recording {
+            setup: 0,
+            timing: 0,
+            distance: 1040,
+            pads: vec![(1, 1), (0, 4), (2, 1), (0, 34)],
+            cues: vec![1, 0, 1, 0],
+        }],
     });
     Rc::new(Combat { fighters: vec![b], arenas: vec![vec![]], common: vec![] })
 }
@@ -33,6 +44,23 @@ fn close(mode: Mode) -> Fight {
     f.players[1].pos.x = 0.52;
     f
 }
+#[test]
+fn clean_hit_uses_the_close_record_only_in_range() {
+    for (gap, expected) in [(1.04, (12, 150)), (1.14, (8, 100))] {
+        let mut f = close(Mode::Practice);
+        f.players[1].pos.x = f.players[0].pos.x + gap;
+        let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        b.strikes.get_mut(&1).unwrap().clean =
+            Some(crate::book::CleanHit { distance: 1100, damage: 12, hit: Default::default() });
+        f.tick(&pads(1, 0));
+        for _ in 0..10 {
+            f.tick(&Input::default());
+        }
+        let p = f.players[0];
+        assert_eq!((p.last_damage, p.damage_percent), expected, "gap {gap}");
+    }
+}
+
 #[test]
 fn trade_and_guard() {
     let hit = |a, b| {
@@ -286,7 +314,16 @@ fn defensive_drill_waits_for_select_and_mirrors_input() {
     use button::*;
     let mut f = close(Mode::Practice);
     let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
-    b.commands.push(Command { name: "Step".into(), distance: 1600, pads: vec![(RIGHT, 4), (0, 6)] });
+    b.commands.push(Command {
+        name: "Step".into(),
+        notation: String::new(),
+        prerequisites: vec![],
+        drill: 2,
+        recordings: vec![
+            Recording { setup: 0, timing: 0, distance: 1600, pads: vec![(0, 10)], cues: vec![0] },
+            Recording { setup: 0, timing: 0, distance: 1600, pads: vec![(RIGHT, 4), (0, 6)], cues: vec![1, 0] },
+        ],
+    });
     f.drill.rows.push(1);
     for k in [Key::Start, Key::Left, Key::Button(3), Key::Down, Key::Button(2), Key::Up, Key::Button(3)] {
         f.tick(&key(k));
@@ -465,10 +502,13 @@ fn disc_roster_and_commands() -> Result<()> {
     let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let bank = ok_tekken5_converter::motion::Bank::parse(&data.common)?;
     assert_eq!(data.arenas.iter().filter(|a| !a.is_empty()).count(), 12);
+    let mut runs = 0;
+    let mut setups = 0;
+    let mut drills = 0;
     let mut mapped = 0;
     let mut total = 0;
     let mut connected = 0;
-    let mut front = 0;
+    let mut throw_inputs = 0;
     let mut directional = 0;
     let mut strikes = 0;
     let mut intros = 0;
@@ -529,7 +569,10 @@ fn disc_roster_and_commands() -> Result<()> {
             }
             assert!(m.first <= m.last && m.last < m.end);
             if m.first == 0 {
-                assert!(m.automatic.is_some());
+                assert!(m.automatic.is_some() || m.motion & 0x8000 == 0);
+            }
+            for p in &m.parries {
+                assert!(p.first <= p.last && b.strikes.contains_key(&p.to));
             }
             for l in &m.links {
                 assert!(b.strikes.contains_key(&l.to));
@@ -544,9 +587,18 @@ fn disc_roster_and_commands() -> Result<()> {
         intros += usize::from(b.intro != b.stand);
         for (row, c) in b.commands.iter().enumerate() {
             total += 1;
+            assert!(!c.notation.trim().is_empty());
+            assert!(c.prerequisites.iter().all(|&n| usize::from(n) < b.commands.len()));
+            setups += usize::from(!c.prerequisites.is_empty());
+            drills += usize::from(c.defensive().is_some());
+            for run in &c.recordings {
+                assert_eq!(run.cues.len(), run.pads.len());
+                assert!(!run.pads.is_empty());
+                runs += 1;
+            }
             match moves::status(b, c) {
                 "Button sequence mapped" => mapped += 1,
-                "Front throw input" => front += 1,
+                "Throw input" => throw_inputs += 1,
                 "Directional inputs only" => directional += 1,
                 _ => {}
             }
@@ -555,9 +607,10 @@ fn disc_roster_and_commands() -> Result<()> {
             demo.list = Some(row);
             demo.tick(&key(Key::Start));
             let mut hit = false;
-            let duration: usize = c.pads.iter().map(|&(_, n)| usize::from(n)).sum();
+            let duration: usize = c.demo().pads.iter().map(|&(_, n)| usize::from(n)).sum();
             for _ in 0..duration * 8 + 240 {
-                if demo.tick(&Input::default()) == Event::Hit {
+                let before = demo.totals[1];
+                if demo.tick(&Input::default()) == Event::Hit && demo.totals[1] > before {
                     hit = true;
                 }
                 if demo.playback.is_none() && demo.pair.is_none() && demo.players[0].action == Action::Idle {
@@ -570,15 +623,126 @@ fn disc_roster_and_commands() -> Result<()> {
         }
     }
     eprintln!(
-        "{strikes} strikes, {intros} intros, {total} commands, {mapped} mapped, {front} throw inputs, {directional} directional, {connected} with contact"
+        "{strikes} strikes, {intros} intros, {total} commands, {mapped} mapped, {throw_inputs} throw inputs, {directional} directional, {connected} with contact"
     );
     assert_eq!(total, 2971);
-    assert!(mapped >= 1800);
+    assert_eq!((setups, drills, runs), (469, 2687, 3252));
+    let jin = &data.fighters[10];
+    for command in &jin.commands[30..=33] {
+        assert_eq!(command.prerequisites, [29]);
+        assert!(command.notation.starts_with("During Mental Alertness (2)"));
+    }
+    assert_eq!(moves::status(jin, &jin.commands[55]), "Button sequence mapped");
+    assert!(mapped >= 2360);
+    assert!(throw_inputs >= 303);
+    assert!(connected >= 2531);
     assert!(strikes >= 3400);
     let b = &data.fighters[16];
+    // Kazuya against Jin. The two Rising Uppercut and Hell Lancer
+    // recordings approach through different directional states.
+    for (row, damage) in
+        [(21, 18), (25, 40), (26, 80), (27, 25), (32, 25), (34, 23), (36, 35), (39, 23), (41, 35), (42, 43)]
+    {
+        let mut preview = Fight::new(Mode::Practice, [16, 10], data.clone(), 5);
+        preview.paused = true;
+        preview.list = Some(row);
+        preview.tick(&key(Key::Start));
+        let mut hits = vec![];
+        let mut approach = false;
+        for _ in 0..360 {
+            let event = preview.tick(&Input::default());
+            if preview.list.is_some() {
+                break;
+            }
+            let p = preview.players[0];
+            approach |= matches!(p.action, Action::Approach(_));
+            if event == Event::Hit {
+                hits.push((p.last_damage, p.damage_percent));
+            }
+        }
+        let percent = if row == 42 { 150 } else { 100 };
+        assert_eq!(hits, [(damage, percent)], "Kazuya row {row}");
+        assert_eq!(preview.list, Some(row));
+        if row >= 34 {
+            assert!(approach, "Kazuya row {row} skipped the dash");
+        }
+
+        // Feed both live controllers independently of the demonstration
+        // code. Neutral guards the blockable strikes. Crouching avoids
+        // the highs. Both versions of Lightning Uppercut bypass guard.
+        let r = b.commands[row].demo();
+        for attacker in 0..2 {
+            for defender in [0, button::DOWN] {
+                let mut ids = [10, 10];
+                ids[attacker] = 16;
+                let mut live = Fight::new(Mode::Versus, ids, data.clone(), 0);
+                live.phase = Phase::Play;
+                let d = f32::from(r.distance) * 0.0005;
+                live.players[0].pos.x = -d;
+                live.players[1].pos.x = d;
+                let mut guarded = false;
+                for mask in r.pads.iter().flat_map(|&(p, len)| std::iter::repeat_n(p, usize::from(len))).take(80) {
+                    let input = if attacker == 0 { pads(mask, defender) } else { pads(defender, mirror_pad(mask)) };
+                    guarded |= live.tick(&input) == Event::Guard;
+                }
+                let unblockable = matches!(row, 25 | 26);
+                assert_eq!(guarded, !unblockable && defender == 0, "Kazuya row {row}, P{}", attacker + 1);
+                let expected = if unblockable || defender != 0 && matches!(row, 21 | 27 | 42) { damage } else { 0 };
+                assert_eq!(LIFE - live.players[1 - attacker].hp, expected, "Kazuya row {row}, P{}", attacker + 1);
+            }
+        }
+    }
+    // Releasing back during the charge cancels the extension. Holding
+    // through its final frame continues the wind-up without starting over.
+    let uppercut = &b.strikes[&437];
+    let charge = uppercut.charge.unwrap();
+    assert_eq!((charge.first, charge.last, charge.to), (5, 30, 438));
+    for release in [5, 15, 30, 31] {
+        let mut pending = None;
+        for t in 1..=31 {
+            moves::hold(uppercut, t, if t < release { 16 } else { 32 }, &mut pending);
+        }
+        assert_eq!(moves::transition(b, 437, 31, pending), (release == 31).then_some((438, 31)));
+    }
+    // Backdash + right punch has a special command inside 1.8 metres.
+    for (gap, expected) in [(1.79, 526), (1.81, 465)] {
+        let mut steps = moves::Footwork::default();
+        for d in [16, 32, 16] {
+            steps.step(b, d, d == 16, gap);
+        }
+        assert_eq!(steps.button(b, 2, 16).unwrap().to, expected);
+    }
+    // The spinning kick changes clips partway through the jump.
+    // Its next active frame continues from the shared takeoff.
+    assert_eq!(moves::status(b, &b.commands[29]), "Button sequence mapped");
+    assert_eq!(
+        moves::transition(b, 320, 26, b.strikes[&320].links.iter().copied().find(|l| l.to == 430)),
+        Some((430, 26))
+    );
+    // A brief neutral release appears during Gates of Hell on the disc.
+    // A prolonged pause must still break the directional sequence.
+    for gap in [0, 1, 9] {
+        let mut seq = moves::Footwork::default();
+        for (d, n) in [(4, 27), (8, 5), (4, 3), (32, gap), (4, 2), (8, 8)] {
+            for _ in 0..n {
+                seq.step(b, d, false, 2.);
+            }
+        }
+        assert_eq!(seq.grab(b, 3, 8).is_some(), gap <= 1);
+    }
+    let mut gates = Fight::new(Mode::Practice, [16, 10], data.clone(), 5);
+    gates.list = Some(64);
+    gates.tick(&key(Key::Start));
+    let mut hits = vec![];
+    for _ in 0..300 {
+        if gates.tick(&Input::default()) == Event::Hit {
+            hits.push(gates.players[0].last_damage);
+        }
+    }
+    assert_eq!(hits, [20, 20]);
     let mut steps = moves::Footwork::default();
     for dir in [64, 32, 4] {
-        steps.step(b, dir, dir == 64);
+        steps.step(b, dir, dir == 64, 2.);
     }
     assert_eq!(steps.button(b, 2, 8).unwrap().to, 476);
     assert_eq!(moves::opener(b, 2, 8).unwrap().to, 478);
@@ -595,10 +759,30 @@ fn disc_roster_and_commands() -> Result<()> {
         (1, &[7, 11, 25]),
         (2, &[7, 12, 22]),
         (3, &[6, 10, 10, 10, 10]),
+        (9, &[28]),
         (10, &[5, 5, 5, 7]),
         (19, &[15]),
+        (26, &[12, 15, 21]),
+        (29, &[]),
+        (30, &[22]),
+        (31, &[24]),
+        (32, &[30]),
+        (33, &[15]),
+        (37, &[]),
         (39, &[15]),
+        (40, &[18]),
+        (41, &[30]),
+        (45, &[25, 4, 5]),
+        (54, &[]),
         (55, &[12, 7, 7, 10, 8, 8, 8, 10, 18, 25]),
+        (56, &[12, 23]),
+        (57, &[6, 9, 20]),
+        (58, &[12, 12, 19]),
+        (59, &[40]),
+        (60, &[50]),
+        (61, &[2, 2, 2, 2, 4, 28]),
+        (62, &[35]),
+        (63, &[]),
     ] {
         let mut f = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
         f.paused = true;
@@ -606,6 +790,8 @@ fn disc_roster_and_commands() -> Result<()> {
         f.tick(&key(Key::Start));
         let mut hits = vec![];
         let mut rising = false;
+        let mut opener = None;
+        let mut parried = false;
         let mut distance = 0.0_f32;
         for _ in 0..600 {
             let event = f.tick(&Input::default());
@@ -613,15 +799,34 @@ fn disc_roster_and_commands() -> Result<()> {
                 break;
             }
             let [a, b] = f.players;
+            parried |= event == Event::Guard && matches!(a.action, Action::Attack(719..=722));
+            if let Action::Attack(id) = a.action {
+                opener.get_or_insert(id);
+            }
             rising |= b.action == Action::Rise;
             distance = distance.max(a.pos.distance(b.pos));
             if event == Event::Hit {
                 hits.push(a.last_damage);
-                // A ten-hit string has gaps in which the target can recover.
-                if row != 55 {
-                    assert_eq!(usize::from(a.combo), hits.len(), "Jin row {row}");
-                    assert_eq!(a.damage, hits.iter().copied().map(u16::from).sum::<u16>());
+                if row == 26 && hits.len() == 3 {
+                    assert_eq!(f.marks.iter().flatten().count(), 1);
                 }
+                let chain = if row == 26 && hits.len() == 3 { &hits[2..] } else { &hits[..] };
+                assert_eq!(usize::from(a.combo), chain.len(), "Jin row {row} at {hits:?}");
+                assert_eq!(a.throw_damage, (56..=62).contains(&row));
+                assert_eq!(a.damage, chain.iter().copied().map(u16::from).sum::<u16>());
+                let level = match row {
+                    30 | 31 | 40 => Some(2),
+                    32 | 41 => Some(5),
+                    33 => Some(1),
+                    45 => Some([2, 5, 5][hits.len() - 1]),
+                    55 => Some([5, 1, 2, 5, 2, 2, 2, 5, 1, 5][hits.len() - 1]),
+                    _ => None,
+                };
+                if let Some(level) = level {
+                    assert_eq!(f.marks[3].map(|(_, height)| height), Some(level), "Jin row {row}");
+                }
+                let percent = if row == 45 { [100, 70, 50][hits.len() - 1] } else { 100 };
+                assert_eq!(a.damage_percent, percent, "Jin row {row}");
                 if hits.len() == expected.len() && matches!(row, 1 | 2 | 19) {
                     assert_eq!(matches!(b.action, Action::Stun(_, _, true)), matches!(row, 1 | 2));
                 }
@@ -631,7 +836,11 @@ fn disc_roster_and_commands() -> Result<()> {
         assert_eq!(f.list, Some(row));
         assert!(f.paused);
         match row {
-            1 | 2 => assert!(rising),
+            1 | 2 | 33 => assert!(rising),
+            29..=32 => assert_eq!(opener, Some(352)),
+            37 => assert_eq!(opener, Some(622)),
+            54 => assert_eq!(opener, Some(437)),
+            63 => assert!(parried, "parry demo did not intercept the attack"),
             19 => assert!(!rising),
             10 => assert!(distance > 1.85),
             _ => {}
@@ -644,6 +853,8 @@ fn disc_roster_and_commands() -> Result<()> {
         (1.3, &[(0, 3)][..], &[5u8, 5, 5, 7][..]),
         (1.3, &[(0, 1), (1, 3)], &[5, 5, 5, 7]),
         (1.5, &[(0, 1), (9, 2), (15, 4)], &[7, 11, 25]),
+        (1.5, &[(0, 8), (1, 8), (2, 8), (3, 8), (4, 8), (5, 12)], &[28]),
+        (1.4, &[(0, button::LEFT | 1), (37, 1)], &[22]),
     ] {
         let mut f = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
         f.players[0].pos.y = -gap * 0.5;
@@ -657,10 +868,100 @@ fn disc_roster_and_commands() -> Result<()> {
         }
         assert_eq!(hits, expected);
     }
-    let jin = &data.fighters[10];
+    for side in [0, 1] {
+        for gap in [1.6, 2.6] {
+            let mut f = Fight::new(Mode::Versus, [10, 10], data.clone(), 0);
+            f.phase = Phase::Play;
+            f.players[0].pos.x = -gap * 0.5;
+            f.players[1].pos.x = gap * 0.5;
+            let mut controls = [0; 2];
+            controls[side] = 5;
+            f.tick(&pads(controls[0], controls[1]));
+            let mut caught = false;
+            for _ in 0..28 {
+                f.tick(&Input::default());
+                caught |= f.pair.is_some();
+            }
+            assert_eq!(caught, gap < 2., "side {side}, gap {gap}");
+        }
+    }
+    // Side and rear grabs in the PS2 demos exchange screen positions.
+    // Play the same pads in a live match with each controller in turn.
+    for row in [56, 58, 59, 60] {
+        for attacker in 0..2 {
+            let mut f = Fight::new(Mode::Versus, [10, 10], data.clone(), 0);
+            f.phase = Phase::Play;
+            let r = jin.commands[row].demo();
+            let d = (f32::from(r.distance) * 0.0005).clamp(0.45, 2.);
+            f.players[0].pos.x = -d;
+            f.players[1].pos.x = d;
+            let mut paired = false;
+            let mut camera = f.screen_axis();
+            for pad in r
+                .pads
+                .iter()
+                .flat_map(|&(p, len)| std::iter::repeat_n(p, usize::from(len)))
+                .chain(std::iter::repeat(0))
+                .take(450)
+            {
+                let input = if attacker == 0 { pads(pad, 0) } else { pads(0, mirror_pad(pad)) };
+                f.tick(&input);
+                if paired || f.pair.is_some() {
+                    assert!(camera.dot(f.screen_axis()) > 0.96, "camera jumped in row {row}");
+                }
+                camera = f.screen_axis();
+                if paired && f.pair.is_none() {
+                    break;
+                }
+                paired |= f.pair.is_some();
+            }
+            assert!(paired && f.pair.is_none(), "missing throw {row}, attacker {attacker}");
+            let switched = row != 56;
+            assert_eq!(camera.dot(f.axis()) < 0., switched, "row {row}, attacker {attacker}");
+            let (forward, back) = if switched { (button::LEFT, button::RIGHT) } else { (button::RIGHT, button::LEFT) };
+            f.tick(&pads(forward, back));
+            assert!(f.players.iter().all(|p| p.action == Action::Step(true)));
+            f.tick(&pads(back, forward));
+            assert!(f.players.iter().all(|p| p.action == Action::Step(false)));
+            f.tick(&pads(back | button::DOWN, forward | button::DOWN));
+            assert!(f.players.iter().all(|p| p.action == Action::Block(true)));
+        }
+    }
+    // The demo must cope with different start-up windows.
+    for opponent in [11, 16, 12] {
+        let mut f = Fight::new(Mode::Practice, [10, opponent], data.clone(), 0);
+        f.list = Some(63);
+        f.tick(&key(Key::Start));
+        let mut parried = false;
+        for _ in 0..55 {
+            parried |=
+                f.tick(&Input::default()) == Event::Guard && matches!(f.players[0].action, Action::Attack(719..=722));
+        }
+        assert!(parried, "demo vs {opponent}");
+        assert_eq!(f.totals, [0, 0]);
+    }
+    // Kazuya's jab reaches Jin at frame ten. The disc parry is
+    // active on frames 2 through 8, inclusive. Try both input chords.
+    for chord in [5, 10] {
+        for delay in [1, 2, 8, 9] {
+            let mut f = Fight::new(Mode::Versus, [10, 16], data.clone(), 0);
+            f.phase = Phase::Play;
+            f.players[0].pos.x = -0.75;
+            f.players[1].pos.x = 0.75;
+            let mut outcome = Event::None;
+            for t in 0..15 {
+                let event = f.tick(&pads(if t == delay { button::LEFT | chord } else { 0 }, u16::from(t == 0)));
+                if event != Event::None {
+                    outcome = event;
+                }
+            }
+            let expected = if (2..=8).contains(&delay) { Event::Guard } else { Event::Hit };
+            assert_eq!(outcome, expected, "parry {chord} at tick {delay}");
+        }
+    }
     let mut evil = moves::Footwork::default();
     for dir in [32, 16, 32, 64] {
-        evil.step(jin, dir, dir != 32);
+        evil.step(jin, dir, dir != 32, 2.);
     }
     assert_eq!(evil.button(jin, 2, 64).unwrap().to, 534);
     let row = jin.commands.iter().position(|c| c.name == "Evil Intent").unwrap();
@@ -675,7 +976,7 @@ fn disc_roster_and_commands() -> Result<()> {
     assert!(found, "recorded Evil Intent did not trigger the timed opener");
     assert!(evil.grab(jin, 3, 512).is_some());
     for _ in 0..55 {
-        evil.step(jin, 64, false);
+        evil.step(jin, 64, false, 2.);
     }
     assert_ne!(evil.button(jin, 2, 64).map(|l| l.to), Some(534));
     eprintln!(
@@ -769,11 +1070,11 @@ fn modes(data: &Catalog) {
     }
     assert_eq!(g.page, Page::Stage);
     assert_eq!(g.arena, 9);
-    assert_eq!(g.picks.map(|p| (p.id, p.costume)), [(10, 1), (16, 1)]);
+    assert_eq!(g.picks.map(|p| (p.id, p.costume)), [(if data.locked { 17 } else { 10 }, 1), (16, 1)]);
     for _ in 0..4 {
         g.tick(data, &key(Key::Left));
     }
-    assert_eq!(g.arena, 5);
+    assert_eq!(g.arena, if data.locked { 4 } else { 5 });
     g.time = 599;
     g.tick(data, &Input::default());
     assert_eq!(g.page, Page::Versus(Mode::Practice));
@@ -891,6 +1192,8 @@ fn load_every_stage_and_costume() -> Result<()> {
                 Action::Dash(true),
                 Action::Dash(false),
                 Action::Side(true),
+                Action::SideWalk(true),
+                Action::SideWalk(false),
                 Action::Side(false),
                 Action::Jump(0),
                 Action::Roll(true),
@@ -924,6 +1227,215 @@ fn load_every_stage_and_costume() -> Result<()> {
             }
         }
         assert_eq!(g.page, Page::Clear);
+    }
+    Ok(())
+}
+
+fn menu_catalog(locked: bool) -> Catalog {
+    Catalog {
+        pack: "t5".into(),
+        format: 1,
+        locked,
+        fighters: vec![Costume {
+            costume: 0,
+            name: String::new(),
+            file: String::new(),
+            portrait: None,
+            stance: String::new(),
+            clips: vec![(String::new(), 1)],
+        }],
+        stages: (0..18).map(|_| Stage { name: String::new(), file: String::new() }).collect(),
+        items: vec![],
+        music: vec![],
+        combat_index: None,
+        roster: (0..33).map(|_| Person { name: String::new(), first: 0, count: 2 }).collect(),
+        combat: example(),
+    }
+}
+
+#[test]
+fn roster_and_arena_selection_respect_the_builder_flag() {
+    use std::collections::BTreeSet;
+    sdk::set_handler(|_| Some(vec![]));
+    for locked in [false, true] {
+        let data = menu_catalog(locked);
+        let mut g = Session { cursor: 3, ..Default::default() };
+        g.tick(&data, &key(Key::Start));
+        for side in 0..2 {
+            assert_eq!(g.page, Page::Select(side));
+            let images = ui::draw(&data, &g, [1280., 960.]);
+            let questions = images
+                .iter()
+                .filter(|d| matches!(d, sdk::Draw::Image { texture, .. } if *texture == ui::SELECT + 127))
+                .count();
+            assert_eq!(questions, if locked { 11 } else { 0 });
+            let mut seen = BTreeSet::new();
+            for _ in 0..3 {
+                for _ in 0..COLUMNS {
+                    let id = g.picks[side].id;
+                    seen.insert(id);
+                    for (a, b) in [(Key::Up, Key::Down), (Key::Right, Key::Left)] {
+                        g.tick(&data, &key(a));
+                        g.tick(&data, &key(b));
+                        assert_eq!(g.picks[side].id, id);
+                    }
+                    g.tick(&data, &key(Key::Right));
+                }
+                g.tick(&data, &key(Key::Down));
+            }
+            let expected =
+                (0..33).filter(|id| !locked || !matches!(id, 9 | 12 | 13 | 15 | 20 | 22..=25 | 27..=29 | 32));
+            assert_eq!(seen, expected.collect());
+            g.tick(&data, &key(Key::Start));
+        }
+        assert_eq!(g.page, Page::Stage);
+        for (page, button) in [(Page::Stage, Key::Left), (Page::Stage, Key::Right), (Page::Gallery, Key::Button(3))] {
+            g.go(page);
+            let mut stages = BTreeSet::new();
+            while stages.insert(g.arena) {
+                g.tick(&data, &key(button));
+            }
+            assert_eq!(g.arena, FIRST_STAGE);
+            assert_eq!(stages, (0..18).filter(|id| !locked || !matches!(id, 8 | 14..=17)).collect());
+        }
+        // Let the clock select Raven. Check the next pick across the
+        // central locked cell, then wrap from the very last slot.
+        let mut team = Session { cursor: 4, ..Default::default() };
+        team.tick(&data, &key(Key::Start));
+        team.time = 1799;
+        team.tick(&data, &Input::default());
+        assert_eq!(team.picks[0].id, if locked { 26 } else { 32 });
+        team.picks[0].id = GRID[32];
+        team.tick(&data, &key(Key::Start));
+        assert_eq!(team.picks[0].id, if locked { GRID[11] } else { GRID[0] });
+    }
+}
+
+#[test]
+fn damage_trail_runs_through_hit_stop_and_stops_on_pause() {
+    for damage in [25, 80] {
+        let mut f = close(Mode::Practice);
+        Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().damage = damage;
+        for _ in 0..15 {
+            f.tick(&pads(1, 0));
+            if f.players[1].hp != LIFE {
+                break;
+            }
+        }
+        assert_eq!(f.players[1].hp, LIFE - damage);
+        assert_eq!(f.players[1].trail(), Some((144., 1.)));
+        f.tick(&key(Key::Start));
+        f.tick(&Input::default());
+        f.tick(&key(Key::Start));
+        assert_eq!(f.players[1].trail(), Some((144., 1.)));
+        for _ in 0..15 {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[1].trail(), Some((144. - f32::from(damage) / 2., 0.5)));
+        for _ in 0..15 {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[1].trail(), None);
+    }
+}
+
+#[test]
+fn menu_cues_follow_accepted_actions() {
+    let audio = Rc::new(std::cell::RefCell::new(vec![]));
+    let captured = audio.clone();
+    sdk::set_handler(move |call| {
+        if let Call::SoundFile(s) = call {
+            captured.borrow_mut().push((s.path.to_string(), s.voice));
+        }
+        Some(vec![])
+    });
+    let data = menu_catalog(false);
+    let mut g = Session { cursor: 5, ..Default::default() };
+    for k in [Key::Left, Key::Down, Key::Start, Key::Down, Key::Right, Key::Right, Key::Button(2), Key::Back] {
+        g.tick(&data, &key(k));
+    }
+    let mut f = close(Mode::Practice);
+    audio::tick(&mut f, &Input { blurred: true, ..Default::default() });
+    for k in [Key::Button(3), Key::Up, Key::Button(0), Key::Start] {
+        audio::tick(&mut f, &key(k));
+    }
+    let expected = [
+        ("33_05", None),
+        ("33_select", None),
+        ("33_05", None),
+        ("33_05", None),
+        ("33_05", None),
+        ("33_06", None),
+        ("53_08", Some(0)),
+        ("33_03", None),
+        ("33_06", None),
+        ("33_03", None),
+        ("33_06", None),
+    ];
+    assert_eq!(*audio.borrow(), expected.map(|(name, voice)| (format!("assets/t5/effects/{name}.flac"), voice)));
+    audio.borrow_mut().clear();
+    let mut solo = Session::default();
+    solo.tick(&data, &key(Key::Start));
+    for tick in 1..=69 {
+        solo.tick(&data, &Input::default());
+        assert_eq!(audio.borrow().len(), if tick < 69 { 1 } else { 2 });
+    }
+    assert!(audio.borrow().last().unwrap().0.ends_with("54_00.flac"));
+    solo.tick(&data, &key(Key::Start));
+    assert_eq!(solo.page, Page::Versus(Mode::Arcade));
+    audio.borrow_mut().clear();
+    for tick in 1..=173 {
+        solo.tick(&data, &Input::default());
+        let expected = match tick {
+            121 => "54_01.flac",
+            173 => "33_08.flac",
+            _ => "",
+        };
+        let calls = audio.take();
+        if expected.is_empty() {
+            assert!(calls.is_empty());
+        } else {
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0].0.ends_with(expected));
+        }
+    }
+}
+
+#[test]
+fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let sounds = Rc::new(std::cell::RefCell::new(vec![]));
+    let calls = sounds.clone();
+    sdk::set_handler(move |call| {
+        if let Call::SoundFile(sound) = call {
+            assert!(pak.size(sound.path).is_some(), "{}", sound.path);
+            calls.borrow_mut().push(sound.path.to_string());
+        }
+        Some(vec![])
+    });
+    // Jin against Kazuya at close range. The reference used PS2
+    // Square, Triangle, Cross and Circle from the same saved position.
+    for (pad, damage, clips) in [
+        (1, 7, &["35_30", "35_06", "35_30"][..]),
+        (2, 9, &["35_30", "35_07", "35_30"]),
+        (4, 19, &["35_30", "35_31", "10_00", "35_16", "16_08"]),
+        (8, 17, &["35_30", "35_31", "10_02", "35_16"]),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        f.players[0].pos.y = -0.635;
+        f.players[1].pos.y = 0.635;
+        sounds.borrow_mut().clear();
+        for tick in 0..60 {
+            audio::tick(&mut f, &pads(if tick == 0 { pad } else { 0 }, 0));
+        }
+        assert_eq!(f.totals, [0, damage]);
+        assert_eq!(
+            *sounds.borrow(),
+            clips.iter().map(|slot| format!("assets/t5/effects/{slot}.flac")).collect::<Vec<_>>(),
+            "input {pad}"
+        );
     }
     Ok(())
 }

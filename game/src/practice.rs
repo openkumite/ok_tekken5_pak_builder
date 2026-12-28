@@ -11,7 +11,7 @@ pub enum PracticeMode {
 }
 use PracticeMode::*;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Training {
     pub cursor: usize,
     pub mode: PracticeMode,
@@ -64,23 +64,7 @@ pub struct Drill {
 }
 impl Drill {
     pub(super) fn new(commands: &[Command]) -> Self {
-        let rows = commands
-            .iter()
-            .enumerate()
-            .filter_map(|(i, c)| {
-                // The defensive dummy starts facing a standing opponent.
-                // Side/rear grab demos first circle the target with a long
-                // second vertical press. Oni Stomp requires a downed target.
-                let setup = c
-                    .pads
-                    .iter()
-                    .take_while(|(pad, _)| pad & 15 == 0)
-                    .any(|&(pad, n)| matches!(pad, UP | DOWN) && n >= 60);
-                let grab =
-                    c.pads.iter().find(|(pad, _)| pad & 15 != 0).is_some_and(|&(pad, _)| matches!(pad & 15, 5 | 10));
-                (!(setup && grab) && c.name != "Oni Stomp").then_some(i)
-            })
-            .collect();
+        let rows = commands.iter().enumerate().filter_map(|(i, c)| c.defensive().map(|_| i)).collect();
         Self { rows, ..Self::default() }
     }
     fn stop(&mut self) {
@@ -156,12 +140,13 @@ impl Fight {
                     self.drill.choices.push(row);
                 }
             } else {
-                let d = (f32::from(self.book(0).commands[row].distance) * 0.0005).clamp(0.45, 2.);
+                let d = (f32::from(self.book(0).commands[row].demo().distance) * 0.0005).clamp(0.45, 2.);
                 let mut preview = self.fresh();
                 preview.training = Training::default();
                 preview.players[0].pos = -d * Vec2::X;
                 preview.players[1].pos = d * Vec2::X;
                 preview.playback = Some((row, 0, 0));
+                preview.demo_attack = self.reversal_setup(row);
                 self.selected[0] = row;
                 let paused = std::mem::replace(self, preview);
                 self.saved = Some(Box::new(paused));
@@ -268,24 +253,26 @@ impl Fight {
         }
         if self.mode == Mode::Practice && side == 1 && self.training.mode == Freestyle {
             return match self.training.dummy {
-                6 => Some(true),
-                7 => Some(false),
+                6 => Some(!self.swapped),
+                7 => Some(self.swapped),
                 _ => None,
             };
         }
-        (pad & 15 != 0).then_some((pad & 3 != 0) ^ (side != 0))
+        (pad & 15 != 0).then_some((pad & 3 != 0) ^ (self.side(side) != 0))
     }
 
     // Disc command pads are relative to P1 and run-length encoded. Do not
     // consume a new sample on hit stop. Raw player recordings keep every tick.
     fn sample(&self, side: usize, state: &mut Option<(usize, usize, u8)>) -> u16 {
         let Some((row, index, n)) = *state else { return 0 };
-        let Some(&(current, len)) = self.book(side).commands[row].pads.get(index) else {
+        let c = &self.book(side).commands[row];
+        let recording = if side == 0 { Some(c.demo()) } else { c.defensive() };
+        let Some(&(current, len)) = recording.and_then(|r| r.pads.get(index)) else {
             *state = None;
             return 0;
         };
         *state = Some(if n + 1 >= len { (row, index + 1, 0) } else { (row, index, n + 1) });
-        if side == 0 {
+        if self.side(side) == 0 {
             current
         } else {
             (current & !(LEFT | RIGHT)) | ((current & LEFT) << 1) | ((current & RIGHT) >> 1)
@@ -311,12 +298,16 @@ impl Fight {
         }
         if self.drill.command.is_none() {
             let row = self.drill.choices[self.drill.next];
-            let distance = (f32::from(self.book(1).commands[row].distance) * 0.001).clamp(0.9, 4.);
+            let Some(r) = self.book(1).commands[row].defensive() else {
+                self.drill.stop();
+                return 0;
+            };
+            let distance = (f32::from(r.distance) * 0.001).clamp(0.9, 4.);
             if self.pair.is_some() || !matches!(self.players[1].action, Action::Idle | Action::Step(_)) {
                 return 0;
             }
             if self.players[0].pos.distance(self.players[1].pos) > distance + 0.025 {
-                return LEFT;
+                return if self.side(1) == 0 { RIGHT } else { LEFT };
             }
             self.drill.command = Some((row, 0, 0));
         }
@@ -329,12 +320,49 @@ impl Fight {
         }
         current
     }
+    // A reversal demonstration needs an incoming attack. The PS2 parry
+    // preview uses a high kick. Allow a jab when a fighter has no suitable
+    // kick. Live inputs never use this timing adjustment.
+    fn reversal_setup(&self, row: usize) -> Option<(u32, u16)> {
+        let b = self.book(0);
+        let r = b.commands[row].demo();
+        if r.setup != 8 {
+            return None;
+        }
+        let dummy = self.book(1);
+        let mut tick = 1u32;
+        for &(pad, len) in &r.pads {
+            if let Some(l) = moves::find(&b.openers, pad & 15, moves::direction(pad, 0), 1) {
+                let windows = &b.strikes[&l.to].parries;
+                let attacks = if r.timing == 15 { [8, 4, 1] } else { [1, 4, 8] };
+                for input in attacks {
+                    let Some(opener) = moves::find(&dummy.openers, input, 32, 1) else { continue };
+                    let attack = &dummy.strikes[&opener.to];
+                    let Some(p) = windows.iter().find(|p| p.level == attack.level && attack.limbs.contains(&p.limb))
+                    else {
+                        continue;
+                    };
+                    let startup = u32::from(attack.first);
+                    let impact =
+                        (u32::from(r.timing) + 1 + startup).clamp(tick + u32::from(p.first), tick + u32::from(p.last));
+                    if let Some(start) = impact.checked_sub(startup)
+                        && start > 0
+                    {
+                        return Some((start, input));
+                    }
+                }
+            }
+            tick += u32::from(len);
+        }
+        None
+    }
     pub(super) fn practice_pads(&mut self, pad: u16) -> [u16; 2] {
         if self.saved.is_some() || self.playback.is_some() {
             let mut state = self.playback;
             let current = if self.freeze > 0 { self.previous[0] } else { self.sample(0, &mut state) };
             self.playback = state;
-            return [current, 0];
+            let other = self.demo_attack.filter(|(tick, _)| *tick == self.ticks).map_or(0, |(_, button)| button);
+            return [current, other];
         }
         let t = self.training;
         match t.mode {

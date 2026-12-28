@@ -8,13 +8,14 @@ use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, 
 use ok_tekken5_converter::{archive::Disc, pack};
 
 const LOGIC: &[u8] = include_bytes!("../logic/tekken5.wasm");
+const UNLOCKS: &str = "unlocks";
 const MUSIC_BYTES: u64 = 524_000_000;
 
 pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Tekken 5",
     version: env!("CARGO_PKG_VERSION"),
-    data: 3,
+    data: 4,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
@@ -25,7 +26,10 @@ pub const GAME: Game = Game {
         kind: InputKind::Image,
         types: &[],
         bytes: 2_425_000_000,
-        optional: &[Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES }],
+        optional: &[
+            Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES },
+            Part { id: UNLOCKS, name: "Unlock all characters and arenas", bytes: 0 },
+        ],
     }],
 };
 
@@ -53,7 +57,10 @@ impl PakBuilder for Tekken5 {
         ensure!(game == GAME.id, "no game {game}");
         job.go()?;
         let source = from.get(game).context("the t5 disc is missing")?;
-        let skip: Vec<_> = source.skip.iter().map(String::as_str).collect();
+        // Unlocks change the selection rules only. Arcade opponents and stages
+        // still require the complete disc data in a restricted pak.
+        let locked = source.skip.iter().any(|id| id == UNLOCKS);
+        let skip: Vec<_> = source.skip.iter().map(String::as_str).filter(|&id| id != UNLOCKS).collect();
         let disc = job.disc(from, game)?;
         let files = job.folder(game);
         let dest = Renamed { to: &files, name: &destination };
@@ -64,7 +71,7 @@ impl PakBuilder for Tekken5 {
         effects::add(&disc, &files)?;
         job.go()?;
         (job.log)("[t5] Reading fighter commands, attack frames and arena walls");
-        combat::add(&disc, &files)?;
+        combat::add(&disc, &files, locked)?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;

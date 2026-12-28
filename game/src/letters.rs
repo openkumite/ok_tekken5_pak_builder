@@ -42,6 +42,10 @@ const LARGE: [Glyph; LARGE_CHARS.len()] = [
     (370,1,16,19,-2), (387,1,14,19,-2), (403,1,14,19,-2), (143,23,14,19,-1),
 ];
 
+pub(super) fn small_width(c: char, size: f32) -> f32 {
+    SMALL_CHARS.find(c).map_or(6., |i| f32::from(SMALL[i].2) - 2.) * (size / 14.7)
+}
+
 impl Screen {
     pub(super) fn body(&mut self, x: f32, y: f32, size: f32, align: Align, color: Color, msg: &str) {
         let large = size >= 32. && msg.chars().all(|c| c == ' ' || LARGE_CHARS.contains(c));
@@ -57,7 +61,9 @@ impl Screen {
             return;
         }
         let glyph = |c| chars.find(c).map(|i| table[i]);
-        let advance = |c| glyph(c).map_or(6., |(_, _, w, _, _)| f32::from(w) - 2.) * sx;
+        let advance = |c| {
+            if large { glyph(c).map_or(6., |(_, _, w, _, _)| f32::from(w) - 2.) * sx } else { small_width(c, size) }
+        };
         let width = msg.chars().map(advance).sum::<f32>();
         let mut left = x - match align {
             Align::Left => 0.,

@@ -22,14 +22,14 @@ fn read(file: &str) -> Result<Vec<u8>> {
 const IMPACT: u32 = 4 * 4096;
 fn sparks(scene: &mut Scene, hit: crate::fight::Impact) {
     let age = f32::from(hit.age);
-    let radius = if hit.blocked { 0.34 } else { 0.24 + 0.09 * age.min(5.) };
+    let radius = if hit.blocked { 0.34 } else { 0.22 + 0.073 * age.min(5.) };
     let normal = (Vec3::from(scene.eye) - Vec3::from(scene.target)).normalize();
     let right = Vec3::Y.cross(normal).normalize();
     let up = normal.cross(right);
     // Put the effect just in front of the contact, clear of the fist.
     let center = Vec3::new(hit.point.x, hit.height, hit.point.y) + normal * 0.32;
     let alpha = 1. - (age / 15.).powi(2);
-    let color = if hit.blocked { [0.77, 0.91, 1., alpha] } else { [1.2, 1.07, 0.88, alpha] };
+    let color = if hit.blocked { [0.77, 0.91, 1., alpha] } else { [1.25, 1.17, 0.68, alpha] };
     let v = |x: f32, y: f32| Vertex {
         pos: (center + (right * x + up * y) * radius).into(),
         uv: [0.5 + 0.499 * x, 0.5 - 0.499 * y],
@@ -39,6 +39,46 @@ fn sparks(scene: &mut Scene, hit: crate::fight::Impact) {
     let [a, b, c, d] = [v(-1., -1.), v(1., -1.), v(1., 1.), v(-1., 1.)];
     let texture = IMPACT + if hit.blocked { 17 } else { 0 } + u32::from(hit.age.min(15));
     scene.sparks = Some((texture, bytemuck::cast_slice(&[a, b, c, a, c, d]).to_vec()));
+}
+
+// Approximate the soft edges of the interlaced display on the small
+// gauge sprites once at upload. Filter in premultiplied alpha so transparent
+// texels do not leave a dark fringe around the clock or the player names.
+fn gauge_texture(slot: u32, mut image: image::RgbaImage) -> image::RgbaImage {
+    // The red overlay has a blue pedestal in the captured signal. The gold
+    // fill meets the silver bevel on two half-covered scanlines.
+    if slot == 12 {
+        for pixel in image.pixels_mut() {
+            pixel[2] = pixel[2].saturating_add(32);
+        }
+    } else if slot == 13 {
+        for (_, y, pixel) in image.enumerate_pixels_mut() {
+            if matches!(y, 3 | 19) {
+                let bevel = if y == 3 { 218 } else { 76 };
+                for c in &mut pixel.0[..3] {
+                    *c = u8::midpoint(*c, bevel);
+                }
+            }
+        }
+    }
+    let (w, h) = image.dimensions();
+    image::RgbaImage::from_fn(w, h, |x, y| {
+        let mut color = [0u32; 3];
+        let mut alpha = 0;
+        for (dy, wy) in [(-1, 1), (0, 3), (1, 1)] {
+            for (dx, wx) in [(-1, 1), (0, 3), (1, 1)] {
+                let pixel =
+                    image.get_pixel(x.saturating_add_signed(dx).min(w - 1), y.saturating_add_signed(dy).min(h - 1));
+                let a = u32::from(pixel[3]) * wx * wy;
+                alpha += a;
+                for i in 0..3 {
+                    color[i] += u32::from(pixel[i]) * a;
+                }
+            }
+        }
+        let [r, g, b] = color.map(|c| ((c + alpha / 2) / alpha.max(1)) as u8);
+        image::Rgba([r, g, b, ((alpha + 12) / 25) as u8])
+    })
 }
 
 pub fn portraits(data: &Catalog) -> Result<()> {
@@ -57,7 +97,7 @@ pub fn portraits(data: &Catalog) -> Result<()> {
         let mut img = glow.clone();
         for pixel in img.pixels_mut() {
             let [r, g, b, a] = pixel.0;
-            let strength = r.saturating_mul(3);
+            let strength = r.saturating_mul(5);
             let a = a.min(strength);
             pixel.0 = match kind {
                 0 => [strength, g, b, a],
@@ -66,7 +106,7 @@ pub fn portraits(data: &Catalog) -> Result<()> {
             };
         }
         ensure!(
-            sdk::texture(crate::ui::LEVEL + 3 + kind, [img.width(), img.height()], true, &img),
+            sdk::texture(crate::ui::LEVEL + 4 + kind, [img.width(), img.height()], true, &img),
             "Cannot load hit label"
         );
     }
@@ -87,7 +127,7 @@ pub fn portraits(data: &Catalog) -> Result<()> {
         ensure!(sdk::texture(id, [img.width(), img.height()], true, &img), "Cannot load {file}");
     }
     for (bank, base, slots) in [
-        (17, crate::ui::LEVEL - 113, 113..116),
+        (17, crate::ui::LEVEL - 113, 113..117),
         (1231, crate::ui::HUD, 0..55),
         (1230, crate::ui::ROUND, 0..65),
         (81, crate::ui::SELECT, 1..128),
@@ -102,6 +142,9 @@ pub fn portraits(data: &Catalog) -> Result<()> {
         for slot in slots {
             let file = format!("t5/textures/{bank:04}_{slot:02}.png");
             let mut img = image::load_from_memory_with_format(&read(&file)?, image::ImageFormat::Png)?.into_rgba8();
+            if bank == 1231 {
+                img = gauge_texture(slot, img);
+            }
             // The arena lamps are additive on the PS2. The UI draws straight
             // alpha, so convert their black background to transparent pixels.
             if bank == 79 && matches!(slot, 3 | 7 | 8 | 12) {
@@ -545,28 +588,34 @@ impl View {
         let preview = g.game.as_ref().is_some_and(|f| f.preview().is_some());
         if preview {
             self.studio.backdrop(&mut s)?;
+            s.ambient = [0.74, 0.73, 0.75];
+            s.lights[0].color = [0.49, 0.49, 0.48];
         } else {
             let plane = g.game.as_ref().map(|f| {
                 let [a, b] = f.players.map(|p| p.pos);
-                ((a + b) * 0.5, f.axis().perp())
+                ((a + b) * 0.5, f.screen_axis().perp())
             });
             self.model(0, &data.stages[g.arena].file)?.stage(&mut s, plane)?;
         }
         let mut points = [[0.; 3]; 2];
         if let Some(f) = &g.game {
-            let axis = f.pair.map_or_else(|| f.axis(), |p| if p.attacker == 0 { p.axis } else { -p.axis });
+            let axis = f.axis();
+            let screen = f.screen_axis();
             let [a, b] = f.players.map(|p| p.pos);
             let mut mid = (a + b) * 0.5;
             let distance = a.distance(b);
             let mut d = ((distance + 1.77) / (aspect * 0.606)).max(4.47 + 0.10 * distance);
+            if preview {
+                d *= 1.012;
+            }
             if g.arena == 5 && !preview {
-                s.ambient = [0.63, 0.67, 1.04];
+                s.ambient = [0.52, 0.56, 0.89];
                 s.lights[2] = Light { toward: [-0.98, 0.18, 0.], color: [0.22, 0.22, 0.45] };
-                s.lights[0].color = [0.39, 0.56, 0.91];
+                s.lights[0].color = [0.28, 0.49, 0.80];
                 s.lights[1].color = [0.18, 0.35, 0.64];
             }
             let mut yaw = 0.;
-            let mut height = 1.12;
+            let mut height = if preview { 1.146 } else { 1.12 };
             let entrance = f.entrance();
             if let Some((i, frame)) = entrance {
                 let t = f32::from(frame) / 120.;
@@ -599,9 +648,23 @@ impl View {
                     0.175 * (1. - t * t).max(0.)
                 })
                 .fold(0.0, f32::max);
-            let eye = mid + Vec2::from_angle(yaw).rotate(axis.perp()) * d;
+            // Swing higher for a positional throw. The first and last
+            // poses keep the regular camera height for a continuous cut.
+            let mut elevation = 0.;
+            if let Some(pair) = f.pair {
+                let book = f.book(pair.attacker);
+                if let Some(slot) = book.positional.iter().position(|&h| h == Some(pair.hand)) {
+                    let frames = book.throws[pair.hand].path.len().max(1);
+                    let t = f32::from(f.players[pair.attacker].frame) / frames as f32;
+                    let arc = (t * std::f32::consts::PI).sin().powi(2);
+                    elevation = arc * if slot == 0 { 0.46 } else { 1.03 };
+                    d -= 0.29 * arc;
+                    height -= 0.20 * arc;
+                }
+            }
+            let eye = mid + Vec2::from_angle(yaw).rotate(screen.perp()) * d;
             let eye_height = if g.arena == 5 && !preview && entrance.is_none() { 0.968 } else { 1.066 };
-            s.eye = [eye.x, eye_height + 0.11 * (d - 4.7) + shake + lift, eye.y];
+            s.eye = [eye.x, eye_height + 0.11 * (d - 4.7) + shake + lift + elevation, eye.y];
             s.target = [mid.x, height + shake + lift, mid.y];
             for (i, p) in f.players.iter().enumerate() {
                 if entrance.is_some_and(|(side, _)| side != i) {
@@ -609,7 +672,10 @@ impl View {
                 }
                 let c = data.model(g.picks[i]);
                 let book = f.book(i);
-                let looped = matches!(p.action, Action::Idle | Action::Step(_) | Action::Block(_) | Action::CrouchWalk);
+                let looped = matches!(
+                    p.action,
+                    Action::Idle | Action::Step(_) | Action::Block(_) | Action::CrouchWalk | Action::SideWalk(_)
+                );
                 let mut facing = p.facing(if i == 0 { axis } else { -axis });
                 let (mut slot, frame) = entrance.map_or((p.slot(book), p.frame), |(_, frame)| (book.intro, frame));
                 let mut victim = if matches!(p.action, Action::Guard(..) | Action::Stun(..)) && slot & 0xc000 == 0x4000
@@ -654,8 +720,8 @@ impl View {
             }
             if let Some(h) = f.impact {
                 sparks(&mut s, h);
-                s.flash_radius = 0.55;
-                let color = if h.blocked { [0.3, 0.6, 1.] } else { [1.6, 0.55, 0.15] };
+                s.flash_radius = 0.45;
+                let color = if h.blocked { [0.3, 0.6, 1.] } else { [1.1, 0.49, 0.18] };
                 s.flash = Some(([h.point.x, h.height, h.point.y], color.map(|c| c * (1. - f32::from(h.age) / 15.))));
             }
         } else if g.page == Page::Gallery {

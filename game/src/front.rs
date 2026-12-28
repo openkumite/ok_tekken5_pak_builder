@@ -118,26 +118,26 @@ impl Screen {
     }
     pub(super) fn background(&mut self, t: u32) {
         self.pic(ARENA + 13, [0., -36., 1280., 1019.]);
-        self.bar([0., 0., 1280., 960.], [12, 24, 48, 22]);
+        self.bar([0., 0., 1280., 960.], [72, 81, 116, 20]);
         self.image(ARENA + 12, [287., 581., 705., 120.], [0., 0., 1., 1.], [192, 209, 255, 202]);
-        let a = t as f32 * 0.026;
+        let a = t as f32 * 0.016 + 0.93;
         for i in 0..2 {
             let sign = if i == 0 { 1. } else { -1. };
             self.image(
                 ARENA + 3,
                 [if i == 0 { -165. } else { 1000. }, 72., 454., 454.],
                 [0., 0., 1., 1.],
-                [255, 198, 218, (187. + 60. * (a * sign).sin()) as u8],
+                [255, 246, 217, (208. + 46. * (a * sign).sin()) as u8],
             );
             let x = 640. + sign * 520. * a.sin();
-            let end = 640. - sign * 460. * (a + 0.8).sin();
+            let end = 640. + sign * 400. * (a - 0.89).sin();
             let corners =
-                vec![self.xy(x - 8., 0.), self.xy(x + 8., 0.), self.xy(end + 1., 766.), self.xy(end - 1., 766.)];
+                vec![self.xy(x - 8., 0.), self.xy(x + 8., 0.), self.xy(end + 1., 641.), self.xy(end - 1., 641.)];
             let halo =
-                vec![self.xy(x - 45., 0.), self.xy(x + 45., 0.), self.xy(end + 3., 766.), self.xy(end - 3., 766.)];
+                vec![self.xy(x - 45., 0.), self.xy(x + 45., 0.), self.xy(end + 3., 641.), self.xy(end - 3., 641.)];
             self.out.push(Draw::Polygon { corners: halo, color: [38, 179, 248, 28] });
-            self.out.push(Draw::Polygon { corners, color: [97, 219, 255, 108] });
-            self.image(ARENA + 5, [x - 194., 0., 388., 495.], [0., 0., 1., 1.], [255, 255, 255, 144]);
+            self.out.push(Draw::Polygon { corners, color: [97, 219, 255, 67] });
+            self.image(ARENA + 5, [x - 194., 0., 388., 495.], [0., 0., 1., 1.], [255, 255, 255, 131]);
             self.image(
                 ARENA + 7 + i,
                 [if i == 0 { -75. } else { 1030. }, 4., 334., 342.],
@@ -148,7 +148,7 @@ impl Screen {
     }
     pub(super) fn row(&mut self, i: usize, selected: bool, text: &str) {
         let y = 102. + 55.7 * i as f32;
-        self.image(MODE + 2, [80., y - 34., 1200., 69.], [0., 0., 1., 1.], [255, 255, 255, 207]);
+        self.image(MODE + 2, [80., y - 34., 1200., 69.], [0., 0., 1., 1.], [255, 255, 255, 200]);
         if selected {
             self.image(MODE + 4, [80., y - 50., 1200., 100.], [0., 0., 1., 1.], [255, 255, 255, 226]);
         }
@@ -200,18 +200,19 @@ impl Screen {
     }
     pub(super) fn roster(&mut self, data: &Catalog, g: &Session) {
         let versus = matches!(g.page, Page::Versus(_));
+        let vs_time = g.time.saturating_sub(g.versus_lead());
         let stage = g.page == Page::Stage;
         let side = if let Page::Select(i) = g.page { i } else { 1 };
         self.background(g.time);
         for (i, &p) in g.picks.iter().enumerate().take(side + 1) {
             let x = if i == 0 { 320. } else { 960. };
-            let w = if versus { 1140. } else { 1012. };
-            let shift = if i == 0 { 112. } else { -122. };
+            let w = if versus { 1140. } else { 964. };
+            let shift = if i == 0 { 81. } else { -97. };
             let uv = if i == 0 { [0., 0., 1., 1.] } else { [1., 0., -1., 1.] };
             if data.model(p).portrait.is_some() {
                 self.image(
                     p.id as u32,
-                    [x + shift - w / 2., if versus { -68. } else { -38. }, w, w * 1.06],
+                    [x + shift - w / 2., if versus { -68. } else { 2. }, w, w * 1.06],
                     uv,
                     [238, 238, 238, 255],
                 );
@@ -220,27 +221,35 @@ impl Screen {
             }
             let (id, width) = NAMES[p.id];
             let w = f32::from(width) * 2.;
-            if !versus || g.time >= 24 {
-                self.pic(SELECT + id, [x - w / 2., if versus { 821. } else { 400. }, w, 69.]);
+            if !versus || vs_time >= 24 {
+                self.pic(SELECT + id, [x - w / 2., if versus { 821. } else { 405. }, w, 69.]);
             }
         }
         if versus {
-            let t = g.time as f32 / VS_TICKS as f32;
+            if g.time < g.versus_lead() {
+                // Hold the paired portraits during the announcer lines.
+                self.bar([0., 0., 1280., 960.], [0, 0, 0, ((g.time as f32 / g.versus_lead() as f32) * 190.) as u8]);
+                return;
+            }
+            let t = vs_time as f32 / VS_TICKS as f32;
             let scale = 1. + (1. - (t * 5.).min(1.)).powi(3);
-            self.pic(VS, [640. - 256. * scale, 480. - 162. * scale, 512. * scale, 324. * scale]);
+
             let flash = (1. - (t - 0.14).abs() / 0.12).clamp(0., 1.);
             if flash > 0. {
                 self.bar([0., 0., 1280., 960.], [255, 255, 255, (235. * flash) as u8]);
             }
+            // The white transition washes out the portraits behind the badge.
+            self.pic(VS, [640. - 256. * scale, 480. - 162. * scale, 512. * scale, 324. * scale]);
             let mode = match g.cursor {
                 0 => 71,
                 1 => 63,
                 2 => 62,
                 5 => 61,
-                6 => 60,
                 _ => 0,
             };
-            if mode != 0 {
+            if g.cursor == 6 {
+                self.body(640., 122., 43., Align::Center, WHITE, "PRACTICE");
+            } else if mode != 0 {
                 self.pic(BADGE + mode, [456., 61., 368., 103.]);
             } else {
                 self.pic(if g.cursor == 4 { TEAM } else { VERSUS }, [461., 61., 358., 103.]);
@@ -261,14 +270,26 @@ impl Screen {
         }
         if stage {
             let n = g.arena;
-            let id = if n < 15 {
-                52 + n as u32
-            } else if n < 17 {
-                94
+            let frame = [173., 553., 304., 274.];
+            if n < 15 {
+                self.pic(SELECT + 52 + n as u32, frame);
             } else {
-                127
-            };
-            self.pic(SELECT + id, [173., 553., 304., 274.]);
+                // The disc has a second Final Stage card. Keep its frame
+                // for the two extra arenas which have no selection card.
+                self.pic(SELECT + 94, frame);
+                if n == 17 {
+                    self.bar([201., 575., 248., 226.], [30, 32, 42, 255]);
+                    self.out.push(Draw::Polygon {
+                        corners: vec![
+                            self.xy(255., 663.),
+                            self.xy(395., 663.),
+                            self.xy(423., 731.),
+                            self.xy(227., 731.),
+                        ],
+                        color: [127, 125, 128, 255],
+                    });
+                }
+            }
             let (id, w) = match n {
                 0..=14 => (
                     [67, 69, 68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81][n],
@@ -289,12 +310,13 @@ impl Screen {
         let pos = |n: usize| (104. + (n % COLUMNS) as f32 * 96., 529. + (n / COLUMNS) as f32 * 114.);
         let cur = grid_index(g.picks[side].id);
         for (n, &id) in GRID.iter().enumerate() {
-            if (n == 0 || n == 10) && n != cur {
+            if !data.selectable(n) && matches!(n, 0 | 10) {
                 continue;
             }
             let (x, y) = pos(n);
-            let hidden = (n < 11 || n == 16 || n == 27) && n != cur;
-            self.pic(if hidden { SELECT + 127 } else { face(id) }, [x, y, 112., 120.]);
+            let hidden = !data.selectable(n);
+            let tint = if n == cur { WHITE } else { [231, 231, 231, 255] };
+            self.image(if hidden { SELECT + 127 } else { face(id) }, [x, y, 112., 120.], [0., 0., 1., 1.], tint);
         }
         let (x, y) = pos(cur);
         let cpu = side == 1 && (g.cursor == 6 || g.solo);

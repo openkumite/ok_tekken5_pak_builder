@@ -11,7 +11,14 @@ pub struct Footwork {
     history: [(u16, u16); 8],
 }
 impl Footwork {
+    pub fn motion(&self, b: &Book) -> Option<(u16, u16, i16)> {
+        let m = b.states.get(&self.state)?.step.as_ref()?;
+        Some((m.slot, self.frame, *m.travel.get(usize::from(self.frame))?))
+    }
     fn matches(&self, command: &crate::book::Sequence, buttons: u16, dir: u16) -> bool {
+        if !command.states.is_empty() && !command.states.contains(&self.state) {
+            return false;
+        }
         let l = command.input;
         if buttons != l.buttons || (l.directions != 0 && l.directions & dir == 0) {
             return false;
@@ -26,8 +33,22 @@ impl Footwork {
         if skip == 1 {
             time += u32::from(self.history[0].1);
         }
+        let mut offset = skip;
         for (i, &want) in command.prefix.iter().rev().enumerate() {
-            let (got, held) = self.history[i + skip];
+            // The crouching throw recording briefly releases down and
+            // returns to it for two ticks. Treat this as one hold unless
+            // the command itself asks for neutral. Charge the elapsed time.
+            if offset > 0
+                && want & 32 == 0
+                && self.history.get(offset) == Some(&(32, 1))
+                && let Some(&(older, length)) = self.history.get(offset + 1)
+                && older == self.history[offset - 1].0
+            {
+                time += 1 + u32::from(length);
+                offset += 2;
+            }
+            let Some(&(got, held)) = self.history.get(offset) else { return false };
+            offset += 1;
             let initial = i + 1 == command.prefix.len();
             if want & (if got == 0 && initial { 32 } else { got }) == 0 {
                 return false;
@@ -39,7 +60,13 @@ impl Footwork {
         time <= u32::from(command.ticks)
     }
     pub fn grab(&self, b: &Book, buttons: u16, dir: u16) -> Option<usize> {
-        b.throws.iter().position(|t| self.matches(&t.command, buttons, dir))
+        // A directional command throw takes precedence over a parry
+        // on its last input. A plain grab loses to the exact parry chord.
+        let hand = b.throws.iter().position(|t| self.matches(&t.command, buttons, dir))?;
+        if b.throws[hand].command.input.directions == 0 && parry(b, buttons, dir) {
+            return None;
+        }
+        Some(hand)
     }
     pub fn button(&self, b: &Book, buttons: u16, dir: u16) -> Option<Link> {
         if let Some(command) = b.techniques.iter().find(|t| self.matches(t, buttons, dir)) {
@@ -48,7 +75,7 @@ impl Footwork {
         let state = b.states.get(&self.state)?;
         find(&state.attacks, buttons, dir, self.frame.saturating_add(1))
     }
-    pub fn step(&mut self, b: &Book, dir: u16, press: bool) {
+    pub fn step(&mut self, b: &Book, dir: u16, press: bool, gap: f32) {
         if self.history[0].0 == dir {
             self.history[0].1 = self.history[0].1.saturating_add(1)
         } else {
@@ -69,6 +96,7 @@ impl Footwork {
         let Some(s) = b.states.get(&self.state).or_else(|| b.states.get(&b.base)) else { return };
         let next = s.next.iter().find(|l| {
             (l.first..=l.last).contains(&self.frame)
+                && l.within.is_none_or(|mm| gap <= f32::from(mm) * 0.001)
                 && (l.directions < 128 && l.directions & dir != 0 || Some(l.directions) == dash)
         });
         if let Some(l) = next {
@@ -91,6 +119,32 @@ pub fn find(links: &[Link], buttons: u16, direction: u16, frame: u16) -> Option<
         l.buttons == buttons
             && (l.directions == 0 || l.directions & direction != 0)
             && (l.first..=l.last).contains(&frame)
+    })
+}
+// Keep the current chord and its new edges separate. In a sliding
+// input such as 4~3 both buttons can be down for one tick.
+#[derive(Clone, Copy)]
+pub struct Buffered {
+    pub buttons: u16,
+    pub dir: u16,
+    edge: u16,
+    remaining: u8,
+}
+impl Buffered {
+    pub fn new(pad: u16, press: u16, side: usize) -> Self {
+        Self { buttons: pad & 15, dir: direction(pad, side), edge: press & 15, remaining: 9 }
+    }
+    pub fn age(mut self) -> Option<Self> {
+        self.remaining -= 1;
+        (self.remaining != 0).then_some(self)
+    }
+    pub fn follow(self, links: &[Link], frame: u16) -> Option<Link> {
+        find(links, self.buttons, self.dir, frame).or_else(|| find(links, self.edge, self.dir, frame))
+    }
+}
+fn parry(b: &Book, buttons: u16, dir: u16) -> bool {
+    b.openers.iter().any(|l| {
+        l.buttons == buttons && l.directions & dir != 0 && b.strikes.get(&l.to).is_some_and(|m| !m.parries.is_empty())
     })
 }
 pub fn opener(b: &Book, buttons: u16, dir: u16) -> Option<Link> {
@@ -125,13 +179,29 @@ pub fn describe(pad: u16) -> String {
 pub fn notation(c: &crate::book::Command) -> String {
     let mut before = 0;
     let mut keys = vec![];
-    for &(pad, _) in &c.pads {
+    for &(pad, _) in &c.demo().pads {
         if pad & !before != 0 {
             keys.push(describe(pad))
         }
         before = pad;
     }
     keys.join("  ")
+}
+
+// Start tracking the direction on the first hold frame. Releasing
+// early leaves the original strike intact. Do not require a second edge.
+pub fn hold(m: &crate::book::Strike, frame: u16, dir: u16, pending: &mut Option<Link>) {
+    let Some(link) = m.charge else {
+        return;
+    };
+    if !(link.first..=link.last).contains(&frame) {
+        return;
+    }
+    if frame == link.first && dir & link.directions != 0 && pending.is_none() {
+        *pending = Some(link);
+    } else if dir & link.directions == 0 && pending.is_some_and(|l| l.buttons == 0) {
+        *pending = None;
+    }
 }
 
 // An input may replace the next hit *before* its active frame, or lead
@@ -143,7 +213,21 @@ pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>) -> Optio
         return None;
     }
     let next = &b.strikes[&link.to];
-    let carry = m.motion == next.motion && next.first >= frame;
+    // A different clip can contain the same approach before branching
+    // into a follow-up. Replaying the approach doubles the travel and
+    // drops buttons queued for the next attack. Ignore stationary starts.
+    let prefix = usize::from(frame);
+    let carry = next.first >= frame
+        && ((link.buttons == 0 && link.directions != 0)
+            || m.motion == next.motion
+            || prefix >= 8
+                && m.travel.get(..prefix).is_some_and(|steps| {
+                    // Each axis was rounded to the nearest millimetre.
+                    steps.iter().filter(|&&v| v != [0, 0]).count() >= 4
+                        && next.travel.get(..prefix).is_some_and(|other| {
+                            steps.iter().zip(other).all(|(a, b)| a[0].abs_diff(b[0]) <= 1 && a[1].abs_diff(b[1]) <= 1)
+                        })
+                }));
     Some((link.to, if carry { frame } else { 0 }))
 }
 
@@ -155,49 +239,65 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
     let mut steps = Footwork::default();
     let mut found = false;
     let mut frame = 0;
-    let mut pending: Option<Link> = None;
-    for &(pad, n) in &c.pads {
+    let mut pending = None;
+    let mut queued: Option<Buffered> = None;
+    for &(pad, n) in &c.demo().pads {
         for _ in 0..n {
             let press = pad & !previous;
-            let edge = press & 15;
             previous = pad;
+            if press & 15 != 0 {
+                if queued.is_some() {
+                    return "Partial input support";
+                }
+                found = true;
+                queued = Some(Buffered::new(pad, press, 0));
+            } else if let Some(key) = queued {
+                queued = key.age();
+                if queued.is_none() {
+                    return "Partial input support";
+                }
+            }
             frame += 1;
             if let Some(id) = active {
                 let m = &b.strikes[&id];
+                if pending.is_none()
+                    && let Some(l) = queued.and_then(|key| key.follow(&m.links, frame))
+                {
+                    pending = Some(l);
+                    queued = None;
+                }
+                hold(m, frame, direction(pad, 0), &mut pending);
                 if let Some((to, t)) = transition(b, id, frame, pending) {
                     active = Some(to);
                     frame = t;
                     pending = None;
-                } else if frame >= m.end {
-                    active = None;
+                    continue;
                 }
+                if frame < m.end {
+                    continue;
+                }
+                active = None;
             }
-            if edge == 0 {
-                if active.is_none() {
-                    steps.step(b, direction(pad, 0), press & (RIGHT | LEFT) != 0);
+            if let Some(Buffered { buttons, dir, .. }) = queued.take() {
+                if steps.grab(b, buttons, dir).is_some() {
+                    return "Throw input";
                 }
-                continue;
-            }
-            found = true;
-            let dir = direction(pad, 0);
-            if let Some(id) = active {
-                if pending.is_some() {
-                    return "Partial input support";
-                }
-                let Some(l) = find(&b.strikes[&id].links, pad & 15, dir, frame) else { return "Partial input support" };
-                pending = Some(l);
-            } else {
-                if steps.grab(b, pad & 15, dir).is_some() {
-                    return "Front throw input";
-                }
-                let Some(l) = steps.button(b, pad & 15, dir).or_else(|| find(&b.openers, pad & 15, dir, 1)) else {
+                let Some(l) = steps.button(b, buttons, dir).or_else(|| find(&b.openers, buttons, dir, 1)) else {
                     return "Partial input support";
                 };
                 active = Some(l.to);
                 steps = Footwork::default();
                 frame = 0;
+            } else {
+                steps.step(b, direction(pad, 0), press & (RIGHT | LEFT) != 0, f32::from(c.demo().distance) * 0.001);
             }
         }
     }
-    if found { "Button sequence mapped" } else { "Directional inputs only" }
+    if queued.is_some() {
+        "Partial input support"
+    } else if found {
+        "Button sequence mapped"
+    } else {
+        "Directional inputs only"
+    }
 }

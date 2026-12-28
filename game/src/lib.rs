@@ -1,4 +1,5 @@
 //! A motion gallery and experimental local matches for the player's disc.
+mod audio;
 mod book;
 mod fight;
 mod glb;
@@ -47,6 +48,8 @@ struct CombatIndex {
 struct Catalog {
     pack: String,
     format: u32,
+    #[serde(default)]
+    locked: bool,
     fighters: Vec<Costume>,
     stages: Vec<Stage>,
     items: Vec<Item>,
@@ -122,7 +125,7 @@ impl Catalog {
             "Rebuild the pak from the disc for the new combat data"
         );
         let bytes = sdk::file("assets/t5/combat.t5")
-            .context("Rebuild the pak with builder v0.4 or later for disc fight data")?;
+            .context("Rebuild the pak with builder v0.6 or later for disc fight data")?;
         let combat: book::Combat = postcard::from_bytes(&bytes)?;
         ensure!(
             data.roster.len() == 33 && combat.fighters.len() == 33 && combat.arenas.len() == 18,
@@ -130,6 +133,36 @@ impl Catalog {
         );
         data.combat = Rc::new(combat);
         Ok(data)
+    }
+    // These positions are unavailable on a fresh USA save. Use the same
+    // predicate to draw the grid and to advance either player's cursor.
+    fn selectable(&self, slot: usize) -> bool {
+        !self.locked || (slot >= COLUMNS && !matches!(slot, 16 | 27))
+    }
+    fn next_fighter(&self, id: usize, key: Key, delta: isize) -> usize {
+        let mut slot = grid_index(id);
+        let rows = GRID.len() / COLUMNS;
+        for _ in 0..GRID.len() {
+            slot = match key {
+                Key::Up | Key::Down => cycle(slot / COLUMNS, delta, rows) * COLUMNS + slot % COLUMNS,
+                Key::Left | Key::Right => slot / COLUMNS * COLUMNS + cycle(slot % COLUMNS, delta, COLUMNS),
+                // Team Battle advances through the whole roster in reading order.
+                _ => cycle(slot, 1, GRID.len()),
+            };
+            if self.selectable(slot) {
+                return GRID[slot];
+            }
+        }
+        id
+    }
+    fn next_stage(&self, mut arena: usize, delta: isize) -> usize {
+        for _ in 0..self.stages.len() {
+            arena = cycle(arena, delta, self.stages.len());
+            if !self.locked || matches!(arena, 0..=7 | 9..=13) {
+                break;
+            }
+        }
+        arena
     }
     fn items(&self, p: Pick) -> impl Iterator<Item = &Item> {
         let costume = self.model(p).costume;
@@ -183,6 +216,7 @@ struct Session {
     yaw: f32,
     zoom: f32,
     track: Option<usize>,
+    name_ticks: u8,
 }
 fn cycle(n: usize, delta: isize, len: usize) -> usize {
     (n as isize + delta).rem_euclid(len as isize) as usize
@@ -212,14 +246,10 @@ impl Default for Session {
             yaw: 0.34,
             zoom: 4.65,
             track: None,
+            name_ticks: 0,
         }
     }
 }
-fn cue(bank: usize, slot: usize, volume: f32) {
-    let file = format!("assets/t5/effects/{bank:02}_{slot:02}.flac");
-    sdk::sound_file(sdk::SoundFile { path: &file, volume, speed: 1., voice: None, loop_at: None });
-}
-
 impl Session {
     fn go(&mut self, page: Page) {
         self.page = page;
@@ -293,7 +323,6 @@ impl Session {
         fight.difficulty = self.difficulty as u8;
         if mode == Mode::Arcade && self.cursor == 5 {
             fight.players[0].hp = self.remaining;
-            fight.players[0].trail = self.remaining;
             fight.goal = 1;
         }
         if mode == Mode::Versus && self.cursor == 4 {
@@ -302,6 +331,7 @@ impl Session {
         if entrances && mode != Mode::Practice {
             fight.phase = fight::Phase::Intro(0);
         }
+        self.name_ticks = 0;
         self.game = Some(fight);
         sdk::share_keyboard(mode == Mode::Versus);
         self.go(Page::Battle);
@@ -310,17 +340,10 @@ impl Session {
         if let Some(f) = self.game.as_mut() {
             let was = f.paused;
             let list = f.list.is_some();
-            let before = f.players.map(|p| p.hp);
             if !f.paused && f.phase == fight::Phase::Play {
                 self.elapsed = self.elapsed.saturating_add(1);
             }
-            let event = f.tick(input);
-            for (side, p) in f.players.iter().enumerate() {
-                if p.hp < before[side] && !f.paused {
-                    cue(p.fighter, (f.ticks % 3) as usize, 0.54);
-                    sdk::rumble(side as u8, 0.35, 0.35);
-                }
-            }
+            let event = audio::tick(f, input);
             if was != f.paused || list != f.list.is_some() {
                 sdk::touch_menu(f.paused);
                 sdk::duck(f.paused);
@@ -360,8 +383,6 @@ impl Session {
                         self.start(data, mode);
                     }
                 }
-                Event::Hit | Event::Finish(_) => cue(35, 2 + (f.ticks % 3) as usize, 0.72),
-                Event::Guard => cue(35, 5, 0.56),
                 _ => {}
             }
         } else {
@@ -376,6 +397,7 @@ impl Session {
             if !self.paused {
                 self.time = self.time.wrapping_add(1);
             }
+            self.menu_audio();
             let limit = match self.page {
                 Page::Select(0) => 30,
                 Page::Select(_) => 20,
@@ -386,17 +408,16 @@ impl Session {
                 self.time = 0;
                 self.press(data, Key::Start, false);
             } else if let Page::Versus(mode) = self.page
-                && self.time >= VS_TICKS
+                && self.time >= self.versus_lead() + VS_TICKS
             {
                 self.begin(data, mode, true);
             } else if let Some(&(_, key)) = input.keys.first() {
-                cue(34, usize::from(key == Key::Start), 0.25);
                 self.press(data, key, input.pads[0] & button::TAG != 0);
             }
         }
         self.music(data);
     }
-    fn press(&mut self, data: &Catalog, key: Key, select: bool) {
+    fn press_inner(&mut self, data: &Catalog, key: Key, select: bool) {
         let delta = if matches!(key, Key::Up | Key::Left | Key::Button(0)) { -1 } else { 1 };
         let confirm = matches!(key, Key::Start | Key::Button(_));
         match self.page {
@@ -454,13 +475,7 @@ impl Session {
                 let p = &mut self.picks[side];
                 match key {
                     Key::Up | Key::Down | Key::Left | Key::Right => {
-                        let n = grid_index(p.id);
-                        let next = if matches!(key, Key::Up | Key::Down) {
-                            cycle(n / COLUMNS, delta, 3) * COLUMNS + n % COLUMNS
-                        } else {
-                            n / COLUMNS * COLUMNS + cycle(n % COLUMNS, delta, COLUMNS)
-                        };
-                        p.id = GRID[next];
+                        p.id = data.next_fighter(p.id, key, delta);
                         p.costume = 0;
                     }
                     Key::Button(0 | 1) => p.costume = cycle(p.costume, delta, data.roster[p.id].count),
@@ -485,7 +500,7 @@ impl Session {
                                 self.team_slot += 1;
                                 self.time = 0;
                                 if self.team_slot < 3 {
-                                    p.id = GRID[cycle(grid_index(p.id), 1, GRID.len())];
+                                    p.id = data.next_fighter(p.id, key, 1);
                                     p.costume = 0;
                                     return;
                                 }
@@ -506,9 +521,7 @@ impl Session {
                 }
             }
             Page::Stage => match key {
-                Key::Left | Key::Right | Key::Up | Key::Down => {
-                    self.arena = cycle(self.arena, delta, data.stages.len())
-                }
+                Key::Left | Key::Right | Key::Up | Key::Down => self.arena = data.next_stage(self.arena, delta),
                 Key::Back => self.go(Page::Select(1)),
                 _ if confirm => self.versus(
                     data,
@@ -534,7 +547,7 @@ impl Session {
                 }
                 Key::Button(2) => self.paused = !self.paused,
                 Key::Button(3) if self.paused => self.item = cycle(self.item, 1, 1 + data.items(self.picks[0]).count()),
-                Key::Button(3) => self.arena = cycle(self.arena, 1, data.stages.len()),
+                Key::Button(3) => self.arena = data.next_stage(self.arena, 1),
                 _ => {}
             },
             Page::Clear => self.go(Page::Menu),

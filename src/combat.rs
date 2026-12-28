@@ -2,7 +2,7 @@
 //! Offsets in its directory (0x180) and string pool are relative to 0x26c.
 //! A motion is a slot of the fighter's bank (0x4000) or file 18 (0x8000).
 //! The converter writes a GLB clip only for the first slot at each offset.
-use crate::book::{Book, Combat, Command, Link, Reaction, Sequence, Strike, Throw, Wall};
+use crate::book::{Book, Combat, Command, Link, Reaction, Recording, Sequence, Strike, Throw, Wall};
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::Vfs;
 use ok_tekken5_converter::{
@@ -87,30 +87,75 @@ impl<'a> List<'a> {
             return Ok(None);
         }
         let next = self.row(11, usize::from(to))?;
-        Ok((h(next, 68)? != 0 && index(next, 32)? != 0 && index(self.hit(next)?, 4)? <= 255).then_some(to))
+        Ok(self.offensive(next)?.then_some(to))
+    }
+    fn button_edge(&self, c: &[u8]) -> Result<bool> {
+        let code = u32_at(c, 0)?;
+        if code >> 20 != 0x200 || h(c, 2)? & 15 == 0 || h(c, 0)? > 0x3ff || h(c, 8)? >= 0x8000 {
+            return Ok(false);
+        }
+        let q = index(c, 4)?;
+        if q == 0 {
+            return Ok(true);
+        }
+        match h(self.row(1, q)?, 0)? {
+            124 => Ok(true),
+            141 => Ok(!self.parries(self.row(11, index(c, 8)?)?)?.is_empty()),
+            // The standing jump-punch edge has a second variant that also
+            // requires condition 55. Only select the ordinary route here.
+            149 if h(c, 0)? & 0x380 != 0 => Ok(h(self.row(1, q + 1)?, 0)? == 321),
+            _ => Ok(false),
+        }
+    }
+    // Reactive cancels name the incoming hit level and limb. The
+    // receiving move chooses its own left/right response animation.
+    fn parries(&self, m: &[u8]) -> Result<Vec<crate::book::Parry>> {
+        let mut out = vec![];
+        if h(m, 68)? != 0 {
+            return Ok(out);
+        }
+        for c in self.cancels(m)? {
+            if u32_at(c, 0)? != 0 || h(c, 8)? >= 0x8000 {
+                continue;
+            }
+            let condition = self.row(1, index(c, 4)?)?;
+            let level = match h(condition, 0)? {
+                304 => 5,
+                305 => 2,
+                _ => continue,
+            };
+            ensure!(h(c, 16)? <= h(c, 18)?, "inverted parry window");
+            let limb = u8::try_from(h(condition, 2)?)?;
+            out.push(crate::book::Parry { first: h(c, 16)?, last: h(c, 18)?, level, limb, to: h(c, 8)? });
+        }
+        Ok(out)
+    }
+    fn offensive(&self, m: &[u8]) -> Result<bool> {
+        if h(m, 68)? == 0 || index(m, 32)? == 0 {
+            return Ok(false);
+        }
+        Ok((1..=255).contains(&index(self.hit(m)?, 4)?))
+    }
+    // A button may initiate a stance, taunt or charge with no hit
+    // record. Its animation can stand alone or lead into further moves.
+    // Exclude common locomotion and unrelated system actions.
+    fn playable(&self, id: u16, m: &[u8]) -> Result<bool> {
+        if h(m, 68)? != 0 {
+            return self.offensive(m);
+        }
+        Ok(h(m, 8)? & 0xc000 == 0x4000 || self.preparation(m)?.is_some() || self.automatic(id, m)?.is_some())
     }
     fn links(&self, from: &[u8]) -> Result<Vec<Link>> {
         let mut links = vec![];
         for c in self.cancels(from)? {
-            let code = u32_at(c, 0)?;
+            if !self.button_edge(c)? {
+                continue;
+            }
             let buttons = h(c, 2)? & 15;
             let directions = h(c, 0)?;
             let to = h(c, 8)?;
-            // Button edges, including chords and direction masks. Sequence
-            // predicates and alternate facing/stance groups need their own VM.
-            if code >> 20 != 0x200 || buttons == 0 || directions > 0x3ff || to >= 0x8000 {
-                continue;
-            }
-            let q = index(c, 4)?;
-            if q != 0 && h(self.row(1, q)?, 0)? != 124 {
-                continue;
-            }
-            let m = self.row(11, to as usize)?;
-            if h(m, 68)? == 0 {
-                if h(from, 68)? == 0 || self.preparation(m)?.is_none() {
-                    continue;
-                }
-            } else if index(m, 32)? == 0 || index(self.row(2, index(m, 32)?)?, 4)? > 255 {
+            let m = self.row(11, usize::from(to))?;
+            if !self.playable(to, m)? {
                 continue;
             }
             let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
@@ -144,7 +189,8 @@ impl<'a> List<'a> {
             if h(m, 68)? != 0 {
                 continue;
             }
-            let mut state = crate::book::State { attacks: self.links(m)?, next: vec![], end: 0, rest: stand };
+            let mut state =
+                crate::book::State { step: None, attacks: self.links(m)?, next: vec![], end: 0, rest: stand };
             for c in self.cancels(m)? {
                 let code = u32_at(c, 0)?;
                 let first = h(c, 16)?;
@@ -160,8 +206,7 @@ impl<'a> List<'a> {
                     }
                     break;
                 }
-                if index(c, 4)? != 0
-                    || !(matches!(code, 0x8001 | 0x8002) || (1..128).contains(&code))
+                if !(matches!(code, 0x8001 | 0x8002) || (1..128).contains(&code))
                     || to >= 0x8000
                     || to == 0
                     || first > last
@@ -169,30 +214,68 @@ impl<'a> List<'a> {
                 {
                     continue;
                 }
+                // At close range the backdash can select its own command
+                // table. Evaluate this before falling back to ordinary walking.
+                let q = index(c, 4)?;
+                let within = if q == 0 {
+                    None
+                } else if code == 0x8002 && h(self.row(1, q)?, 0)? == 32 && h(self.row(1, q + 1)?, 0)? == 321 {
+                    Some(h(self.row(1, q)?, 2)?)
+                } else {
+                    continue;
+                };
                 if h(self.row(11, to as usize)?, 68)? != 0 {
                     continue;
                 }
                 todo.push_back(to);
-                state.next.push(Link { buttons: 0, directions: code as u16, first, last, switch, to });
+                state.next.push(crate::book::DirectionChange { directions: code as u16, first, last, within, to });
             }
             states.insert(id, state);
         }
         Ok(states)
     }
+    // A directional hold can extend the wind-up into a later active
+    // window. The last tick of the hold is the clip switch point.
+    fn charge(&self, m: &[u8]) -> Result<Option<Link>> {
+        let active = h(m, 68)?;
+        if active == 0 {
+            return Ok(None);
+        }
+        for c in self.cancels(m)? {
+            let code = u32_at(c, 0)?;
+            if !matches!(code, 16 | 64) || index(c, 4)? != 0 {
+                continue;
+            }
+            let (first, last, switch, to) = (h(c, 16)?, h(c, 18)?, h(c, 20)?, h(c, 8)?);
+            if to >= 0x8000 || first == 0 || first >= last || last != switch || switch >= active {
+                continue;
+            }
+            let target = self.row(11, usize::from(to))?;
+            if h(target, 68)? > active && self.offensive(target)? {
+                return Ok(Some(Link { buttons: 0, directions: code as u16, first, last, switch, to }));
+            }
+        }
+        Ok(None)
+    }
     // Zero-input cancels can continue a single animation through several
     // hit records, or start another motion without a new button edge.
     fn automatic(&self, id: u16, m: &[u8]) -> Result<Option<Link>> {
         for c in self.cancels(m)? {
-            if u32_at(c, 0)? != 0 || index(c, 4)? != 0 || !matches!(index(c, 12)?, 9 | 13 | 14 | 32) {
+            if u32_at(c, 0)? != 0 || index(c, 4)? != 0 {
                 continue;
             }
             let to = h(c, 8)?;
             let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
+            // A single unconditional switch tick also links parts of
+            // multi-hit moves. The block 7 parameter index varies by fighter.
+            if !(first == last && last == switch || matches!(index(c, 12)?, 9 | 13 | 14 | 32 | 33)) {
+                continue;
+            }
             if to >= 0x8000 || to == id || switch == 0 || first > last || switch < h(m, 68)? || switch > 255 {
                 continue;
             }
             let target = self.row(11, usize::from(to))?;
-            if h(target, 68)? == 0 || index(target, 32)? == 0 || index(self.hit(target)?, 4)? > 255 {
+            if !self.offensive(target)? {
                 continue;
             }
             return Ok(Some(Link { buttons: 0, directions: 0, first, last, switch, to }));
@@ -232,52 +315,88 @@ impl<'a> List<'a> {
     }
     // COMMAND LIST: UTF-16 English names in block 18, a list of demo
     // indices in 15, play headers in 16 and run-length PS2 pads in 17.
+    fn command_text(&self, row: &[u8], at: usize) -> Result<String> {
+        let units: Vec<_> = self
+            .pool(index(row, at)?)?
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .take(512)
+            .map(|s| u16::from_le_bytes(*s))
+            .take_while(|&u| u != 0)
+            .collect();
+        Ok(String::from_utf16_lossy(&units))
+    }
+    fn prerequisites(&self, row: &[u8]) -> Result<Vec<u16>> {
+        let mut next = h(row, 32)?;
+        let mut chain = vec![];
+        if next != u16::MAX {
+            for _ in 0..32 {
+                let entry = h(self.row(15, usize::from(next))?, 0)?;
+                if entry == 0 {
+                    return Ok(chain);
+                }
+                chain.push(entry);
+                next = next.checked_add(1).context("command chain overflow")?;
+            }
+            anyhow::bail!("unterminated command chain");
+        }
+        Ok(chain)
+    }
+    fn recording(&self, start: usize) -> Result<Recording> {
+        let play = self.row(16, h(self.row(15, start)?, 0)? as usize)?;
+        let distance = h(play, 2)?;
+        let mut pads = vec![];
+        let mut cues = vec![];
+        for step in self.table(17)?.as_chunks::<4>().0.iter().skip(index(play, 16)?).take(h(play, 14)? as usize) {
+            let raw = h(step, 0)?;
+            let mut pad = 0;
+            for (bit, sdk) in
+                [(0x80, 1), (0x10, 2), (0x40, 4), (0x20, 8), (0x1000, 16), (0x4000, 32), (0x8000, 64), (0x2000, 128)]
+            {
+                if raw & bit != 0 {
+                    pad |= sdk;
+                }
+            }
+            if step[2] != 0 {
+                pads.push((pad, step[2]));
+                cues.push(step[3]);
+            }
+        }
+
+        Ok(Recording { setup: h(play, 0)?, timing: h(play, 8)?, distance, pads, cues })
+    }
     fn commands(&self) -> Result<Vec<Command>> {
         let mut commands = vec![];
+        let mut ids = BTreeMap::new();
         for row in self.table(18)?.as_chunks::<44>().0.iter().skip(1) {
             let start = h(row, 28)? as usize;
             if start == 65535 || h(row, 30)? == 0 {
                 continue;
             }
-            let name: Vec<_> = self
-                .pool(index(row, 0)?)?
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .take(128)
-                .map(|s| u16::from_le_bytes([s[0], s[1]]))
-                .take_while(|&v| v != 0)
-                .collect();
-            let name = String::from_utf16_lossy(&name);
+            let name = self.command_text(row, 0)?;
             if name.trim().is_empty() {
                 continue;
             }
-            let play = self.row(16, h(self.row(15, start)?, 0)? as usize)?;
-            let distance = h(play, 2)?;
-            let mut pads = vec![];
-            for step in self.table(17)?.as_chunks::<4>().0.iter().skip(index(play, 16)?).take(h(play, 14)? as usize) {
-                let raw = h(step, 0)?;
-                let mut pad = 0;
-                for (bit, sdk) in [
-                    (0x80, 1),
-                    (0x10, 2),
-                    (0x40, 4),
-                    (0x20, 8),
-                    (0x1000, 16),
-                    (0x4000, 32),
-                    (0x8000, 64),
-                    (0x2000, 128),
-                ] {
-                    if raw & bit != 0 {
-                        pad |= sdk;
-                    }
-                }
-                if step[2] != 0 {
-                    pads.push((pad, step[2]));
-                }
+            let count = usize::from(h(row, 30)?);
+            ensure!(count <= 16, "too many command recordings");
+            let recordings = (start..start + count).map(|i| self.recording(i)).collect::<Result<Vec<_>>>()?;
+            let command = Command {
+                name,
+                notation: self.command_text(row, 8)?,
+                prerequisites: self.prerequisites(row)?,
+                drill: h(row, 40)?,
+                recordings,
+            };
+            if !command.demo().pads.is_empty() {
+                ids.insert(h(row, 42)?, u16::try_from(commands.len())?);
+                ensure!(command.drill == 0 || command.defensive().is_some(), "missing defensive recording");
+                commands.push(command);
             }
-            if !pads.is_empty() {
-                commands.push(Command { name, distance, pads })
+        }
+        for c in &mut commands {
+            for id in &mut c.prerequisites {
+                *id = *ids.get(id).context("unknown prerequisite command")?;
             }
         }
         Ok(commands)
@@ -353,7 +472,6 @@ impl Source<'_> {
                 let b = match bone {
                     5..=12 => bone + 2,
                     13..=16 => bone + 1,
-
                     _ => bone,
                 };
                 if let Some(w) = world.get(b as usize) {
@@ -365,7 +483,28 @@ impl Source<'_> {
             }
             contacts.push(best.map(|x| x.round() as i16));
         }
+        // Requirement 32 gives the clean-hit range in millimetres.
+        // Only use a standalone distance test and its own damage record.
+        let conditional = l.row(2, index(m, 32)?)?;
+        let q = index(conditional, 0)?;
+        let clean = if q != 0
+            && h(l.row(1, q)?, 0)? == 32
+            && h(l.row(1, q + 1)?, 0)? == 321
+            && let Ok(damage) = u8::try_from(index(conditional, 4)?)
+            && damage > 0
+        {
+            let alt = l.row(0, index(conditional, 8)?)?;
+            Some(crate::book::CleanHit { distance: h(l.row(1, q)?, 2)?, damage, hit: l.reaction(alt, 52, 0)? })
+        } else {
+            None
+        };
         Ok(Strike {
+            clean,
+            // The long combo continuations carry this flag even on
+            // preparation frames. Ordinary cancellable strings do not.
+            extended_string: m[62] & 0x10 != 0,
+            limbs: m[64..68].try_into()?,
+            parries: l.parries(m)?,
             motion,
             first,
             last,
@@ -373,6 +512,7 @@ impl Source<'_> {
             level,
             damage: u8::try_from(index(hit, 4)?).unwrap_or(0),
             links: l.links(m)?,
+            charge: l.charge(m)?,
             automatic: if let Some(to) = l.preparation(m)? {
                 let switch = end.saturating_sub(1);
                 Some(Link { buttons: 0, directions: 0, first: switch, last: switch, switch, to })
@@ -424,9 +564,9 @@ impl Source<'_> {
             switch: h(entry, 20)?,
             to: h(entry, 8)?,
         };
-        Ok(Some(Sequence { prefix, ticks, input }))
+        Ok(Some(Sequence { states: vec![], prefix, ticks, input }))
     }
-    fn throw(&self, grab: &[u8], command: Sequence) -> Result<Option<Throw>> {
+    fn throw(&self, grab: &[u8], command: Sequence, approach: u16) -> Result<Option<Throw>> {
         let l = &self.list;
         let name = l.name(grab)?;
         let escape = match command.input.buttons {
@@ -437,9 +577,10 @@ impl Source<'_> {
             _ => 3,
         };
         for c in l.cancels(grab)? {
-            // Requirement 2 is a front catch. The paired _y track already
+            // Predicates 2 through 5 are front, rear, left and right. The _y track
             // faces back toward _n. Both use a single coordinate system.
-            if u32_at(c, 0)? != 0 || h(l.row(1, index(c, 4)?)?, 0)? != 2 {
+            let condition = l.row(1, index(c, 4)?)?;
+            if u32_at(c, 0)? != 0 || h(condition, 0)? != approach {
                 continue;
             }
             let id = index(c, 8)?;
@@ -472,25 +613,45 @@ impl Source<'_> {
             ensure!(!path.is_empty(), "empty throw");
             let base = u8::try_from(index(l.hit(m)?, 4)?).unwrap_or(0);
             let mut hits = vec![];
-            for cmd in l.table(8)?.as_chunks::<8>().0.iter().skip(index(m, 48)?) {
-                let frame = h(cmd, 0)?;
-                if frame == 0 {
-                    break;
-                }
-                if h(cmd, 2)? == 0x803b && usize::from(frame) < path.len() {
-                    let d = if h(cmd, 4)? == 0 { base } else { cmd[4] };
-                    if d > 0 {
-                        hits.push((frame, d))
+            // Basic throws often carry damage on the attacking track.
+            // Rear grabs and some special throws use the receiving track.
+            for (track, opcode) in [(m, 0x803b), (v, 0x803c)] {
+                for cmd in l.table(8)?.as_chunks::<8>().0.iter().skip(index(track, 48)?) {
+                    let frame = h(cmd, 0)?;
+                    if frame == 0 {
+                        break;
                     }
+                    if h(cmd, 2)? == opcode && usize::from(frame) < path.len() {
+                        let d = if h(cmd, 4)? == 0 { base } else { cmd[4] };
+                        if d > 0 {
+                            hits.push((frame, d));
+                        }
+                    }
+                }
+                if !hits.is_empty() {
+                    break;
                 }
             }
             if hits.is_empty() {
                 hits.push(((path.len() * 2 / 3) as u16, if base == 0 { 35 } else { base }));
             }
+            let slot = self.motion(grab)?;
+            let mut previous = None;
+            let travel = decode(slot)?
+                .iter()
+                .map(|f| {
+                    let p = ground(f);
+                    let prev = previous.replace(p).unwrap_or(p);
+                    [p[0].saturating_sub(prev[0]), p[1].saturating_sub(prev[1])]
+                })
+                .collect();
             return Ok(Some(Throw {
                 command,
                 escape,
-                grab: self.motion(grab)?,
+                grab: slot,
+                range: h(condition, 2)?,
+                travel,
+                end: l.duration(grab)?.min(600).max(h(grab, 70)?.saturating_add(1)),
                 first: h(grab, 68)?,
                 last: h(grab, 70)?,
                 attacker,
@@ -519,24 +680,68 @@ impl Source<'_> {
             self.motion(stand)
         };
         let openers = l.links(stand)?;
-        let states = l.footwork()?;
+        let mut states = l.footwork()?;
+        // The command graph can move the player before an attack starts.
+        // The first sample is already displaced from the starting pose.
+        for (&id, state) in &mut states {
+            let m = l.row(11, usize::from(id))?;
+            let name = l.name(m)?;
+            if !["_shoryu01", "_shoryu02", "_shoryuLw", "_shoryuRw"].iter().any(|suffix| name.ends_with(suffix)) {
+                continue;
+            }
+            let slot = self.motion(m)?;
+            let bank = if slot & 0x8000 != 0 { self.common } else { &self.own };
+            let poses = bank.decode(bank.offsets[(slot & 0x7fff) as usize])?;
+            let mut prev = 0.;
+            let travel = poses
+                .iter()
+                .map(|f| {
+                    let z = motion::pose(f, self.scale).0[2];
+                    let step = (prev - z).round() as i16;
+                    prev = z;
+                    step
+                })
+                .collect();
+            state.step = Some(crate::book::StepMotion { slot, travel });
+        }
         let mut todo: VecDeque<_> = states.values().flat_map(|s| s.attacks.iter().map(|l| l.to)).collect();
         todo.extend(openers.iter().map(|l| l.to));
         let mut techniques = vec![];
         let mut throws = vec![];
-        let mut seen = std::collections::BTreeSet::new();
-        for &c in &cancels {
-            if index(c, 4)? != 0 || h(c, 8)? >= 0x8000 {
-                continue;
+        // A timed command can belong to a walking or crouching state.
+        // Preserve those restrictions while sharing the paired motion data.
+        let mut entries = BTreeMap::new();
+        let mut sequences: Vec<Sequence> = Vec::new();
+        let base = h(l.0, 0x1c)?;
+        for state in std::iter::once(base).chain(states.keys().copied().filter(|&k| k != base)) {
+            for c in l.cancels(l.row(11, usize::from(state))?)? {
+                let code = u32_at(c, 0)?;
+                if (state != base && !(0x8007..0x9000).contains(&code)) || index(c, 4)? != 0 || h(c, 8)? >= 0x8000 {
+                    continue;
+                }
+                let Some(command) = self.sequence(c)? else { continue };
+                let key = (code, command.input.to);
+                let i = *entries.entry(key).or_insert_with(|| {
+                    sequences.push(command);
+                    sequences.len() - 1
+                });
+                let allowed = &mut sequences[i].states;
+                if allowed.last() != Some(&state) {
+                    allowed.push(state);
+                }
             }
-            let Some(command) = self.sequence(c)? else { continue };
+        }
+        for mut command in sequences {
+            if command.states.first() == Some(&base) {
+                command.states.clear();
+            }
             let id = command.input.to;
-            let m = l.row(11, id as usize)?;
-            if h(m, 68)? == 0 || !seen.insert((u32_at(c, 0)?, id)) {
+            let m = l.row(11, usize::from(id))?;
+            if h(m, 68)? == 0 {
                 continue;
             }
             if index(l.row(2, index(m, 32)?)?, 4)? > 255 {
-                if let Some(t) = self.throw(m, command)? {
+                if let Some(t) = self.throw(m, command, 2)? {
                     throws.push(t)
                 }
             } else if !command.prefix.is_empty() {
@@ -546,6 +751,23 @@ impl Source<'_> {
         }
         // Test the most specific input before the catch-all front grab.
         throws.sort_by_key(|t| std::cmp::Reverse((t.command.prefix.len(), t.command.input.directions != 0)));
+        // Both standard throw buttons share the side and rear pairs.
+        // Attach those once, after front grabs so ordinary input continues
+        // to pick the correct starting animation.
+        let mut positional = [None; 3];
+        if let Some(front) = throws
+            .iter()
+            .find(|t| t.command.input.directions == 0 && t.command.input.buttons == 5 && t.command.prefix.is_empty())
+        {
+            let command = front.command.clone();
+            let grab = l.row(11, usize::from(command.input.to))?;
+            for (slot, approach) in positional.iter_mut().zip(3..=5) {
+                if let Some(t) = self.throw(grab, command.clone(), approach)? {
+                    *slot = Some(throws.len());
+                    throws.push(t);
+                }
+            }
+        }
         let mut strikes = BTreeMap::new();
         while let Some(id) = todo.pop_front() {
             if strikes.contains_key(&id) {
@@ -553,7 +775,8 @@ impl Source<'_> {
             }
             let strike = self.strike(id).with_context(|| format!("strike {id}"))?;
             todo.extend(strike.links.iter().map(|l| l.to));
-            if let Some(link) = strike.automatic {
+            todo.extend(strike.parries.iter().map(|p| p.to));
+            for link in [strike.automatic, strike.charge].into_iter().flatten() {
                 todo.push_back(link.to);
             }
             strikes.insert(id, strike);
@@ -561,7 +784,7 @@ impl Source<'_> {
         ensure!(!strikes.is_empty(), "no strikes");
         let mut reactions = BTreeMap::new();
         for attack in strikes.values() {
-            for r in [attack.hit, attack.guard, attack.counter] {
+            for r in [attack.hit, attack.guard, attack.counter].into_iter().chain(attack.clean.map(|c| c.hit)) {
                 if r.motion & 0xc000 == 0x4000 && !reactions.contains_key(&r.motion) {
                     let off = self.own.offsets.get((r.motion & 0x3fff) as usize).context("invalid reaction index")?;
                     let frames = self.own.decode(*off)?;
@@ -592,6 +815,7 @@ impl Source<'_> {
             intro: special("_Start_A")?,
             reactions,
             throws,
+            positional,
             techniques,
             base: h(l.0, 0x1c)?,
             states,
@@ -653,7 +877,7 @@ fn walls(data: &[u8]) -> Result<Vec<Wall>> {
     Ok(out)
 }
 
-pub fn add(disc: &Disc, files: &dyn Vfs) -> Result<()> {
+pub fn add(disc: &Disc, files: &dyn Vfs, locked: bool) -> Result<()> {
     let bytes = file(disc, 18)?;
     let common = Bank::parse(&bytes)?;
     let mut fighters = vec![];
@@ -670,6 +894,7 @@ pub fn add(disc: &Disc, files: &dyn Vfs) -> Result<()> {
     let combat = Combat { fighters, arenas, common: bytes };
     files.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
     let mut index: serde_json::Value = serde_json::from_slice(&files.read("manifest.json")?)?;
+    index["locked"] = locked.into();
     index["combat"] = serde_json::json!({"file":"t5/combat.t5","version":crate::book::VERSION});
     files.write("manifest.json", &serde_json::to_vec(&index)?)
 }

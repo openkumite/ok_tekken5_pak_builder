@@ -13,6 +13,14 @@ use kumite_sdk::{Align, Draw, Row};
 
 type Color = [u8; 4];
 const WHITE: Color = [255; 4];
+const HUD_TINT: Color = [228, 228, 228, 255];
+const FULL: [f32; 4] = [0., 0., 1., 1.];
+
+// Life is quantized to 259 columns in the 640-wide game image. Round
+// before scaling so that both players lose the same columns on each hit.
+fn life_width(hp: f32) -> f32 {
+    2. * (259. * hp / f32::from(crate::fight::LIFE)).round()
+}
 const GOLD: Color = [255, 193, 69, 255];
 const INK: Color = [10, 11, 18, 235];
 const RED: Color = [209, 40, 32, 255];
@@ -82,36 +90,43 @@ impl Screen {
         self.center(690., 20., WHITE, text);
     }
     fn pic(&mut self, id: u32, r: [f32; 4]) {
-        self.image(id, r, [0., 0., 1., 1.], WHITE);
+        self.image(id, r, FULL, WHITE);
     }
     fn gauge(&mut self, f: &crate::fight::Fight, i: usize) {
         let p = f.players[i];
         let flip = i == 1;
-        let uv = if flip { [1., 0., -1., 1.] } else { [0., 0., 1., 1.] };
-        let x = if flip { 700. } else { 20. };
-        if f.mode == Mode::Practice {
-            self.image(HUD + 20 + i as u32, [if flip { 1082. } else { -14. }, 98., 212., 80.], uv, WHITE);
-        }
-        self.image(HUD + 11, [x, 49., 560., 69.], uv, WHITE);
-        for (value, tex) in [(p.trail, 12), (p.hp, 13)] {
-            if tex == 12 && p.hp == p.trail {
-                continue;
+        let uv = if flip { [1., 0., -1., 1.] } else { FULL };
+        let x = if flip { 702. } else { 18. };
+        self.image(HUD + 20 + i as u32, [if flip { 1084. } else { -16. }, 99., 212., 87.], FULL, HUD_TINT);
+        self.image(HUD + 11, [x, 40.5, 560., 69.], uv, HUD_TINT);
+        // The two fills have different transparent borders. Keep the
+        // texture fixed relative to the clock and clip at the outside edge.
+        let mut fill = |slot, inner: f32, outer: f32, [u, v, du, dv]: [f32; 4], tint| {
+            if outer <= inner {
+                return;
             }
-            let fill = f32::from(value) / f32::from(crate::fight::LIFE);
-            let width = 516. * fill;
-            let left = if flip { x + 12. } else { x + 548. - width };
-            let uv = if flip { [0.99, 0., -fill * 0.98, 1.] } else { [0.99 - fill * 0.98, 0., fill * 0.98, 1.] };
-            let (y, h) = if tex == 12 { (66., 34.) } else { (59., 46.) };
-            if width > 0. {
-                self.image(HUD + tex, [left, y, width, h], uv, WHITE)
-            }
+            let width = outer - inner;
+            let start = u + du * (1. - inner / 518.);
+            let span = du * width / 518.;
+            let (left, uv) =
+                if flip { (714. + inner, [start, v, -span, dv]) } else { (566. - outer, [start - span, v, span, dv]) };
+            self.image(HUD + slot, [left, 65., width, 34.], uv, tint);
+        };
+        let hp = life_width(f32::from(p.hp));
+        if let Some((edge, t)) = p.trail() {
+            let alpha = (t * 430.).min(255.) as u8;
+            let green = (t * 190. + 64.) as u8;
+            // The outermost column is part of the bevel.
+            fill(12, hp, life_width(edge) - 2., [5. / 264., 0., 259. / 264., 1.], [228, green, 228, alpha]);
         }
+        fill(13, 0., hp, [3. / 264., 3.5 / 24., 257. / 264., 15.4 / 24.], HUD_TINT);
         if f.mode != Mode::Practice {
-            self.image(HUD + 15, [if flip { x + 8. } else { x + 344. }, 105., 208., 52.], uv, WHITE);
+            let w = 176. + 32. * f32::from(f.goal - 1);
+            self.image(HUD + 13 + u32::from(f.goal), [if flip { 707. } else { 573. - w }, 104., w, 52.], uv, HUD_TINT);
         }
         for n in 0..f.wins[i] {
-            let x = if flip { x + 2. + 32. * f32::from(n) } else { x + 510. - 32. * f32::from(n) };
-            self.pic(HUD + 19, [x, 104., 46., 49.]);
+            let x = if flip { 701. + 32. * f32::from(n) } else { 527. - 32. * f32::from(n) };
+            self.image(HUD + 19, [x, 103., 48., 52.], FULL, HUD_TINT);
         }
         // Eddy follows Mokujin in the gauge file.
         let n = match p.fighter {
@@ -125,9 +140,11 @@ impl Screen {
         ];
         let tall = matches!(n, 11 | 12 | 14 | 19 | 20 | 22 | 23 | 24 | 25 | 27 | 28 | 29 | 32);
         let w = widths[n] as f32 * 2.;
-        self.pic(
+        self.image(
             HUD + 22 + n as u32,
-            [if flip { 1241. - w } else { 44. }, if tall { 103. } else { 111. }, w, if tall { 51. } else { 34. }],
+            [if flip { 1239. - w } else { 45. }, if tall { 104. } else { 112.5 }, w, if tall { 54. } else { 36. }],
+            FULL,
+            HUD_TINT,
         );
     }
     fn announce(&mut self, id: u32, w: f32, h: f32, t: f32) {
@@ -190,13 +207,13 @@ impl Screen {
         }
         if f.mode == Mode::Practice {
             if !numeric {
-                self.pic(HUD + 10, [584., 47., 112., 69.]);
+                self.image(HUD + 10, [583., 46., 124., 77.], FULL, HUD_TINT);
             }
             self.stats(f);
         } else {
             let n = f.time.div_ceil(60);
-            for (x, d) in [(578., n / 10), (637., n % 10)] {
-                self.pic(HUD + u32::from(d), [x, 48., 66., 69.]);
+            for (x, d) in [(575., n / 10), (639., n % 10)] {
+                self.image(HUD + u32::from(d), [x, 43., 70., 76.], FULL, HUD_TINT);
             }
         }
         match f.phase {
@@ -247,9 +264,7 @@ impl Screen {
         } else if f.mode == Mode::Demo {
             self.body(640., 906., 24., Align::Center, GOLD, "DEMO");
         } else if let Some(row) = f.preview() {
-            self.bar([318., 744., 928., 122.], [0, 0, 0, 135]);
-            self.body(346., 755., 31., Align::Left, WHITE, &f.book(0).commands[row].name);
-            self.icons(&f.book(0).commands[row], 794.);
+            self.preview_commands(f, row);
         } else if f.mode == Mode::Arcade {
             let caption = match g.cursor {
                 2 => format!("{}   {:02}.{:02}", g.bout + 1, g.elapsed / 60, (g.elapsed % 60) * 100 / 60),
@@ -338,4 +353,29 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
         }
     }
     s.out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gauge_edges_at_measured_damage_totals() {
+        for (damage, edge) in [
+            (0, 1232),
+            (22, 1152),
+            (25, 1142),
+            (35, 1106),
+            (43, 1078),
+            (44, 1074),
+            (50, 1052),
+            (80, 944),
+            (113, 826),
+            (144, 714),
+        ] {
+            let width = life_width(f32::from(crate::fight::LIFE - damage));
+            assert_eq!(714. + width, edge as f32);
+            assert_eq!(566. - width, (1280 - edge) as f32);
+        }
+    }
 }

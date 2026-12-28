@@ -4,7 +4,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 2;
+// Confirmed receiving voice in the USA fighter banks.
+pub const KAZUYA: usize = 16;
+pub const KAZUYA_HURT: usize = 8;
+pub const VERSION: u32 = 5;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Combat {
@@ -38,6 +41,8 @@ pub struct Book {
     // Victim clips stored in the attacking fighter's motion bank.
     pub reactions: BTreeMap<u16, Receiver>,
     pub throws: Vec<Throw>,
+    // Shared rear, left and right catches for a standard grab.
+    pub positional: [Option<usize>; 3],
     pub commands: Vec<Command>,
 }
 
@@ -50,8 +55,34 @@ pub struct Receiver {
 #[derive(Serialize, Deserialize)]
 pub struct Command {
     pub name: String,
+    // The US command sheet uses private-use characters for pad glyphs.
+    pub notation: String,
+    pub prerequisites: Vec<u16>,
+    pub drill: u16,
+    pub recordings: Vec<Recording>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Recording {
+    pub setup: u16,
+    pub timing: u16,
     pub distance: u16,
     pub pads: Vec<(u16, u8)>,
+    // For each pad run, how many new command icons should light up.
+    pub cues: Vec<u8>,
+}
+
+impl Command {
+    pub fn demo(&self) -> &Recording {
+        &self.recordings[0]
+    }
+    pub fn defensive(&self) -> Option<&Recording> {
+        match self.drill {
+            1 | 3 => self.recordings.first(),
+            2 | 4 => self.recordings.get(1),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -66,6 +97,11 @@ pub struct Link {
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Strike {
+    pub clean: Option<CleanHit>,
+    pub charge: Option<Link>,
+    pub extended_string: bool,
+    pub limbs: [u8; 4],
+    pub parries: Vec<Parry>,
     pub motion: u16,
     pub first: u16,
     pub last: u16,
@@ -81,6 +117,20 @@ pub struct Strike {
     pub counter: Reaction,
 }
 
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct CleanHit {
+    pub distance: u16,
+    pub damage: u8,
+    pub hit: Reaction,
+}
+#[derive(Serialize, Deserialize)]
+pub struct Parry {
+    pub first: u16,
+    pub last: u16,
+    pub level: u8,
+    pub limb: u8,
+    pub to: u16,
+}
 #[derive(Clone, Copy, Default, Serialize, Deserialize)]
 pub struct Reaction {
     pub motion: u16,
@@ -91,8 +141,9 @@ pub struct Reaction {
     pub knockdown: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Sequence {
+    pub states: Vec<u16>,
     pub prefix: Vec<u16>,
     pub ticks: u16,
     pub input: Link,
@@ -103,6 +154,9 @@ pub struct Throw {
     pub command: Sequence,
     pub escape: u16,
     pub grab: u16,
+    pub range: u16,
+    pub end: u16,
+    pub travel: Vec<[i16; 2]>,
     pub first: u16,
     pub last: u16,
     pub attacker: u16,
@@ -112,9 +166,25 @@ pub struct Throw {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct StepMotion {
+    pub slot: u16,
+    pub travel: Vec<i16>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct DirectionChange {
+    pub directions: u16,
+    pub first: u16,
+    pub last: u16,
+    pub to: u16,
+    pub within: Option<u16>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct State {
+    pub step: Option<StepMotion>,
     pub attacks: Vec<Link>,
-    pub next: Vec<Link>,
+    pub next: Vec<DirectionChange>,
     pub end: u16,
     pub rest: u16,
 }

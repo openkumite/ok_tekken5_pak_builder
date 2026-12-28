@@ -18,8 +18,8 @@ const ITEMS: [&str; 10] = [
     "RETURN TO MODE SELECT",
 ];
 const HELP: [&str; 10] = [
-    "Basic Practice Mode.\nIt is possible to adjust training dummy settings.\nPress Left or Right to select another mode.",
-    "Resume training.",
+    "Basic Practice Mode.\nIt is possible to adjust training dummy settings.\nPress \u{e003}\u{e004} to select another mode.",
+    "Exit settings and return to game play.",
     "Browse the fighter's moves. Press J or K to play recorded inputs.",
     "Set the behavior of the training dummy in Freestyle.",
     "Choose normal or counter damage on the first hit.",
@@ -83,10 +83,10 @@ impl Screen {
         self.bar([0., 787., 1280., 173.], [0, 0, 0, 137]);
         let help = match (t.cursor, t.mode) {
             (0, Cpu) => {
-                "Practice against the CPU. Adjust the difficulty with CPU Level.\nPress Left or Right to select another mode."
+                "Practice against the CPU. Adjust the difficulty with CPU Level.\nPress \u{e003}\u{e004} to select another mode."
             }
             (0, Defensive) => {
-                "Practice defense against moves from the opponent's Command List.\nPress Left or Right to select another mode."
+                "Practice defense against moves from the opponent's Command List.\nPress \u{e003}\u{e004} to select another mode."
             }
             (2, Defensive) => "Select the moves the CPU will use.\nTap H during practice to start or stop the drill.",
             (3, Defensive) => "Change the time between the opponent's attacks.",
@@ -103,8 +103,9 @@ impl Screen {
             ][t.dummy],
             _ => HELP[t.cursor],
         };
+        let mut cues = usize::MAX;
         for (i, line) in help.lines().enumerate() {
-            self.body(45., 811. + 39. * i as f32, 30., Align::Left, WHITE, line);
+            self.prompts(line, 811. + 39. * i as f32, false, &mut cues);
         }
     }
     fn buttons(&mut self, x: f32, y: f32, confirm: bool) {
@@ -127,42 +128,70 @@ impl Screen {
             WHITE,
         );
     }
-    pub(super) fn icons(&mut self, c: &Command, y: f32) {
-        let mut before = 0;
-        let mut inputs = vec![];
-        for (i, &(pad, ticks)) in c.pads.iter().enumerate() {
-            if pad & !before != 0 {
-                let arrow = match moves::direction(pad, 0) {
-                    128 => Some((470, 22)),
-                    256 => Some((37, 22)),
-                    512 => Some((383, 22)),
-                    16 => Some((141, 22)),
-                    64 => Some((231, 22)),
-                    2 => Some((450, 0)),
-                    4 => Some((486, 22)),
-                    8 => Some((450, 21)),
-                    _ => None,
-                };
-                // Some recordings roll through a cardinal for just one tick
-                // before a diagonal. Show the resulting diagonal once.
-                let roll = ticks == 1
-                    && pad & 15 == 0
-                    && c.pads.get(i + 1).is_some_and(|&(next, _)| next & pad == pad && (next & !15).count_ones() == 2);
-                if let Some((u, v)) = arrow
-                    && !roll
-                    && pad & !before & !15 != 0
-                {
-                    inputs.push((u, v, 19, 20));
-                }
-                if pad & 15 != 0 {
-                    inputs.push(((pad & 15) * 24, 0, 24, 22));
+    // The notation is a line of text from the disc. It distinguishes
+    // taps from held directions, and includes the setup for each move.
+    fn prompts(&mut self, text: &str, y: f32, right: bool, cues: &mut usize) {
+        let line = text.chars().map(Prompt::new);
+        let width: f32 = line.clone().map(|p| p.width()).sum();
+        let available = if right { 868. } else { 1180. };
+        let scale = (available / width.max(1.)).min(1.);
+        let mut x = if right { 1213. - width * scale } else { 45. };
+        for (p, ch) in line.zip(text.chars()) {
+            let mut tint = WHITE;
+            if ('\u{e000}'..='\u{e023}').contains(&ch) {
+                if *cues == 0 {
+                    tint = [59, 59, 59, 255];
+                } else {
+                    *cues -= 1;
                 }
             }
-            before = pad;
+            let w = p.width() * scale;
+            match p {
+                Prompt::Text(ch) => self.body(x, y, 31. * scale, Align::Left, WHITE, ch.encode_utf8(&mut [0; 4])),
+                Prompt::Tile([u, v, du, dv]) => {
+                    let h = f32::from(dv) * 2.16 * scale;
+                    self.image(
+                        FONT,
+                        [x, y - h * 0.5, w, h],
+                        [f32::from(u) / 504., f32::from(v) / 80., f32::from(du) / 504., f32::from(dv) / 80.],
+                        tint,
+                    );
+                }
+                Prompt::Square => self.bar([x + 2., y - w * 0.4, w * 0.8, w * 0.8], WHITE),
+            }
+            x += w;
         }
-        for (i, (u, v, w, h)) in inputs.into_iter().rev().take(19).enumerate() {
-            self.tile(1168. - i as f32 * 44., y, u, v, w, h);
+    }
+
+    fn command_row(&mut self, c: &Command, y: f32, h: f32, selected: bool, cues: &mut usize) {
+        let color = if selected { [170, 15, 14, 141] } else { [0, 0, 0, 143] };
+        let rim = if selected { [244, 95, 95, 140] } else { [138, 138, 138, 75] };
+        self.bar([296., y, 956., h], color);
+        for r in [[296., y, 956., 3.], [296., y + h - 3., 956., 3.], [296., y, 3., h], [1249., y, 3., h]] {
+            self.bar(r, rim);
         }
+        self.body(356., y + 22., 31., Align::Left, WHITE, &c.name);
+        self.prompts(&c.notation, y + 61., true, cues);
+    }
+
+    pub(super) fn preview_commands(&mut self, f: &Fight, row: usize) {
+        let commands = &f.book(0).commands;
+        let current = &commands[row];
+        // Each marked pad run lights the next indicated number of icons.
+        // Advance them with the replay clock, including its hit-stop pauses.
+        let mut cues = f.playback.map_or(usize::MAX, |(_, run, held)| {
+            current.demo().cues.iter().take(run + usize::from(held > 0)).map(|&n| usize::from(n)).sum()
+        });
+        let count = (current.prerequisites.len() + 1) as f32;
+        let h = (640. / count).min(128.);
+        let mut y = 858. - h * count;
+        for &prior in &current.prerequisites {
+            if let Some(c) = commands.get(usize::from(prior)) {
+                self.command_row(c, y, h, false, &mut cues);
+                y += h;
+            }
+        }
+        self.command_row(current, y, h, false, &mut cues);
     }
     pub(super) fn commands(&mut self, f: &Fight, row: usize) {
         let side = f.list_side();
@@ -174,20 +203,13 @@ impl Screen {
         self.image(STRIP + 7, [0., 77., 300., 408.], [0., 0., 1., 1.], [255, 255, 255, 132]);
         self.pic(front::face(f.players[side].fighter), [92., 164., 112., 120.]);
         self.body(154., 358., 30., Align::Center, WHITE, &format!("{} / {}", row + 1, f.list_len()));
+        let mut cues = usize::MAX;
         let start = row.saturating_sub(4).min(f.list_len().saturating_sub(6));
         for (j, visible) in (start..f.list_len()).take(6).enumerate() {
             let id = f.command_id(visible);
             let c = &cmds[id];
             let y = 86. + j as f32 * 128.;
-            let selected = row == visible;
-            let color = if selected { [170, 15, 14, 141] } else { [0, 0, 0, 143] };
-            let rim = if selected { [244, 95, 95, 140] } else { [138, 138, 138, 75] };
-            self.bar([296., y, 953., 127.], color);
-            for r in [[296., y, 953., 3.], [296., y + 124., 953., 3.], [296., y, 3., 127.], [1246., y, 3., 127.]] {
-                self.bar(r, rim);
-            }
-            self.body(354., y + 24., 31., Align::Left, WHITE, &c.name);
-            self.icons(c, y + 63.);
+            self.command_row(c, y, 128., row == visible, &mut cues);
             if side == 1 && !f.drill.choices.contains(&id) {
                 self.bar([300., y + 3., 945., 121.], [0, 0, 0, 96]);
             }
@@ -232,29 +254,35 @@ impl Screen {
                 34.,
                 Align::Center,
                 orange,
-                if p.last_damage > 0 { "( 100 % )" } else { "(          % )" },
+                &if p.last_damage > 0 { format!("( {:3} % )", p.damage_percent) } else { "(          % )".to_owned() },
             );
-            if p.combo > 1 {
+            if p.throw_damage && p.combo > 0 {
+                self.body(90., 506., 36., Align::Left, orange, &format!("{}  DAMAGE", p.damage));
+            } else if p.combo > 1 {
                 self.body(108., 458., 43., Align::Left, [255, 255, 0, 255], &format!("{}  HIT COMBO", p.combo));
                 self.body(90., 506., 36., Align::Left, orange, &format!("{}  DAMAGE", p.damage));
             }
-            if p.counter {
+            if p.damage_percent == 150 {
+                self.body(64., 261., 33., Align::Left, [255, 19, 13, 255], "CLEAN");
+            } else if p.counter {
                 self.body(64., 261., 33., Align::Left, [255, 19, 13, 255], "COUNTER");
             }
             for &(h, level) in f.marks.iter().flatten() {
                 let tex = match level {
                     1 => 2,
                     5 => 0,
+                    7 => 3,
                     _ => 1,
                 };
                 let scale = 320. * (3.75 / (1.77 + p.pos.distance(q.pos))).min(1.);
-                let x = 640. + (h.point - (p.pos + q.pos) * 0.5).dot(f.axis()) * scale;
+                let x = 640. + (h.point - (p.pos + q.pos) * 0.5).dot(f.screen_axis()) * scale;
                 let y = 480. - (h.height - 1.12) * scale;
                 let opacity = (54 - h.age).saturating_mul(13);
                 let tint = [255, 255, 255, opacity];
                 let uv = [0., 0., 1., 1.];
-                self.image(LEVEL + 3 + tex, [x - 84., y - 84., 168., 168.], uv, tint);
-                self.image(LEVEL + tex, [x - 75., y - 47., 150., 94.], uv, tint);
+                let glow = if level == 7 { 0 } else { tex };
+                self.image(LEVEL + 4 + glow, [x - 100., y - 100., 200., 200.], uv, tint);
+                self.image(LEVEL + tex, [x - 78., y - 72., 156., 144.], uv, tint);
             }
         }
         if t.stats == 2 {
@@ -279,6 +307,64 @@ impl Screen {
             self.body(1234., 862., 30., Align::Right, color, hint);
         } else if t.mode == Defensive && !f.drill.choices.is_empty() {
             self.body(1234., 876., 31., Align::Right, WHITE, if f.drill.running { "Stop   H" } else { "Play   H" });
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Prompt {
+    Text(char),
+    Tile([u16; 4]),
+    Square,
+}
+
+impl Prompt {
+    fn new(c: char) -> Self {
+        // Outline arrows are taps, solid arrows are holds. The next
+        // bank uses the four attack bits as an index into the atlas.
+        const ARROWS: [[u16; 4]; 16] = [
+            [450, 0, 19, 20],
+            [486, 22, 18, 20],
+            [450, 21, 19, 20],
+            [140, 22, 22, 18],
+            [231, 22, 20, 18],
+            [469, 21, 19, 20],
+            [37, 22, 17, 20],
+            [383, 22, 20, 19],
+            [404, 22, 18, 19],
+            [54, 22, 17, 19],
+            [423, 22, 18, 19],
+            [252, 23, 22, 16],
+            [275, 23, 22, 16],
+            [0, 22, 19, 19],
+            [71, 22, 16, 19],
+            [19, 22, 18, 19],
+        ];
+        match c {
+            '\u{e000}'..='\u{e00f}' => Self::Tile(ARROWS[c as usize - 0xe000]),
+            '\u{e015}'..='\u{e023}' => Self::Tile([(c as u16 - 0xe014) * 24, 0, 24, 22]),
+            '☆' => Self::Tile([300, 39, 16, 15]),
+            '【' => Self::Tile([86, 22, 10, 19]),
+            '】' => Self::Tile([169, 22, 9, 19]),
+            '■' => Self::Square,
+            '（' => Self::Text('('),
+            '）' => Self::Text(')'),
+            '～' => Self::Text('~'),
+            '・' => Self::Text('.'),
+            _ => Self::Text(c),
+        }
+    }
+    fn width(self) -> f32 {
+        match self {
+            Self::Text(c) => letters::small_width(c, 31.),
+            Self::Square => 24.,
+            Self::Tile([_, _, w, _]) => {
+                if w >= 17 {
+                    46.
+                } else {
+                    f32::from(w) * 2.2
+                }
+            }
         }
     }
 }
