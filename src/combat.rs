@@ -73,6 +73,22 @@ impl<'a> List<'a> {
         let end = self.cancels(m)?;
         h(end.last().context("no end entry")?, 20)
     }
+    // A string may pass through a clip with no active frame, e.g. the
+    // preparation before the fourth kick in Jin's ten-hit command. Only
+    // follow these if the terminal record points directly to a strike.
+    fn preparation(&self, m: &[u8]) -> Result<Option<u16>> {
+        if h(m, 68)? != 0 {
+            return Ok(None);
+        }
+        let list = self.cancels(m)?;
+        let end = list.last().context("missing exit")?;
+        let to = h(end, 8)?;
+        if to == 0 || to >= 0x8000 {
+            return Ok(None);
+        }
+        let next = self.row(11, usize::from(to))?;
+        Ok((h(next, 68)? != 0 && index(next, 32)? != 0 && index(self.hit(next)?, 4)? <= 255).then_some(to))
+    }
     fn links(&self, from: &[u8]) -> Result<Vec<Link>> {
         let mut links = vec![];
         for c in self.cancels(from)? {
@@ -90,11 +106,11 @@ impl<'a> List<'a> {
                 continue;
             }
             let m = self.row(11, to as usize)?;
-            if h(m, 68)? == 0 || index(m, 32)? == 0 {
-                continue;
-            }
-            let hit = self.row(2, index(m, 32)?)?;
-            if index(hit, 4)? > 255 {
+            if h(m, 68)? == 0 {
+                if h(from, 68)? == 0 || self.preparation(m)?.is_none() {
+                    continue;
+                }
+            } else if index(m, 32)? == 0 || index(self.row(2, index(m, 32)?)?, 4)? > 255 {
                 continue;
             }
             let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
@@ -163,27 +179,44 @@ impl<'a> List<'a> {
         }
         Ok(states)
     }
+    // Zero-input cancels can continue a single animation through several
+    // hit records, or start another motion without a new button edge.
+    fn automatic(&self, id: u16, m: &[u8]) -> Result<Option<Link>> {
+        for c in self.cancels(m)? {
+            if u32_at(c, 0)? != 0 || index(c, 4)? != 0 || !matches!(index(c, 12)?, 9 | 13 | 14 | 32) {
+                continue;
+            }
+            let to = h(c, 8)?;
+            let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
+            if to >= 0x8000 || to == id || switch == 0 || first > last || switch < h(m, 68)? || switch > 255 {
+                continue;
+            }
+            let target = self.row(11, usize::from(to))?;
+            if h(target, 68)? == 0 || index(target, 32)? == 0 || index(self.hit(target)?, 4)? > 255 {
+                continue;
+            }
+            return Ok(Some(Link { buttons: 0, directions: 0, first, last, switch, to }));
+        }
+        Ok(None)
+    }
     fn reaction(&self, r: &[u8], slot: usize, push: usize) -> Result<Reaction> {
         let n = h(r, slot)?;
         if n == 0 || n >= 0x8000 {
             return Ok(Reaction::default());
         }
         let m = self.row(11, n as usize)?;
-        let mut motion = h(m, 8)?;
-        let name = self.name(m)?;
-        let knockdown =
-            name.starts_with("sDw_") || name.starts_with("aDw_") || name.contains("_PNG") || name.starts_with("Dw_");
-        // A custom reaction belongs to the attacker. Only common poses can
-        // be played on an arbitrary opponent without a second rig.
-        if motion & 0x8000 == 0 {
-            motion = 0
-        }
+        let motion = h(m, 8)?;
+        // Terminal state aliases 4..14 lead to face-up/down poses. Several
+        // reactions with names starting in "sDw" actually return to standing.
+        let end = self.cancels(m)?;
+        let terminal = h(end.last().context("reaction without a terminal state")?, 8)?;
+        let knockdown = (0x8004..=0x800e).contains(&terminal);
         let p = self.row(3, index(r, push)?)?;
         let mut delta = [0; 8];
         for (i, d) in delta.iter_mut().enumerate().take(index(p, 4)?) {
             *d = h(self.row(4, index(p, 8)?.saturating_add(i))?, 0)? as i16;
         }
-        Ok(Reaction { motion, frames: self.duration(m)?, push: delta, knockdown })
+        Ok(Reaction { motion, frames: self.duration(m)?, push: delta, slide: (h(p, 0)?, h(p, 2)? as i16), knockdown })
     }
     // A hit list can begin with conditional (e.g. airborne) records.
     // 321 terminates a requirement list; use the normal standing record.
@@ -305,7 +338,7 @@ impl Source<'_> {
             let prev = previous.unwrap_or(p);
             previous = Some(p);
             travel.push([(p[0] - prev[0]).round() as i16, (p[2] - prev[2]).round() as i16]);
-            if !(first.saturating_sub(1)..=last).contains(&(t as u16)) {
+            if first == 0 || !(first.saturating_sub(1)..=last).contains(&(t as u16)) {
                 continue;
             }
             rig[0].t = p;
@@ -340,6 +373,12 @@ impl Source<'_> {
             level,
             damage: u8::try_from(index(hit, 4)?).unwrap_or(0),
             links: l.links(m)?,
+            automatic: if let Some(to) = l.preparation(m)? {
+                let switch = end.saturating_sub(1);
+                Some(Link { buttons: 0, directions: 0, first: switch, last: switch, switch, to })
+            } else {
+                l.automatic(id, m)?
+            },
             travel,
             contacts,
             hit: l.reaction(reaction, 52, 0)?,
@@ -514,9 +553,34 @@ impl Source<'_> {
             }
             let strike = self.strike(id).with_context(|| format!("strike {id}"))?;
             todo.extend(strike.links.iter().map(|l| l.to));
+            if let Some(link) = strike.automatic {
+                todo.push_back(link.to);
+            }
             strikes.insert(id, strike);
         }
         ensure!(!strikes.is_empty(), "no strikes");
+        let mut reactions = BTreeMap::new();
+        for attack in strikes.values() {
+            for r in [attack.hit, attack.guard, attack.counter] {
+                if r.motion & 0xc000 == 0x4000 && !reactions.contains_key(&r.motion) {
+                    let off = self.own.offsets.get((r.motion & 0x3fff) as usize).context("invalid reaction index")?;
+                    let frames = self.own.decode(*off)?;
+                    ensure!(!frames.is_empty(), "empty reaction");
+                    // Model placement removes ground motion. Keep the motion
+                    // of the receiver in the simulation, like the attacker's.
+                    let mut previous = None;
+                    let travel = frames
+                        .iter()
+                        .map(|frame| {
+                            let (pos, _) = motion::pose(frame, self.scale);
+                            let prev = previous.replace(pos).unwrap_or(pos);
+                            [(pos[0] - prev[0]).round() as i16, (pos[2] - prev[2]).round() as i16]
+                        })
+                        .collect();
+                    reactions.insert(r.motion, crate::book::Receiver { frames, travel });
+                }
+            }
+        }
         Ok(Book {
             skeleton: model[3].to_vec(),
             helpers: helpers::params(model[8])?,
@@ -526,6 +590,7 @@ impl Source<'_> {
             dash: [movement(0x8001)?, movement(0x8002)?],
             win: special("_Win_A")?,
             intro: special("_Start_A")?,
+            reactions,
             throws,
             techniques,
             base: h(l.0, 0x1c)?,
@@ -605,7 +670,7 @@ pub fn add(disc: &Disc, files: &dyn Vfs) -> Result<()> {
     let combat = Combat { fighters, arenas, common: bytes };
     files.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
     let mut index: serde_json::Value = serde_json::from_slice(&files.read("manifest.json")?)?;
-    index["combat"] = serde_json::json!({"file":"t5/combat.t5","version":1});
+    index["combat"] = serde_json::json!({"file":"t5/combat.t5","version":crate::book::VERSION});
     files.write("manifest.json", &serde_json::to_vec(&index)?)
 }
 

@@ -2,7 +2,7 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Version 0.3 can update a version 0.2 pak** without rereading the disc. Both use pak data version 2. Earlier paks need a fresh conversion. The [combat notes](docs/combat.md) cover the PCSX2 comparison, tested inputs and known differences.
+**Version 0.4 requires a fresh conversion from your disc.** Pak data version 3 adds automatic follow-ups, knockback and opponent animations. You can keep your old pak by choosing a new output path. The [combat notes](docs/combat.md) cover the PCSX2 comparison, tested inputs and known differences.
 
 ## Build a pak
 
@@ -37,7 +37,7 @@ On the first row, **K** starts a quick fight and **J** starts a CPU demo. Press 
 
 Press **Enter** to pause. Move between settings with Up and Down, change a value with Left and Right, and confirm an action with J or K. Enter resumes. Freestyle supports a standing dummy, guard, crouch, low guard and CPU control. A standing dummy can attempt a jab after hit stun. Defensive training repeats a jab. Other settings show recent inputs, damage, spacing and animation frames. Health recovers after two seconds without contact.
 
-From the top row, **K** opens the command list and **J** resets the positions. Up and Down move one entry, Left and Right move six. Enter, J or K plays the recorded inputs against an articulated target on a separate practice floor. The demo returns to the same entry automatically. Press Esc to return early, then Esc to close the list. Jinpachi has no recorded list.
+From the top row, **K** opens the command list and **J** resets the positions. Up and Down move one entry, Left and Right move six. Enter, J or K plays the recorded inputs against an articulated target on a separate practice floor. The demo returns to the same entry automatically. Press Esc to return early, then Esc, U or I to close the list. Turn on Command Capture before opening the list to see the input notation and mapping status. Jinpachi has no recorded list.
 
 ### Fight controls
 
@@ -60,6 +60,7 @@ For two players on one keyboard, use WASD and F, G, V, B for player one. Player 
 ## What to try
 
 - Choose Jin and Kazuya in Practice. Walk forward for about half a second, release Right, then press U followed quickly by I. The two hits should deal 7 and 12 damage. Compare with the first command list replay. The game displays hit count, total damage and attack height.
+- With Jin in range, press U and I together for Median Line Destruction. The four hits deal 22 in total. Compare that with pressing U, I and then J in quick succession for Left Right Axe Kick. That sequence deals 43. Substituting K for J gives the spinning hook kick sequence for 41.
 - Face right as Kazuya. Try Down + Right + I. Then tap Right, release to neutral, press Down and roll to Down + Right + I. These take different routes through the movement tables.
 - Move close and press U + J or I + K to see the two paired throws. A second player can break the corresponding grab by pressing the matching punch on their controller.
 
@@ -67,7 +68,7 @@ Command notation uses **f** for toward the opponent, **b** for away, **d** for d
 
 ## What is included
 
-The fighter selector has 33 fighters and 79 named costumes. The converter’s extra placeholder stays in the asset index. The pak also contains 693 customization items, 18 stages including Empty, menu and effect pictures, music, and selected battle voices and sound effects. The renderer blends weighted joints, plays crowd and scenery animations and handles scrolling textures. Life bars, round calls, portraits, arena thumbnails and the animated impact effects use graphics from the local conversion. Some materials, lighting, camera moves, animation transitions and sound cues differ from the original.
+The fighter selector has 33 fighters and 79 named costumes. The converter’s extra placeholder stays in the asset index. The pak also contains 693 customization items, 18 stages including Empty, menu and effect pictures, music, and selected battle voices and sound effects. The renderer blends weighted joints, plays crowd and scenery animations and handles scrolling textures. Menu lettering, command icons, life bars, round calls, portraits, arena thumbnails and the animated impact effects use graphics from the local conversion. Some materials, lighting, camera moves, animation transitions and sound cues differ from the original.
 
 The command list has 2,971 named entries across the roster. Each entry plays its first recorded input sequence. “Button sequence mapped” means the input checker found a route for the button presses. It cannot confirm the intended move, contact or damage. “Front throw input” includes the opening grab of some longer sequences. “Partial input support” means at least one step could not be resolved. The [combat notes](docs/combat.md) explain what is decoded and where the simulation still makes estimates.
 

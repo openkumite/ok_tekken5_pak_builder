@@ -116,17 +116,10 @@ impl Screen {
             x += advance(c);
         }
     }
-    pub(super) fn body(&mut self, x: f32, y: f32, size: f32, align: Align, color: Color, msg: &str) {
-        for (dx, dy) in [(2.5, 2.5), (-1.6, 1.4), (0., -1.8)] {
-            self.label(x + dx, y + dy, size, align, [0, 0, 0, 244], msg);
-        }
-        self.label(x + 0.9, y, size, align, color, msg);
-        self.label(x, y, size, align, color, msg);
-    }
     pub(super) fn background(&mut self, t: u32) {
         self.pic(ARENA + 13, [0., -36., 1280., 1019.]);
-        self.bar([0., 0., 1280., 960.], [12, 24, 48, 23]);
-        self.image(ARENA + 12, [287., 581., 705., 120.], [0., 0., 1., 1.], [160, 197, 255, 141]);
+        self.bar([0., 0., 1280., 960.], [12, 24, 48, 12]);
+        self.image(ARENA + 12, [287., 581., 705., 120.], [0., 0., 1., 1.], [160, 197, 255, 192]);
         let a = t as f32 * 0.026;
         for i in 0..2 {
             let sign = if i == 0 { 1. } else { -1. };
@@ -134,7 +127,7 @@ impl Screen {
                 ARENA + 3,
                 [if i == 0 { -165. } else { 1000. }, 72., 454., 454.],
                 [0., 0., 1., 1.],
-                [255, 198, 218, (156. + 50. * (a * sign).sin()) as u8],
+                [255, 198, 218, (187. + 60. * (a * sign).sin()) as u8],
             );
             let x = 640. + sign * 520. * a.sin();
             let end = 640. - sign * 460. * (a + 0.8).sin();
@@ -152,9 +145,9 @@ impl Screen {
     }
     pub(super) fn row(&mut self, i: usize, selected: bool, text: &str) {
         let y = 102. + 55.7 * i as f32;
-        self.image(MODE + 2, [80., y - 34., 1200., 69.], [0., 0., 1., 1.], WHITE);
+        self.image(MODE + 2, [80., y - 34., 1200., 69.], [0., 0., 1., 1.], [255, 255, 255, 207]);
         if selected {
-            self.image(MODE + 4, [80., y - 50., 1200., 100.], [0., 0., 1., 1.], [255, 255, 255, 197]);
+            self.image(MODE + 4, [80., y - 50., 1200., 100.], [0., 0., 1., 1.], [255, 255, 255, 226]);
         }
         self.letters(110., y, text, if selected { [255, 239, 0, 255] } else { [203, 207, 222, 255] }, Align::Left);
     }
@@ -175,8 +168,19 @@ impl Screen {
         }
         self.bar([0., 787., 1280., 173.], [0, 0, 0, 144]);
         self.bar([0., 786., 1280., 1.], [255, 255, 255, 55]);
-        let caption =
-            if options { "Set CPU difficulty by pressing Up or Down.\nPress Enter to apply." } else { CAPTION[cursor] };
+        let description;
+        let caption = if options {
+            let level = ["Easy", "Medium", "Hard", "Very Hard", "Ultra Hard"][cursor];
+            let detail =
+                ["for beginners", "for intermediates", "for experienced players", "for experts", "maximum difficulty"]
+                    [cursor];
+            description = format!(
+                "Set CPU difficulty by pressing Up or Down.\nBegin game on {level} ({detail}).\nPress Enter to apply.\nYou can change this setting in Options."
+            );
+            description.as_str()
+        } else {
+            CAPTION[cursor]
+        };
         if !options {
             self.letters(46., 810., rows[cursor], [255, 140, 23, 255], Align::Left);
         }
@@ -199,7 +203,7 @@ impl Screen {
         for (i, &p) in g.picks.iter().enumerate().take(side + 1) {
             let x = if i == 0 { 320. } else { 960. };
             let w = if versus { 1140. } else { 1024. };
-            let shift = if i == 0 { 103. } else { -120. };
+            let shift = if i == 0 { 122. } else { -126. };
             let uv = if i == 0 { [0., 0., 1., 1.] } else { [1., 0., -1., 1.] };
             if data.model(p).portrait.is_some() {
                 self.image(p.id as u32, [x + shift - w / 2., if versus { -68. } else { -38. }, w, w * 1.06], uv, WHITE);

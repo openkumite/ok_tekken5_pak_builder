@@ -4,6 +4,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+pub const VERSION: u32 = 2;
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Combat {
     pub fighters: Vec<Book>,
@@ -33,8 +35,16 @@ pub struct Book {
     pub openers: Vec<Link>,
     pub strikes: BTreeMap<u16, Strike>,
     pub techniques: Vec<Sequence>,
+    // Victim clips stored in the attacking fighter's motion bank.
+    pub reactions: BTreeMap<u16, Receiver>,
     pub throws: Vec<Throw>,
     pub commands: Vec<Command>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Receiver {
+    pub frames: Vec<ok_tekken5_converter::motion::Frame>,
+    pub travel: Vec<[i16; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,6 +73,7 @@ pub struct Strike {
     pub level: u8,
     pub damage: u8,
     pub links: Vec<Link>,
+    pub automatic: Option<Link>,
     pub travel: Vec<[i16; 2]>,
     pub contacts: Vec<[i16; 3]>,
     pub hit: Reaction,
@@ -75,6 +86,8 @@ pub struct Reaction {
     pub motion: u16,
     pub frames: u16,
     pub push: [i16; 8],
+    // Additional travel in millimetres per frame, with its duration.
+    pub slide: (u16, i16),
     pub knockdown: bool,
 }
 

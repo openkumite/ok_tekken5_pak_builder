@@ -14,7 +14,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Tekken 5",
     version: env!("CARGO_PKG_VERSION"),
-    data: 2,
+    data: 3,
     stage: Some("ALPHA"),
     inputs: &[Input {
         id: pack::KIND,
@@ -24,7 +24,7 @@ pub const GAME: Game = Game {
         required: true,
         kind: InputKind::Image,
         types: &[],
-        bytes: 2_410_000_000,
+        bytes: 2_425_000_000,
         optional: &[Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES }],
     }],
 };

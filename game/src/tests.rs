@@ -175,10 +175,62 @@ fn practice_plays_button_sequence() {
     assert!(f.paused);
     assert_eq!(f.players[1].hp, LIFE);
     assert_eq!(f.ticks, 0);
+    f.tick(&key(Key::Button(0)));
+    assert!(f.paused && f.list.is_none());
+    f.tick(&key(Key::Button(3)));
     f.tick(&key(Key::Button(2)));
     f.tick(&key(Key::Back));
     assert_eq!(f.list, Some(0));
     assert!(f.preview().is_none());
+}
+#[test]
+fn automatic_hit_keeps_time_and_buffered_input_takes_priority() {
+    for (branch, second_frame, damage) in [(false, 15, 15), (true, 8, 12)] {
+        let mut f = close(Mode::Practice);
+        let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        b.strikes.get_mut(&1).unwrap().automatic =
+            Some(Link { buttons: 0, directions: 0, first: 8, last: 8, switch: 8, to: 3 });
+        let m = b.strikes.get_mut(&3).unwrap();
+        m.first = 15;
+        m.last = 16;
+        let mut hits = vec![];
+        for frame in 0..40 {
+            let pad = if frame == 0 {
+                1
+            } else if branch && frame == 4 {
+                2
+            } else {
+                0
+            };
+            if f.tick(&pads(pad, 0)) == Event::Hit {
+                let p = f.players[0];
+                hits.push((p.frame, p.last_damage));
+            }
+        }
+        assert_eq!(hits, [(8, 8), (second_frame, damage)]);
+        assert_eq!(f.players[1].hp, LIFE - 8 - damage);
+        assert_eq!(f.marks.iter().flatten().count(), 2);
+        for _ in 0..60 {
+            f.tick(&Input::default());
+        }
+        assert!(f.marks.iter().all(Option::is_none));
+    }
+}
+#[test]
+fn knockdown_slides_and_plays_a_get_up_before_control_returns() {
+    let mut f = close(Mode::Practice);
+    let r = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
+    r.knockdown = true;
+    r.frames = 12;
+    r.slide = (10, 70);
+    let mut actions = vec![];
+    for frame in 0..64 {
+        f.tick(&pads(if frame == 0 { 1 } else { 0 }, 0));
+        actions.push(f.players[1].action);
+    }
+    assert_eq!(actions.iter().filter(|&&a| a == Action::Rise).count(), 24);
+    assert_eq!(f.players[1].action, Action::Idle);
+    assert!((f.players[1].pos.x - 1.22).abs() < 0.001);
 }
 #[test]
 fn active_window_only_hits_once_and_followups_expire() {
@@ -273,7 +325,21 @@ fn disc_roster_and_commands() -> Result<()> {
             assert!(caught && hit && f.pair.is_none(), "throw {id} for {i} did not complete");
         }
         for m in b.strikes.values() {
+            let mut seen = std::collections::BTreeSet::new();
+            let mut next = m.automatic;
+            while let Some(l) = next {
+                assert!(seen.insert(l.to), "automatic loop at {i} {}", l.to);
+                next = b.strikes[&l.to].automatic;
+            }
+            for r in [m.hit, m.guard, m.counter] {
+                if r.motion & 0xc000 == 0x4000 {
+                    assert!(!b.reactions[&r.motion].frames.is_empty());
+                }
+            }
             assert!(m.first <= m.last && m.last < m.end);
+            if m.first == 0 {
+                assert!(m.automatic.is_some());
+            }
             for l in &m.links {
                 assert!(b.strikes.contains_key(&l.to));
             }
@@ -325,6 +391,81 @@ fn disc_roster_and_commands() -> Result<()> {
     }
     assert_eq!(steps.button(b, 2, 8).unwrap().to, 476);
     assert_eq!(moves::opener(b, 2, 8).unwrap().to, 478);
+    eprintln!(
+        "{} automatic links, {} target poses",
+        data.fighters.iter().flat_map(|b| b.strikes.values()).filter(|s| s.automatic.is_some()).count(),
+        data.fighters.iter().map(|b| b.reactions.len()).sum::<usize>()
+    );
+    // The command list and ordinary pad input must use the same combat rules.
+    // Compare individual damage events as well as the final counter. A late
+    // second button in the axe kick path replaces the second punch.
+    for (row, expected) in [
+        (0, &[7u8, 12][..]),
+        (1, &[7, 11, 25]),
+        (2, &[7, 12, 22]),
+        (3, &[6, 10, 10, 10, 10]),
+        (10, &[5, 5, 5, 7]),
+        (19, &[15]),
+        (39, &[15]),
+        (55, &[12, 7, 7, 10, 8, 8, 8, 10, 18, 25]),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        f.paused = true;
+        f.list = Some(row);
+        f.tick(&key(Key::Start));
+        let mut hits = vec![];
+        let mut rising = false;
+        let mut distance = 0.0_f32;
+        for _ in 0..600 {
+            let event = f.tick(&Input::default());
+            if f.list.is_some() {
+                break;
+            }
+            let [a, b] = f.players;
+            rising |= b.action == Action::Rise;
+            distance = distance.max(a.pos.distance(b.pos));
+            if event == Event::Hit {
+                hits.push(a.last_damage);
+                // A ten-hit string has gaps in which the target can recover.
+                if row != 55 {
+                    assert_eq!(usize::from(a.combo), hits.len(), "Jin row {row}");
+                    assert_eq!(a.damage, hits.iter().copied().map(u16::from).sum::<u16>());
+                }
+                if hits.len() == expected.len() && matches!(row, 1 | 2 | 19) {
+                    assert_eq!(matches!(b.action, Action::Stun(_, _, true)), matches!(row, 1 | 2));
+                }
+            }
+        }
+        assert_eq!(hits, expected, "Jin row {row}");
+        assert_eq!(f.list, Some(row));
+        assert!(f.paused);
+        match row {
+            1 | 2 => assert!(rising),
+            19 => assert!(!rising),
+            10 => assert!(distance > 1.85),
+            _ => {}
+        }
+        if row == 2 {
+            assert!(distance > 3.5);
+        }
+    }
+    for (gap, inputs, expected) in [
+        (1.3, &[(0, 3)][..], &[5u8, 5, 5, 7][..]),
+        (1.3, &[(0, 1), (1, 3)], &[5, 5, 5, 7]),
+        (1.5, &[(0, 1), (9, 2), (15, 4)], &[7, 11, 25]),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        f.players[0].pos.y = -gap * 0.5;
+        f.players[1].pos.y = gap * 0.5;
+        let mut hits = vec![];
+        for t in 0..110 {
+            let pad = inputs.iter().find(|(when, _)| *when == t).map_or(0, |&(_, pad)| pad);
+            if f.tick(&pads(pad, 0)) == Event::Hit {
+                hits.push(f.players[0].last_damage);
+            }
+        }
+        assert_eq!(hits, expected);
+    }
     let jin = &data.fighters[10];
     let mut evil = moves::Footwork::default();
     for dir in [32, 16, 32, 64] {
@@ -524,6 +665,7 @@ fn load_every_stage_and_costume() -> Result<()> {
                 Action::Side(true),
                 Action::Side(false),
                 Action::Win,
+                Action::Rise,
                 Action::Down,
             ]
             .into_iter()

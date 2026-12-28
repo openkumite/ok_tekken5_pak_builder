@@ -39,6 +39,10 @@ fn grid_index(id: usize) -> usize {
 }
 
 #[derive(Deserialize)]
+struct CombatIndex {
+    version: u32,
+}
+#[derive(Deserialize)]
 struct Catalog {
     pack: String,
     format: u32,
@@ -46,6 +50,8 @@ struct Catalog {
     stages: Vec<Stage>,
     items: Vec<Item>,
     music: Vec<Song>,
+    #[serde(rename = "combat")]
+    combat_index: Option<CombatIndex>,
     #[serde(skip)]
     roster: Vec<Person>,
     #[serde(skip)]
@@ -110,8 +116,12 @@ impl Catalog {
             );
             ensure!(c.clips.iter().any(|(n, _)| n == &c.stance), "Missing stance for {}", c.name);
         }
+        ensure!(
+            data.combat_index.as_ref().is_some_and(|c| c.version == book::VERSION),
+            "Rebuild the pak from the disc for the new combat data"
+        );
         let bytes =
-            sdk::file("assets/t5/combat.t5").context("Rebuild the pak with the v0.2 builder for disc fight data")?;
+            sdk::file("assets/t5/combat.t5").context("Rebuild the pak with the v0.4 builder for disc fight data")?;
         let combat: book::Combat = postcard::from_bytes(&bytes)?;
         ensure!(
             data.roster.len() == 33 && combat.fighters.len() == 33 && combat.arenas.len() == 18,

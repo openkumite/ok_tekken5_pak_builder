@@ -134,6 +134,19 @@ pub fn notation(c: &crate::book::Command) -> String {
     keys.join("  ")
 }
 
+// An input may replace the next hit *before* its active frame, or lead
+// into a later hit on the same animation. Restart only on a fresh clip.
+pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>) -> Option<(u16, u16)> {
+    let m = &b.strikes[&id];
+    let link = pending.or(m.automatic)?;
+    if frame <= link.switch && frame < m.end {
+        return None;
+    }
+    let next = &b.strikes[&link.to];
+    let carry = m.motion == next.motion && next.first >= frame;
+    Some((link.to, if carry { frame } else { 0 }))
+}
+
 // Only mark a string as mapped if every button edge resolves in order,
 // including its activation window. This does not predict damage or hits.
 pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
@@ -151,11 +164,9 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
             frame += 1;
             if let Some(id) = active {
                 let m = &b.strikes[&id];
-                if let Some(l) = pending
-                    && frame > l.switch.max(m.first)
-                {
-                    active = Some(l.to);
-                    frame = 0;
+                if let Some((to, t)) = transition(b, id, frame, pending) {
+                    active = Some(to);
+                    frame = t;
                     pending = None;
                 } else if frame >= m.end {
                     active = None;
@@ -170,6 +181,9 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
             found = true;
             let dir = direction(pad, 0);
             if let Some(id) = active {
+                if pending.is_some() {
+                    return "Partial input support";
+                }
                 let Some(l) = find(&b.strikes[&id].links, pad & 15, dir, frame) else { return "Partial input support" };
                 pending = Some(l);
             } else {

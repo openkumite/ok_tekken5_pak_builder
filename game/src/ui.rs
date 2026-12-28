@@ -1,6 +1,8 @@
 //! Disc menus and battle UI use the reference 4:3 viewport.
 #[path = "front.rs"]
 mod front;
+#[path = "letters.rs"]
+mod letters;
 #[path = "training.rs"]
 mod training;
 use crate::{

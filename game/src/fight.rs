@@ -32,6 +32,7 @@ pub enum Action {
     Grab(usize),
     Stun(u16, u16, bool),
     Guard(u16, u16, bool),
+    Rise,
     Down,
     Win,
 }
@@ -55,15 +56,16 @@ pub struct Player {
     pub damage: u16,
     pub last_damage: u8,
     pub counter: bool,
-    pub level: Option<u8>,
     pub hurt: u8,
     chain: u16,
     locked: Vec2,
     buffer: Option<(u16, u16, u8)>,
     pending: Option<Link>,
     connected: bool,
+    opener: bool,
     chained_miss: bool,
     push: [i16; 8],
+    slide: (u16, i16),
     tap: (u16, u8),
     steps: moves::Footwork,
 }
@@ -80,15 +82,16 @@ impl Player {
             damage: 0,
             last_damage: 0,
             counter: false,
-            level: None,
             hurt: 0,
             chain: 0,
             locked: Vec2::X,
             buffer: None,
             pending: None,
             connected: false,
+            opener: false,
             chained_miss: false,
             push: [0; 8],
+            slide: (0, 0),
             tap: (0, 0),
             steps: moves::Footwork::default(),
         }
@@ -109,6 +112,7 @@ impl Player {
             Action::Attack(a) => b.strikes[&a].motion,
             Action::Grab(k) => b.throws[k].grab,
             Action::Stun(slot, ..) | Action::Guard(slot, ..) => slot,
+            Action::Rise => 0x8174,
             Action::Down => 0x81eb,
             Action::Win => b.win,
         }
@@ -119,7 +123,8 @@ impl Player {
             self.action = a;
         }
     }
-    fn begin(&mut self, to: u16, axis: Vec2) {
+    fn begin(&mut self, to: u16, axis: Vec2, opener: bool) {
+        self.opener = opener;
         self.frame = 0;
         self.steps = moves::Footwork::default();
         self.chained_miss = false;
@@ -157,19 +162,28 @@ impl Player {
             self.trail = self.trail.saturating_sub(2).max(self.hp)
         }
     }
-    fn advance(&mut self, book: &Book, pad: u16, press: u16, axis: Vec2, side: usize) {
+    fn advance(&mut self, book: &Book, opponent: &Book, pad: u16, press: u16, axis: Vec2, side: usize) {
         self.decay();
         self.tap.1 = self.tap.1.saturating_sub(1);
         self.frame = self.frame.wrapping_add(1);
         match self.action {
-            Action::Stun(_, duration, _) | Action::Guard(_, duration, _) => {
-                if let Some(&mm) = self.push.get(self.frame.saturating_sub(1) as usize) {
-                    self.pos -= self.locked * (mm as f32 * 0.001);
+            Action::Stun(slot, duration, _) | Action::Guard(slot, duration, _) => {
+                if self.frame <= duration {
+                    let frame = usize::from(self.frame);
+                    let impulse = self.push.get(frame - 1).copied().unwrap_or(0);
+                    let slide = if self.frame <= self.slide.0 { self.slide.1 } else { 0 };
+                    self.pos -= self.locked * ((f32::from(impulse) + f32::from(slide)) * 0.001);
+                    if let Some(&[x, z]) = opponent.reactions.get(&slot).and_then(|c| c.travel.get(frame)) {
+                        self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
+                    }
+                    return;
                 }
-                if self.frame < duration {
+                if matches!(self.action, Action::Stun(_, _, true)) {
+                    self.set(Action::Rise);
                     return;
                 }
             }
+            Action::Rise if self.frame < 24 => return,
             Action::Grab(_) if self.frame < 36 => {
                 if self.frame <= 10 {
                     self.pos += self.locked * 0.022
@@ -178,6 +192,28 @@ impl Player {
             }
             Action::Attack(id) => {
                 let m = &book.strikes[&id];
+                // A keyboard chord can arrive across adjacent polls. Only
+                // change a fresh opener, before it moves or makes contact.
+                if self.frame == 1
+                    && self.opener
+                    && press & 15 != 0
+                    && !self.connected
+                    && self.pending.is_none()
+                    && let Some((buttons, dir, _)) = self.buffer
+                    && buttons.count_ones() == 2
+                    && press & 15 != buttons
+                {
+                    if let Some(hand) = self.steps.grab(book, buttons, dir) {
+                        self.action = Action::Grab(hand);
+                        self.frame = 0;
+                        self.buffer = None;
+                        return;
+                    }
+                    if let Some(l) = moves::find(&book.openers, buttons, dir, 1) {
+                        self.begin(l.to, axis, true);
+                        return;
+                    }
+                }
                 if self.pending.is_none()
                     && let Some((buttons, dir, _)) = self.buffer
                     && let Some(l) = moves::find(&m.links, buttons, dir, self.frame)
@@ -185,14 +221,21 @@ impl Player {
                     self.pending = Some(l);
                     self.buffer = None;
                 }
-                // Resolve the last active frame before changing to a chained blow.
-                if let Some(l) = self.pending
-                    && self.frame > l.switch.max(m.first)
-                {
+                let mut m = m;
+                if let Some((to, t)) = moves::transition(book, id, self.frame, self.pending) {
                     let missed = !self.connected;
-                    self.begin(l.to, axis);
-                    self.chained_miss = missed;
-                    return;
+                    if t == 0 {
+                        // A second edge queued just before the switch belongs to the next part.
+                        let queued = self.buffer;
+                        self.begin(to, axis, false);
+                        self.buffer = queued;
+                        self.chained_miss = missed;
+                        return;
+                    }
+                    self.action = Action::Attack(to);
+                    self.connected = false;
+                    self.pending = None;
+                    m = &book.strikes[&to];
                 }
                 if let Some(&[x, z]) = m.travel.get(self.frame as usize) {
                     // A missed jab can be cancelled before the hips return. Avoid
@@ -222,7 +265,7 @@ impl Player {
                 return;
             }
             if let Some(l) = self.steps.button(book, buttons, dir).or_else(|| moves::opener(book, buttons, dir)) {
-                self.begin(l.to, axis);
+                self.begin(l.to, axis, true);
                 return;
             }
         }
@@ -273,24 +316,19 @@ impl Player {
             (false, true) => 0x82bb,
             _ => 0x8292,
         };
-        let slot = if fall {
-            0x81eb
-        } else if r.motion & 0x8000 != 0 {
+        let slot = if r.motion & 0xc000 != 0 {
             r.motion
+        } else if fall {
+            0x81eb
         } else {
             fallback
         };
-        let frames = if fall {
-            50
-        } else if r.frames == 0 {
-            16
-        } else {
-            r.frames.clamp(4, 58)
-        };
+        let frames = if r.frames == 0 { if fall { 50 } else { 16 } } else { r.frames.clamp(4, 120) };
         self.steps = moves::Footwork::default();
         self.action = if blocked { Action::Guard(slot, frames, low) } else { Action::Stun(slot, frames, fall) };
         self.locked = axis;
         self.push = r.push;
+        self.slide = r.slide;
         self.frame = 0;
         self.pending = None;
         self.buffer = None;
@@ -366,6 +404,8 @@ pub struct Fight {
     pub time: u16,
     pub paused: bool,
     pub impact: Option<Impact>,
+    // Practice labels remain at the contact point after the spark fades.
+    pub marks: [Option<(Impact, u8)>; 4],
     pub round: u16,
     pub ticks: u32,
     previous: [u16; 2],
@@ -433,6 +473,7 @@ impl Fight {
             previous: [0; 2],
             freeze: 0,
             impact: None,
+            marks: [None; 4],
             round: 1,
             ticks: 0,
             quiet: 0,
@@ -543,6 +584,12 @@ impl Fight {
             let scroll = mid - mid.clamp_length_max(3.);
             a.pos -= scroll;
             b.pos -= scroll;
+            if let Some(h) = &mut self.impact {
+                h.point -= scroll;
+            }
+            for (h, _) in self.marks.iter_mut().flatten() {
+                h.point -= scroll;
+            }
         }
     }
     fn contact(&mut self) -> Event {
@@ -553,7 +600,12 @@ impl Fight {
             let (a, b) = (before[i], before[j]);
             let Action::Attack(id) = a.action else { continue };
             let m = &self.data.fighters[a.fighter].strikes[&id];
-            if a.connected || !(m.first..=m.last).contains(&a.frame) || matches!(b.action, Action::Stun(_, _, true)) {
+            if a.connected
+                || m.first == 0
+                || !(m.first..=m.last).contains(&a.frame)
+                || matches!(b.action, Action::Stun(_, _, true))
+                || b.action == Action::Rise && b.frame < 12
+            {
                 continue;
             }
             let delta = b.pos - a.pos;
@@ -584,7 +636,8 @@ impl Fight {
                 4
             });
             self.quiet = 0;
-            self.impact = Some(Impact { point: b.pos - a.locked * 0.22, height, blocked, age: 0 });
+            let impact = Impact { point: b.pos - a.locked * 0.22, height, blocked, age: 0 };
+            self.impact = Some(impact);
             let target = &mut self.players[j];
             target.stagger(-a.locked, r, blocked, low);
             self.players[i].connected = true;
@@ -605,7 +658,10 @@ impl Fight {
             attacker.combo = attacker.combo.saturating_add(1);
             attacker.damage = attacker.damage.saturating_add(u16::from(damage));
             attacker.last_damage = damage;
-            attacker.level = Some(m.level);
+            if self.mode == Mode::Practice && i == 0 {
+                self.marks.rotate_left(1);
+                self.marks[3] = Some((impact, m.level));
+            }
             attacker.chain = 66;
             attacker.counter = counter;
             sound = Event::Hit;
@@ -624,7 +680,10 @@ impl Fight {
                 || delta.length() > 1.37
                 || delta.dot(a.locked) <= 0.
                 || delta.perp_dot(a.locked).abs() > 0.45
-                || matches!(b.action, Action::Block(true) | Action::Stun(..) | Action::Guard(..) | Action::Side(_))
+                || matches!(
+                    b.action,
+                    Action::Block(true) | Action::Rise | Action::Stun(..) | Action::Guard(..) | Action::Side(_)
+                )
             {
                 continue;
             }
@@ -707,7 +766,6 @@ impl Fight {
             let a = &mut self.players[i];
             a.damage = if a.combo == 0 { damage as u16 } else { a.damage.saturating_add(damage as u16) };
             a.combo = a.combo.saturating_add(1);
-            a.level = None;
             a.last_damage = damage;
             a.chain = 45;
             event = Event::Hit;
@@ -757,7 +815,7 @@ impl Fight {
             }
         }
         if let Some(row) = self.list {
-            if key(Key::Back) || input.blurred {
+            if key(Key::Back) || key(Key::Button(0)) || key(Key::Button(1)) || input.blurred {
                 self.list = None
             } else if key(Key::Start) || key(Key::Button(2)) || key(Key::Button(3)) {
                 let d = (f32::from(self.book(0).commands[row].distance) * 0.0005).clamp(0.45, 2.);
@@ -845,6 +903,14 @@ impl Fight {
             return Event::None;
         }
         self.ticks = self.ticks.wrapping_add(1);
+        for mark in &mut self.marks {
+            if let Some((hit, _)) = mark {
+                hit.age += 1;
+                if hit.age >= 54 {
+                    *mark = None;
+                }
+            }
+        }
         if let Some(h) = &mut self.impact {
             h.age += 1;
             if h.age >= 15 {
@@ -907,7 +973,7 @@ impl Fight {
                         (_, 2) => DOWN,
                         (_, 3) => DOWN | TARGET,
                         _ if t.respond
-                            && matches!(self.players[1].action,Action::Stun(_,frames,_) if self.players[1].frame+1==frames) =>
+                            && matches!(self.players[1].action,Action::Stun(_,frames,_) if self.players[1].frame==frames) =>
                         {
                             1
                         }
@@ -943,8 +1009,16 @@ impl Fight {
             self.throw_frame(pair, press[1 - pair.attacker])
         } else {
             for i in 0..2 {
+                let opponent = &self.data.fighters[self.players[1 - i].fighter];
                 let p = &mut self.players[i];
-                p.advance(&self.data.fighters[p.fighter], pads[i], press[i], if i == 0 { axis } else { -axis }, i);
+                p.advance(
+                    &self.data.fighters[p.fighter],
+                    opponent,
+                    pads[i],
+                    press[i],
+                    if i == 0 { axis } else { -axis },
+                    i,
+                );
             }
             self.space();
             let event = self.contact();
@@ -993,12 +1067,23 @@ fn connects(a: &Player, m: &Strike, delta: Vec2) -> Option<f32> {
     }
     let lateral = delta.perp_dot(a.locked);
     let sample = usize::from(a.frame - m.first);
+    // Check the arc between animation samples as well as the current
+    // position. A rising foot can pass head height in one simulation tick.
     let current = m.contacts.get(sample + 1).or_else(|| m.contacts.last()).copied().unwrap_or_default();
-    let [x, y, z] = current.map(|v| f32::from(v) * 0.001);
-    let reach = if z < 0.25 { 1.18 } else { z + 0.43 };
+    let previous = m.contacts.get(sample).copied().unwrap_or(current);
     let width = if m.level == 1 { 0.7 } else { 0.48 };
-    if forward > reach || (lateral - x * 0.42).abs() > width {
-        return None;
+    let [x, y, z] = current.map(|v| f32::from(v) * 0.001);
+    let contact = |x: f32, z: f32, radius: f32| forward <= z + radius && (lateral - x * 0.42).abs() <= width;
+    if z < 0.25 {
+        if !contact(x, 0.75, 0.43) {
+            return None;
+        }
+    } else if !contact(x, z, 0.43) {
+        let [px, py, pz] = previous.map(|v| f32::from(v) * 0.001);
+        if (y - py).abs() < 0.25 || !contact(px, pz, 0.48) {
+            return None;
+        }
+        return Some(py.clamp(0.22, 1.95));
     }
     Some(if y > 0.1 {
         y.clamp(0.22, 1.95)

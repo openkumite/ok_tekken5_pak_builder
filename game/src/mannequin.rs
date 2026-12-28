@@ -80,7 +80,7 @@ impl Studio {
                 ] {
                     vs.push(Vertex {
                         pos: pos.into(),
-                        color: [0.83, 0.84, 0.85, 1.],
+                        color: [0.70, 0.72, 0.74, 1.],
                         material: [0.06, 12., 0., 1.],
                         normal: normal.extend(0.).into(),
                         ..Default::default()
@@ -94,15 +94,15 @@ impl Studio {
         let up = (at(5) - at(0)).normalize_or(Vec3::Y);
         let forward = Vec3::new(facing.x, 0., facing.y);
         let head = at(6) + up * 0.097;
-        segment(at(0) - up * 0.145, at(5) + up * 0.01, 0.199);
+        segment(at(0) - up * 0.145, at(5) + up * 0.01, 0.21);
         segment(at(5), at(6) + up * 0.22, 0.121);
         segment(head, head + forward * 0.198, 0.025);
         for (arm, hip, toe) in [(8, 15, 21), (12, 18, 22)] {
             let hand = at(arm + 2);
             let forearm = (hand - at(arm + 1)).normalize_or(forward);
-            segment(at(arm), at(arm + 1), 0.064);
-            segment(at(arm + 1), hand, 0.057);
-            segment(hand - forearm * 0.01, hand + forearm * 0.132, 0.081);
+            segment(at(arm), at(arm + 1), 0.071);
+            segment(at(arm + 1), hand, 0.063);
+            segment(hand - forearm * 0.01, hand + forearm * 0.137, 0.09);
             segment(at(hip), at(hip + 1), 0.084);
             segment(at(hip + 1), at(hip + 2), 0.074);
             segment(at(hip + 2) - forward * 0.06, at(toe) + forward * 0.055, 0.074);

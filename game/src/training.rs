@@ -48,10 +48,27 @@ impl Screen {
             };
             self.letters(1228., 102. + i as f32 * 55.7, v, [58, 255, 0, 255], Align::Right);
         }
-        self.body(1230., 758., 24., Align::Right, WHITE, "Arrows   Select        J / K   OK        U / I   Cancel");
+        self.tile(592., 755., 428, 0, 22, 22);
+        self.letters(652., 755., "SELECT", WHITE, Align::Left);
+        self.buttons(820., 755., true);
+        self.letters(898., 755., "OK", WHITE, Align::Left);
+        self.buttons(982., 755., false);
+        self.letters(1060., 755., "CANCEL", WHITE, Align::Left);
         self.bar([0., 787., 1280., 173.], [0, 0, 0, 137]);
         for (i, line) in HELP[t.cursor].lines().enumerate() {
-            self.body(45., 811. + 39. * i as f32, 28., Align::Left, WHITE, line);
+            self.body(45., 811. + 39. * i as f32, 30., Align::Left, WHITE, line);
+        }
+    }
+    fn buttons(&mut self, x: f32, y: f32, confirm: bool) {
+        // Cross and circle to accept, square and triangle to return.
+        for (i, u) in if confirm { [328, 345] } else { [452, 361] }.into_iter().enumerate() {
+            let v = if u == 452 { 39 } else { 23 };
+            self.image(
+                FONT,
+                [x + 36. * i as f32, y - 18., 36., 37.],
+                [u as f32 / 504., v as f32 / 80., 16. / 504., 15. / 80.],
+                WHITE,
+            );
         }
     }
     fn tile(&mut self, x: f32, y: f32, u: u16, v: u16, w: u16, h: u16) {
@@ -65,7 +82,7 @@ impl Screen {
     pub(super) fn icons(&mut self, c: &Command, y: f32) {
         let mut before = 0;
         let mut inputs = vec![];
-        for &(pad, _) in &c.pads {
+        for (i, &(pad, ticks)) in c.pads.iter().enumerate() {
             if pad & !before != 0 {
                 let arrow = match moves::direction(pad, 0) {
                     128 => Some((470, 22)),
@@ -78,7 +95,15 @@ impl Screen {
                     8 => Some((450, 21)),
                     _ => None,
                 };
-                if let Some((u, v)) = arrow {
+                // Some recordings roll through a cardinal for just one tick
+                // before a diagonal. Show the resulting diagonal once.
+                let roll = ticks == 1
+                    && pad & 15 == 0
+                    && c.pads.get(i + 1).is_some_and(|&(next, _)| next & pad == pad && (next & !15).count_ones() == 2);
+                if let Some((u, v)) = arrow
+                    && !roll
+                    && pad & !before & !15 != 0
+                {
                     inputs.push((u, v, 19, 20));
                 }
                 if pad & 15 != 0 {
@@ -111,59 +136,57 @@ impl Screen {
                 self.bar(r, rim);
             }
             self.body(354., y + 24., 31., Align::Left, WHITE, &c.name);
-            self.icons(c, y + 80.);
+            self.icons(c, y + 63.);
         }
         let c = &cmds[row];
         self.bar([0., 877., 1280., 52.], [0, 0, 0, 161]);
-        self.body(
-            640.,
-            903.,
-            24.,
-            Align::Center,
-            WHITE,
-            &format!("J / K    PLAY DEMO         Esc    CANCEL          {}", moves::status(b, c)),
-        );
+        self.buttons(350., 904., true);
+        self.letters(430., 904., "PLAY DEMO", WHITE, Align::Left);
+        self.buttons(690., 904., false);
+        self.letters(770., 904., "CANCEL", WHITE, Align::Left);
         if f.training.inputs {
+            self.body(150., 478., 19., Align::Center, WHITE, moves::status(b, c));
             self.body(150., 436., 20., Align::Center, GOLD, &moves::notation(c));
         }
     }
     pub(super) fn stats(&mut self, f: &Fight) {
         let t = f.training;
         let [p, q] = f.players;
-        let orange = [255, 147, 19, 255];
+        let orange = [255, 131, 12, 255];
         if t.stats != 0 {
-            self.body(64., 199., 30., Align::Left, orange, "DAMAGE");
+            self.body(64., 199., 34., Align::Left, orange, "DAMAGE");
             if p.last_damage > 0 {
-                self.body(337., 199., 33., Align::Right, orange, &p.last_damage.to_string());
+                self.body(337., 199., 36., Align::Right, orange, &p.last_damage.to_string());
             }
             self.body(
                 447.,
                 199.,
-                31.,
+                34.,
                 Align::Center,
                 orange,
                 if p.last_damage > 0 { "( 100 % )" } else { "(          % )" },
             );
             if p.combo > 1 {
-                self.body(98., 458., 41., Align::Left, [255, 255, 0, 255], &format!("{}  HIT COMBO", p.combo));
-                self.body(94., 502., 34., Align::Left, orange, &format!("{}  DAMAGE", p.damage));
+                self.body(108., 458., 43., Align::Left, [255, 255, 0, 255], &format!("{}  HIT COMBO", p.combo));
+                self.body(90., 506., 36., Align::Left, orange, &format!("{}  DAMAGE", p.damage));
             }
             if p.counter {
                 self.body(98., 552., 29., Align::Left, GOLD, "COUNTER HIT");
             }
-            if let Some(h) = f.impact.filter(|h| !h.blocked)
-                && let Some(level) = p.level
-                && p.combo > 0
-            {
+            for &(h, level) in f.marks.iter().flatten() {
                 let tex = match level {
                     1 => 2,
                     5 => 0,
                     _ => 1,
                 };
-                let x = 640. + (h.point - (p.pos + q.pos) * 0.5).dot(f.axis()) * 320. + h.age as f32 * 7.;
-                let y = 480. - (h.height - 1.12) * 320. - h.age as f32 * 2.;
-                self.pic(LEVEL + 3, [x - 65., y - 65., 130., 130.]);
-                self.pic(LEVEL + tex, [x - 58., y - 30., 116., 60.]);
+                let scale = 320. * (3.75 / (1.77 + p.pos.distance(q.pos))).min(1.);
+                let x = 640. + (h.point - (p.pos + q.pos) * 0.5).dot(f.axis()) * scale;
+                let y = 480. - (h.height - 1.12) * scale;
+                let opacity = (54 - h.age).saturating_mul(13);
+                let tint = [255, 255, 255, opacity];
+                let uv = [0., 0., 1., 1.];
+                self.image(LEVEL + 3 + tex, [x - 84., y - 84., 168., 168.], uv, tint);
+                self.image(LEVEL + tex, [x - 75., y - 47., 150., 94.], uv, tint);
             }
         }
         if t.stats == 2 {

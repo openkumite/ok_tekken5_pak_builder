@@ -50,9 +50,30 @@ pub fn portraits(data: &Catalog) -> Result<()> {
             "Cannot load {file}"
         );
     }
+    // The same red glow is used for high, middle and low contact labels.
+    let glow =
+        image::load_from_memory_with_format(&read("t5/textures/0017_16.png")?, image::ImageFormat::Png)?.into_rgba8();
+    for kind in 0..3 {
+        let mut img = glow.clone();
+        for pixel in img.pixels_mut() {
+            let [r, g, b, a] = pixel.0;
+            let strength = r.saturating_mul(3);
+            let a = a.min(strength);
+            pixel.0 = match kind {
+                0 => [strength, g, b, a],
+                1 => [strength, strength, b, a],
+                _ => [b, g, strength, a],
+            };
+        }
+        ensure!(
+            sdk::texture(crate::ui::LEVEL + 3 + kind, [img.width(), img.height()], true, &img),
+            "Cannot load hit label"
+        );
+    }
     for (id, file) in [
         (crate::ui::VS, "t5/textures/0186_04.png"),
-        (crate::ui::LEVEL + 3, "t5/textures/0017_16.png"),
+        (crate::ui::FONT + 1, "t5/textures/0012_00.png"),
+        (crate::ui::FONT + 2, "t5/textures/0012_01.png"),
         (crate::ui::FONT, "t5/textures/0012_02.png"),
         (crate::ui::TITLE + 2, "t5/textures/0072_03.png"),
         (crate::ui::VERSUS, "t5/textures/1236_00.png"),
@@ -559,7 +580,12 @@ impl View {
                 let looped = matches!(p.action, Action::Idle | Action::Step(_) | Action::Block(_));
                 let mut facing = p.facing(if i == 0 { axis } else { -axis });
                 let (mut slot, frame) = entrance.map_or((p.slot(book), p.frame), |(_, frame)| (book.intro, frame));
-                let mut victim = None;
+                let mut victim = if matches!(p.action, Action::Guard(..) | Action::Stun(..)) && slot & 0xc000 == 0x4000
+                {
+                    Some(f.book(1 - i).reactions.get(&slot).context("Missing target reaction")?.frames.as_slice())
+                } else {
+                    None
+                };
                 if let Some(pair) = f.pair {
                     let t = &f.book(pair.attacker).throws[pair.hand];
                     facing = pair.axis;

@@ -26,7 +26,7 @@ fn build(id: &str, path: Option<&Path>, dest: &Path, stop: bool, skip: &[&str]) 
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
     let [disc] = game.inputs else { panic!("expected one image") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 2, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("t5", 3, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music"]);
     let wasm = Tekken5.logic();
@@ -70,7 +70,7 @@ fn verify(path: &Path, music: bool) -> Result<()> {
     assert!(pak.logic()? == Tekken5.logic(), "the pak was built with different game logic");
     let index: Value = serde_json::from_slice(&pak.read("assets/manifest.json")?)?;
     assert_eq!(index["pack"], GAME.id);
-    assert_eq!(index["combat"]["version"], 1);
+    assert_eq!(index["combat"]["version"], 2);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
@@ -130,6 +130,8 @@ fn optional_disc_builds() -> Result<()> {
     for skip in [&["music"][..], &[]] {
         build(GAME.id, Some(Path::new(&disc)), &out, false, skip)?;
         verify(&out, skip.is_empty())?;
+        // Release the temporary pak before staging the next disc conversion.
+        fs::remove_file(&out)?;
     }
     Ok(())
 }
@@ -170,6 +172,9 @@ fn render_in_openkumite() -> Result<()> {
         ("practice_pause", "2010", &format!("{practice},256")),
         ("list", "2067", &format!("{practice},256,8")),
         ("practice_combo", "2132", &format!("{practice},256,8,256")),
+        ("practice_four", "2110", &format!("{practice},128,3,0")),
+        ("practice_axe", "2242", &format!("{practice},256,8,32,256,0")),
+        ("practice_rise", "2291", &format!("{practice},256,8,32,256,0,0")),
         ("throw", "2068", &format!("{practice},128,10")),
     ] {
         let file = tmp.path().join(format!("{screen}.png"));
