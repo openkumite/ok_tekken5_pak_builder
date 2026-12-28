@@ -4,10 +4,16 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-// Confirmed receiving voice in the USA fighter banks.
-pub const KAZUYA: usize = 16;
-pub const KAZUYA_HURT: usize = 8;
-pub const VERSION: u32 = 5;
+pub const VERSION: u32 = 11;
+
+// Fighter samples and shared effects use separate banks on the disc.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Cue {
+    Voice(u8),
+    Effect(u8),
+}
+// The longest USA pushback record spans 19 ticks.
+pub const IMPULSE_TICKS: usize = 19;
 
 #[derive(Default, Serialize, Deserialize)]
 pub struct Combat {
@@ -28,6 +34,10 @@ pub struct Book {
     pub skeleton: Vec<u8>,
     pub helpers: [f32; 5],
     pub stand: u16,
+    pub standing_body: Vec<Body>,
+    pub alternate: Option<Stance>,
+    pub crouching_body: Vec<Body>,
+    pub rise: Vec<[i16; 2]>,
     pub crouch: u16,
     pub walk: [u16; 2],
     pub dash: [u16; 2],
@@ -38,7 +48,8 @@ pub struct Book {
     pub openers: Vec<Link>,
     pub strikes: BTreeMap<u16, Strike>,
     pub techniques: Vec<Sequence>,
-    // Victim clips stored in the attacking fighter's motion bank.
+    // Root travel for shared and fighter-specific reactions. Only the
+    // latter need to store a separate copy of their animation frames.
     pub reactions: BTreeMap<u16, Receiver>,
     pub throws: Vec<Throw>,
     // Shared rear, left and right catches for a standard grab.
@@ -46,8 +57,24 @@ pub struct Book {
     pub commands: Vec<Command>,
 }
 
+// A second standing state has its own command graph and idle pose.
+// The sorted move IDs are the clips whose terminal cancel selects it.
+#[derive(Serialize, Deserialize)]
+pub struct Stance {
+    pub state: u16,
+    pub stand: u16,
+    pub body: Vec<Body>,
+    pub walk: [(u16, u16); 2],
+    pub after: Vec<u16>,
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct Receiver {
+    // Initial poses can still overlap the striking limb.
+    pub body: Vec<Body>,
+    pub heights: Vec<i16>,
+    // Last airborne tick of a lifted reaction, before the landing bounce.
+    pub lift: Option<u16>,
     pub frames: Vec<ok_tekken5_converter::motion::Frame>,
     pub travel: Vec<[i16; 2]>,
 }
@@ -95,8 +122,29 @@ pub struct Link {
     pub to: u16,
 }
 
+// Direction-only stance changes. Some keep the current animation
+// clock while replacing the input table used by the next tick.
+#[derive(Serialize, Deserialize)]
+pub struct StanceStep {
+    pub input: Link,
+    pub carry: bool,
+    pub beyond: u16,
+}
+
+// Neck, elbows, pelvis, knees and ankles in the fighter's local basis.
+// Horizontal coordinates are relative to the pelvis and Y is above the floor.
+pub type Body = [[i16; 3]; 8];
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Strike {
+    pub cues: Vec<(u16, Cue)>,
+    pub contact_sound: Option<u8>,
+    // Only rate-adjusted animations need an explicit tick-to-pose table.
+    pub poses: Vec<u16>,
+    // Local hip offset, separate from the moving origin of a string.
+    pub lean: Vec<[i16; 2]>,
+    pub disabled: u8,
+    pub body: Vec<Body>,
     pub clean: Option<CleanHit>,
     pub charge: Option<Link>,
     pub extended_string: bool,
@@ -110,11 +158,20 @@ pub struct Strike {
     pub damage: u8,
     pub links: Vec<Link>,
     pub automatic: Option<Link>,
+    // A receiving or guarded hit can change the landing without
+    // starting the approach a second time.
+    pub on_contact: Option<Link>,
+    pub steps: Vec<StanceStep>,
     pub travel: Vec<[i16; 2]>,
     pub contacts: Vec<[i16; 3]>,
     pub hit: Reaction,
     pub guard: Reaction,
     pub counter: Reaction,
+    pub crouch_hit: Reaction,
+    pub crouch_counter: Reaction,
+    pub crouch_guard: Reaction,
+    pub grounded: [Reaction; 2],
+    pub airborne: Option<Reaction>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -135,10 +192,13 @@ pub struct Parry {
 pub struct Reaction {
     pub motion: u16,
     pub frames: u16,
-    pub push: [i16; 8],
+    // Signed deflection from the line between the hips. One turn is 65536.
+    pub angle: i16,
+    pub push: [i16; IMPULSE_TICKS],
     // Additional travel in millimetres per frame, with its duration.
     pub slide: (u16, i16),
     pub knockdown: bool,
+    pub prone: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -160,6 +220,7 @@ pub struct Throw {
     pub first: u16,
     pub last: u16,
     pub attacker: u16,
+    pub camera: Option<u16>,
     pub victim: Vec<ok_tekken5_converter::motion::Frame>,
     pub path: Vec<[[i16; 2]; 2]>,
     pub hits: Vec<(u16, u8)>,
@@ -187,4 +248,17 @@ pub struct State {
     pub next: Vec<DirectionChange>,
     pub end: u16,
     pub rest: u16,
+}
+
+// Per-costume indexed textures. Each row of 256 colors is one alternate
+// CLUT. Keep the original image in the GLB for the default selection.
+#[derive(Serialize, Deserialize)]
+pub struct Swatch {
+    pub texture: u32,
+    pub group: u8,
+    pub default: u8,
+    pub width: u16,
+    pub height: u16,
+    pub indices: Vec<u8>,
+    pub colors: Vec<[u8; 4]>,
 }

@@ -1,7 +1,6 @@
 //! A few short cues for the menus and sparring, using the converter's
 //! PS-ADPCM decoder without the desktop-only Ogg encoder. The bank layout
 //! is documented in ok_tekken5_converter/src/media.rs.
-use crate::book::{KAZUYA, KAZUYA_HURT};
 use anyhow::{Context, Result, ensure};
 use ok_converter_common::psx::{Pcm, flac};
 use ok_pak_common::builder::Vfs;
@@ -80,11 +79,14 @@ pub fn add(disc: &Disc, files: &dyn Vfs) -> Result<()> {
         Ok(())
     };
     for (bank, (_, range)) in FIGHTERS.iter().enumerate() {
-        let slots: &[usize] = if bank == KAZUYA { &[0, 1, 2, KAZUYA_HURT] } else { &[0, 1, 2] };
-        write(bank, 239 + 11 * range.start, slots)?;
+        // COM attack samples occupy slots 0..=12. Some banks are shorter.
+        let header = banks.get(bank).context("missing fighter sound bank")?;
+        let count = (u32_at(header, 8)? & 0xffff).min(13) as usize;
+        write(bank, 239 + 11 * range.start, &(0..count).collect::<Vec<_>>())?;
     }
     write(33, 8, &[3, 5, 6, 8])?;
-    write(35, 10, &[2, 5, 6, 7, 11, 15, 16, 17, 20, 30, 31, 37, 39, 42, 43, 44, 45, 46, 64, 67])?;
+    let shared: Vec<_> = (0..=37).chain([39, 42, 43, 44, 45, 46, 64, 67]).collect();
+    write(35, 10, &shared)?;
     write(53, 80, &(0..34).filter(|&i| i != 23).collect::<Vec<_>>())?;
     write(54, 9, &[0, 1, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19])?;
     files.write("manifest.json", &serde_json::to_vec(&index)?)

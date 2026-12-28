@@ -1,8 +1,18 @@
 //! The CLI and OpenKumite's installable module share one disc-to-pak pipeline.
+mod arcade;
 #[path = "../game/src/book.rs"]
 mod book;
+mod cloth;
+mod colors;
 mod combat;
+#[path = "../game/src/drape.rs"]
+mod drape;
 mod effects;
+mod ending;
+#[path = "../game/src/script.rs"]
+mod script;
+mod story;
+mod within;
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
 use ok_tekken5_converter::{archive::Disc, pack};
@@ -20,12 +30,12 @@ pub const GAME: Game = Game {
     inputs: &[Input {
         id: pack::KIND,
         name: "Tekken 5",
-        about: "PlayStation 2, USA (SLUS-21059). Local fights, practice command lists and motion gallery.",
+        about: "PlayStation 2, USA (SLUS-21059). Story Battle, Arcade, local fights, practice, motion gallery and the opening of Devil Within.",
         choose: "Choose the USA disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
         required: true,
         kind: InputKind::Image,
         types: &[],
-        bytes: 2_425_000_000,
+        bytes: 3_920_000_000,
         optional: &[
             Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES },
             Part { id: UNLOCKS, name: "Unlock all characters and arenas", bytes: 0 },
@@ -67,11 +77,22 @@ impl PakBuilder for Tekken5 {
         (job.log)("[t5] Converting the USA disc");
         pack::convert(&job.ctx(&dest), disc.data()?, &skip)?;
         (job.log)("[t5] Decoding battle voices and sound effects");
-        let disc = Disc::open(disc.data()?)?;
+        let image = disc.data()?;
+        let disc = Disc::open(image)?;
         effects::add(&disc, &files)?;
         job.go()?;
         (job.log)("[t5] Reading fighter commands, attack frames and arena walls");
-        combat::add(&disc, &files, locked)?;
+        let mut labels = arcade::labels(&disc, image, &files)?;
+        labels["speech"] = arcade::speech(&disc, &files)?;
+        (job.log)("[t5] Reading Arcade Battle costume palettes");
+        labels["palettes"] = colors::add(&disc, &files)?;
+        job.go()?;
+        (job.log)("[t5] Preparing Story Battle endings");
+        labels["endings"] = serde_json::to_value(ending::add(&disc, &files, job)?)?;
+        job.go()?;
+        (job.log)("[t5] Preparing Devil Within Laboratory A");
+        let within = within::add(&disc, &files)?;
+        combat::add(&disc, &files, locked, labels, within)?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;

@@ -9,11 +9,14 @@ use std::rc::Rc;
 
 #[path = "practice.rs"]
 mod practice;
+#[path = "ranked.rs"]
+pub mod ranked;
 use practice::Drill;
 pub use practice::{PracticeMode, Training};
 
 pub const CLOCK: u16 = 60 * 60;
 pub const LIFE: u8 = 144;
+pub const FIGHT_FOV: f32 = 50.;
 const TRAIL_TICKS: u8 = 30;
 const READY: u16 = 114;
 const GAP: f32 = 0.77;
@@ -25,6 +28,14 @@ pub enum Mode {
     Versus,
     Practice,
     Demo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Landing {
+    Hit(u16),
+    // The receiving track belongs to the opponent's throw, not to the
+    // downed player's own animation bank.
+    Throw(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +55,8 @@ pub enum Action {
     Stun(u16, u16, bool),
     Guard(u16, u16, bool),
     Rise,
+    ProneRise,
+    Ground(Landing),
     Down,
     Win,
 }
@@ -70,6 +83,8 @@ pub struct Player {
     pub counter: bool,
     chain: u16,
     locked: Vec2,
+    impulse: Vec2,
+    aim: Option<Vec2>,
     turn_delay: u8,
     buffer: Option<moves::Buffered>,
     pending: Option<Link>,
@@ -78,8 +93,12 @@ pub struct Player {
     leap: i8,
     chained_miss: bool,
     string_hit: bool,
-    push: [i16; 8],
-    slide: (u16, i16),
+    // Keep playing the last clip while neutral control is available.
+    recovery: Option<Action>,
+    reaction: Reaction,
+    contact_pose: Option<(u16, u16, bool)>,
+    floor_wait: u8,
+    auto_rise: bool,
     tap: (u16, u8),
     vertical_tap: Option<u16>,
     steps: moves::Footwork,
@@ -103,6 +122,8 @@ impl Player {
             counter: false,
             chain: 0,
             locked: Vec2::X,
+            impulse: -Vec2::X,
+            aim: None,
             turn_delay: 0,
             buffer: None,
             pending: None,
@@ -111,8 +132,11 @@ impl Player {
             leap: 0,
             chained_miss: false,
             string_hit: false,
-            push: [0; 8],
-            slide: (0, 0),
+            recovery: None,
+            reaction: Reaction::default(),
+            contact_pose: None,
+            floor_wait: 0,
+            auto_rise: false,
             tap: (0, 0),
             vertical_tap: None,
             steps: moves::Footwork::default(),
@@ -120,9 +144,12 @@ impl Player {
     }
     pub fn slot(&self, b: &Book) -> u16 {
         match self.action {
-            Action::Idle | Action::Block(false) => b.stand,
+            Action::Idle | Action::Block(false) => self.steps.stance(b).map_or(b.stand, |s| s.stand),
             Action::Approach(slot) => slot,
-            Action::Step(f) => b.walk[usize::from(!f)],
+            Action::Step(f) => {
+                let i = usize::from(!f);
+                self.steps.stance(b).map_or(b.walk[i], |s| s.walk[i].1)
+            }
             Action::Dash(f) => b.dash[usize::from(!f)],
             Action::Side(left) => {
                 if left {
@@ -140,13 +167,51 @@ impl Player {
             Action::Block(true) => b.crouch,
             Action::Attack(a) => b.strikes[&a].motion,
             Action::Grab(k) => b.throws[k].grab,
-            Action::Stun(slot, ..) | Action::Guard(slot, ..) => slot,
+            Action::Stun(slot, ..) | Action::Guard(slot, ..) | Action::Ground(Landing::Hit(slot)) => slot,
+            Action::Ground(Landing::Throw(_)) => 0xffff,
             Action::Rise => 0x8174,
+            Action::ProneRise if self.frame < 5 => 0x81b4,
+            Action::ProneRise => 0x81b7,
             Action::Down => 0x81eb,
             Action::Win => b.win,
         }
     }
-    fn airborne(&self) -> bool {
+    // Attack and reaction clocks on the disc count the first pose as one.
+    // Keep the actual clip ending separate from the return of control.
+    pub fn motion(&self, book: &Book) -> (u16, u16, bool) {
+        if self.frame == 0
+            && matches!(self.action, Action::Guard(..) | Action::Stun(..))
+            && let Some(pose) = self.contact_pose
+        {
+            return pose;
+        }
+        let recovery = if self.action == Action::Idle { self.recovery } else { None };
+        let extra = |first: u16| if recovery.is_some() { first.saturating_add(self.frame) } else { self.frame };
+        match recovery.unwrap_or(self.action) {
+            Action::Attack(id) => {
+                let m = &book.strikes[&id];
+                let t = extra(m.end);
+                let frame = m.poses.get(usize::from(t)).copied().unwrap_or(t);
+                (m.motion, frame.saturating_sub(1), false)
+            }
+            Action::Stun(slot, duration, _) | Action::Guard(slot, duration, _) => {
+                (slot, extra(duration.saturating_add(1)).saturating_sub(1), true)
+            }
+            Action::Ground(Landing::Hit(_)) if self.floor_wait > 0 && !self.reaction.prone => {
+                if self.floor_wait == 1 {
+                    (0x8161, 0, true)
+                } else {
+                    (0x8162, u16::from(21 - self.floor_wait), true)
+                }
+            }
+            Action::Rise if self.auto_rise && self.frame < 10 => (0x8173, self.frame, true),
+            _ => (self.slot(book), self.frame, matches!(self.action, Action::Ground(_))),
+        }
+    }
+    pub fn recovering(&self) -> bool {
+        self.action == Action::Idle && self.recovery.is_some()
+    }
+    fn airborne(&self, opponent: &Book) -> bool {
         // The hips leave the ground at different times in the common
         // jump, stagger, launcher and air-reaction clips.
         match self.action {
@@ -157,7 +222,7 @@ impl Player {
                 0x8007 => self.frame <= 43,
                 0x8140 => self.frame <= 34,
                 0x82c5 | 0x82c6 | 0x82c7 | 0x82c8 | 0x82c9 | 0x8212 => self.frame <= 27,
-                _ => false,
+                _ => opponent.reactions.get(&slot).and_then(|r| r.lift).is_some_and(|end| self.frame <= end),
             },
             _ => false,
         }
@@ -166,17 +231,24 @@ impl Player {
         if self.action != a {
             self.frame = 0;
             self.action = a;
+            self.auto_rise = false;
+            self.recovery = None;
         }
     }
     fn begin(&mut self, to: u16, axis: Vec2, opener: bool) {
         self.vertical_tap = None;
+        self.recovery = None;
+        self.aim = None;
         self.opener = opener;
         self.leap = 0;
         if opener {
+            // Preserve the starting stance for one poll so a chord
+            // arriving on adjacent ticks uses the same command table.
             self.string_hit = false;
+        } else {
+            self.steps = moves::Footwork::default();
         }
         self.frame = 0;
-        self.steps = moves::Footwork::default();
         self.chained_miss = false;
         self.action = Action::Attack(to);
         self.connected = false;
@@ -185,10 +257,21 @@ impl Player {
         self.pending = None;
     }
     pub fn facing(self, axis: Vec2) -> Vec2 {
+        if matches!(self.action, Action::Attack(_))
+            && let Some(aim) = self.aim
+        {
+            return aim;
+        }
         if (self.turn_delay > 0 && self.action == Action::Idle)
             || matches!(
                 self.action,
-                Action::Attack(_) | Action::Grab(_) | Action::Stun(..) | Action::Guard(..) | Action::Down | Action::Win
+                Action::Attack(_)
+                    | Action::Grab(_)
+                    | Action::Stun(..)
+                    | Action::Guard(..)
+                    | Action::Ground(_)
+                    | Action::Down
+                    | Action::Win
             )
         {
             self.locked
@@ -224,7 +307,64 @@ impl Player {
             self.counter = false;
         }
     }
+    fn recoil(&mut self, opponent: &Book, slot: u16) {
+        let frame = usize::from(self.frame);
+        let impulse = self.reaction.push.get(frame - 1).copied().unwrap_or(0);
+        let slide = if self.frame <= self.reaction.slide.0 { self.reaction.slide.1 } else { 0 };
+        self.pos += self.impulse * ((f32::from(impulse) + f32::from(slide)) * 0.001);
+        if let Some(&[x, z]) = opponent.reactions.get(&slot).and_then(|c| c.travel.get(frame - 1)) {
+            self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
+        }
+    }
+    fn strike_travel(&mut self, m: &Strike) {
+        if let Some(&[x, z]) = m.travel.get(self.frame as usize) {
+            // A missed jab can be cancelled before the hips return. Avoid
+            // adding the entire lean of the follow-up to the first lunge.
+            let jab = m.level == 5 && m.first <= 12 && m.damage <= 12;
+            let stride = if jab && self.chained_miss { 0.21 } else { 1. };
+            self.pos -= (self.locked * (f32::from(z) * stride) + self.locked.perp() * f32::from(x)) * 0.001;
+        }
+        if self.leap != 0 && (8..=36).contains(&self.frame) {
+            self.pos += self.locked * (f32::from(self.leap) * 0.041);
+        }
+    }
+    fn prone(&self, opponent: &Book) -> bool {
+        // The local forward axis of the root points into the floor
+        // after a face-down throw. Co_UToki pushes up for five frames
+        // before Co_UTokiSt_ brings the receiver to their feet.
+        if matches!(self.action, Action::Ground(Landing::Hit(_))) {
+            return self.reaction.prone;
+        }
+        matches!(self.action, Action::Ground(Landing::Throw(hand))
+        if opponent.throws[hand].victim.last().is_some_and(|frame| {
+            let (_, turns) = ok_tekken5_converter::motion::pose(frame, 1.);
+            turns[0].1[1][2] < 0.
+        }))
+    }
+    fn rise_travel(&mut self, book: &Book) {
+        if let Some(&[x, z]) = book.rise.get(usize::from(self.frame)) {
+            self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
+        }
+    }
+    fn rise_from_floor(&mut self, opponent: &Book) {
+        self.set(if self.prone(opponent) { Action::ProneRise } else { Action::Rise });
+    }
+    // The thrower can recover before the receiver finishes tumbling.
+    // Keep the shared basis until the last receiving pose.
+    fn follow_landing(&mut self, grab: &crate::book::Throw) -> bool {
+        let index = usize::from(self.frame);
+        let Some(frame) = grab.victim.get(index) else { return false };
+        if let Some(previous) = index.checked_sub(1).and_then(|i| grab.victim.get(i)) {
+            let delta = |i| frame[0][i] + frame[1][i] - previous[0][i] - previous[1][i];
+            self.pos += (self.locked * delta(2) - self.locked.perp() * delta(0)) * 0.001;
+        }
+        true
+    }
     fn advance(&mut self, book: &Book, opponent: &Book, pad: u16, press: u16, separation: Vec2, side: usize) {
+        let prior = self.action;
+        if pad != 0 || self.buffer.is_some() || self.action != Action::Idle {
+            self.recovery = None;
+        }
         let gap = separation.length();
         let axis = separation.normalize_or(Vec2::X);
         self.decay();
@@ -250,7 +390,7 @@ impl Player {
             Action::Jump(travel) => {
                 // During takeoff a late face button can still select a jumping attack.
                 if self.frame < 46 && (self.frame > 8 || self.buffer.is_none()) {
-                    if self.airborne() {
+                    if self.airborne(opponent) {
                         self.pos += axis * (f32::from(travel) * 0.041);
                     }
                     return;
@@ -270,21 +410,44 @@ impl Player {
             }
             Action::Stun(slot, duration, _) | Action::Guard(slot, duration, _) => {
                 if self.frame <= duration {
-                    let frame = usize::from(self.frame);
-                    let impulse = self.push.get(frame - 1).copied().unwrap_or(0);
-                    let slide = if self.frame <= self.slide.0 { self.slide.1 } else { 0 };
-                    self.pos -= self.locked * ((f32::from(impulse) + f32::from(slide)) * 0.001);
-                    if let Some(&[x, z]) = opponent.reactions.get(&slot).and_then(|c| c.travel.get(frame)) {
-                        self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
-                    }
+                    self.recoil(opponent, slot);
                     return;
                 }
                 if matches!(self.action, Action::Stun(_, _, true)) {
-                    self.set(Action::Rise);
+                    self.set(if self.reaction.prone { Action::ProneRise } else { Action::Rise });
                     return;
                 }
             }
+            Action::Ground(landing) => {
+                if let Landing::Throw(hand) = landing
+                    && self.follow_landing(&opponent.throws[hand])
+                {
+                    return;
+                }
+                // Hold the landing pose. A neutral Practice receiver also
+                // wakes automatically after a short window for floor attacks.
+                let auto_rise = self.floor_wait == 1;
+                self.floor_wait = self.floor_wait.saturating_sub(1);
+                self.buffer = None;
+                if pad & 15 != 0 {
+                    self.set(Action::Roll((pad & 3 != 0) ^ (side != 0)));
+                } else if auto_rise || pad & (LEFT | RIGHT | UP | TARGET) != 0 {
+                    self.rise_from_floor(opponent);
+                    self.auto_rise = auto_rise && self.action == Action::Rise && pad == 0;
+                    if self.auto_rise {
+                        self.rise_travel(book);
+                    }
+                } else {
+                    self.frame -= 1;
+                }
+                return;
+            }
+            Action::Rise if self.auto_rise && self.frame < 30 => {
+                self.rise_travel(book);
+                return;
+            }
             Action::Rise if self.frame < 24 => return,
+            Action::ProneRise if self.frame < 30 => return,
             Action::Grab(hand) if self.frame < book.throws[hand].end => {
                 if let Some(&[x, z]) = book.throws[hand].travel.get(usize::from(self.frame)) {
                     self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
@@ -305,15 +468,21 @@ impl Player {
                     && press & 15 != buttons
                 {
                     if let Some(hand) = self.steps.grab(book, buttons, dir) {
+                        self.steps = moves::Footwork::default();
                         self.action = Action::Grab(hand);
                         self.frame = 0;
                         self.buffer = None;
                         return;
                     }
-                    if let Some(l) = moves::find(&book.openers, buttons, dir, 1) {
+                    if let Some(l) =
+                        self.steps.button(book, buttons, dir).or_else(|| moves::find(&book.openers, buttons, dir, 1))
+                    {
                         self.begin(l.to, axis, true);
                         return;
                     }
+                }
+                if self.frame == 1 && self.opener {
+                    self.steps = moves::Footwork::default();
                 }
                 if self.pending.is_none()
                     && let Some(l) = self.buffer.and_then(|b| b.follow(&m.links, self.frame))
@@ -323,7 +492,8 @@ impl Player {
                 }
                 moves::hold(m, self.frame, dir, &mut self.pending);
                 let mut m = m;
-                if let Some((to, t)) = moves::transition(book, id, self.frame, self.pending) {
+                let landing = m.on_contact.filter(|l| self.connected && (l.first..=l.last).contains(&(self.frame - 1)));
+                if let Some((to, t)) = moves::transition(book, id, self.frame, self.pending.or(landing), dir, gap) {
                     // A preparation or a cancelled wind-up has not yet had
                     // a chance to hit. Carry the previous result through it.
                     let attempted = m.first != 0 && self.frame > m.first;
@@ -331,12 +501,26 @@ impl Player {
                     if missed {
                         self.string_hit = false;
                     }
-                    if t == 0 {
+                    if t != self.frame {
                         // A second edge queued just before the switch belongs to the next part.
                         let queued = self.buffer;
+                        // The next animation starts at the previous root,
+                        // not at the tip of the outgoing hip sway.
+                        if !attempted && m.first == 0 && self.frame == m.end {
+                            self.strike_travel(m);
+                        }
+                        if attempted && let Some(&[x, z]) = m.lean.get(usize::from(self.frame - 1)) {
+                            self.pos += (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
+                        }
                         self.begin(to, axis, false);
                         self.buffer = queued;
                         self.chained_miss = missed;
+                        // The switch tick already belongs to the next
+                        // strike. Do not insert a second startup frame.
+                        if attempted || t == 1 {
+                            self.frame = 1;
+                            self.strike_travel(&book.strikes[&to]);
+                        }
                         return;
                     }
                     self.chained_miss = missed;
@@ -354,20 +538,12 @@ impl Player {
                         self.locked = axis;
                     }
                 }
-                if let Some(&[x, z]) = m.travel.get(self.frame as usize) {
-                    // A missed jab can be cancelled before the hips return. Avoid
-                    // adding the entire lean of the follow-up to the first lunge.
-                    let jab = m.level == 5 && m.first <= 12 && m.damage <= 12;
-                    let stride = if jab && self.chained_miss { 0.21 } else { 1. };
-                    let sway = if jab { 0.55 } else { 1. };
-                    self.pos -=
-                        (self.locked * (f32::from(z) * stride) + self.locked.perp() * (f32::from(x) * sway)) * 0.001;
-                }
-                if self.leap != 0 && (8..=36).contains(&self.frame) {
-                    self.pos += self.locked * (f32::from(self.leap) * 0.041);
-                }
+                self.strike_travel(m);
                 if self.frame < m.end {
                     return;
+                }
+                if let Action::Attack(finished) = self.action {
+                    self.steps.finish(book, finished);
                 }
             }
             _ => {}
@@ -426,8 +602,22 @@ impl Player {
             && left == ((dir == 256) ^ (side != 0))
             && !guarding
         {
-            self.set(Action::SideWalk(left));
-            let angle = if left { 0.021 } else { -0.021 };
+            if matches!(self.action, Action::Side(_)) {
+                // The second press continues the step. Restarting its
+                // burst can carry a side grab past the opponent's back.
+                let elapsed = self.frame.saturating_sub(1);
+                self.set(Action::SideWalk(left));
+                self.frame = elapsed;
+            }
+            // Finish the quick step before settling into a walk. Its
+            // travel is in metres, so the orbit is faster at close range.
+            let travel = match self.frame {
+                0..=4 => 0.085,
+                5..=9 => 0.068,
+                10..=19 => 0.044,
+                _ => 0.0185 * gap.clamp(1.85, 2.),
+            };
+            let angle = (if left { travel } else { -travel }) / gap.max(1.17);
             self.pos += (axis - Vec2::from_angle(angle).rotate(axis)) * gap;
             return;
         }
@@ -437,7 +627,7 @@ impl Player {
             && !guarding
         {
             // Approximate the travel of common clips 2c/2e in 5-frame segments.
-            let speed = [0.091, 0.073, 0.021, 0.005][usize::from((self.frame - 1) / 5)];
+            let speed = [0.085, 0.068, 0.019, 0.005][usize::from((self.frame - 1) / 5)];
             self.pos += axis.perp() * if left { -speed } else { speed };
             return;
         }
@@ -462,10 +652,38 @@ impl Player {
             }
         } else if dir == 32 {
             self.set(Action::Idle);
+            if matches!(prior, Action::Attack(_) | Action::Guard(..) | Action::Stun(_, _, false)) {
+                self.recovery = Some(prior);
+            }
+            // Only motion continues. There are no extra attack windows,
+            // impulses, or locked frames once the normal cancel is reached.
+            match self.recovery {
+                Some(Action::Attack(id)) => {
+                    let m = &book.strikes[&id];
+                    let tick = usize::from(m.end) + usize::from(self.frame);
+                    if tick >= m.travel.len() {
+                        self.recovery = None;
+                        self.frame = 0;
+                    } else if self.frame > 0 {
+                        let [x, z] = m.travel[tick];
+                        self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
+                    }
+                }
+                Some(Action::Guard(slot, end, _) | Action::Stun(slot, end, _)) => {
+                    let tick = usize::from(end) + usize::from(self.frame);
+                    if let Some(&[x, z]) = opponent.reactions.get(&slot).and_then(|c| c.travel.get(tick)) {
+                        self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
+                    } else {
+                        self.recovery = None;
+                        self.frame = 0;
+                    }
+                }
+                _ => {}
+            }
         } else {
             let f = dir == 64;
             self.set(Action::Step(f));
-            self.pos += axis * if f { 0.024 } else { -0.016 };
+            self.pos += axis * if f { 0.024 } else { -0.0134 };
         }
     }
     fn stagger(&mut self, axis: Vec2, r: Reaction, blocked: bool, low: bool) {
@@ -487,9 +705,13 @@ impl Player {
         self.steps = moves::Footwork::default();
         self.action = if blocked { Action::Guard(slot, frames, low) } else { Action::Stun(slot, frames, fall) };
         self.locked = axis;
+        self.impulse = -axis;
         self.vertical_tap = None;
-        self.push = r.push;
-        self.slide = r.slide;
+        self.recovery = None;
+        self.contact_pose = None;
+        self.reaction = r;
+        self.floor_wait = 0;
+        self.auto_rise = false;
         self.frame = 0;
         self.pending = None;
         self.buffer = None;
@@ -498,6 +720,7 @@ impl Player {
 
 #[derive(Clone, Copy)]
 pub struct Impact {
+    pub drift: Vec2,
     pub point: Vec2,
     pub height: f32,
     pub blocked: bool,
@@ -522,7 +745,29 @@ pub struct Pair {
     origin: Vec2,
     frame: u16,
 }
+// Advance tracking on simulation ticks. Replays and skipped draws must
+// see the same pan and zoom as the live fight.
+#[derive(Clone, Copy)]
+struct Tracking {
+    mid: Vec2,
+    width: f32,
+    right: Vec2,
+    heading: Vec2,
+    orbit: bool,
+    sweep: u8,
+    rise: f32,
+    distance: f32,
+    height: f32,
+    pitch: f32,
+}
+
 pub struct Fight {
+    jump_heights: std::cell::OnceCell<Vec<f32>>,
+    tracking: Option<Tracking>,
+    pub ranked: Option<Box<ranked::Ranked>>,
+    pub menu: ranked::Menu,
+    pub controls: [ranked::Settings; 2],
+    pub poses: [crate::arcade::Poses; 2],
     pub training: Training,
     pub drill: Drill,
     pub totals: [u32; 2],
@@ -530,6 +775,9 @@ pub struct Fight {
     pub goal: u8,
     pub pair: Option<Pair>,
     swapped: bool,
+    // Last displayed direction and tick for a camera that is still
+    // moving after the fighters regain independent control.
+    settle: Option<(Vec2, u32)>,
     pub mode: Mode,
     pub players: [Player; 2],
     pub wins: [u8; 2],
@@ -551,7 +799,7 @@ pub struct Fight {
     pub data: Rc<Combat>,
     pub arena: usize,
     pub list: Option<usize>,
-    selected: [usize; 2],
+    pub selected: [usize; 2],
     pub playback: Option<(usize, usize, u8)>,
     // Park the paused session while the recording runs in isolation.
     saved: Option<Box<Fight>>,
@@ -569,31 +817,76 @@ pub enum Event {
     Select,
 }
 
-fn wall_limit(pos: &mut Vec2, walls: &[crate::book::Wall]) {
-    // Finite segments, including convex and recessed corners.
-    for _ in 0..2 {
-        for w in walls {
-            let a = Vec2::from(w.a);
-            let ab = Vec2::from(w.b) - a;
-            let normal = Vec2::from(w.normal);
-            let d = (*pos - a).dot(normal);
-            if !(-1.0..0.28).contains(&d) {
-                continue;
+const WALL_RADIUS: f32 = 0.28;
+
+// The enclosed MHO rings are convex. Their inward planes meet at corners
+// even where two mesh pieces have a small seam. Project the *destination*
+// into their intersection so no amount of travel can skip a boundary.
+// A grip uses the innermost constraint of both roots, once per plane.
+// Find the closest feasible shift. Alternately pushing along each normal
+// lets a long knockback slide past the nearest corner on a bevelled ring.
+fn wall_shift(points: &[Vec2], walls: &[crate::book::Wall]) -> Vec2 {
+    let plane = |wall: &crate::book::Wall| {
+        let n = Vec2::from(wall.normal);
+        let a = Vec2::from(wall.a);
+        let depth = points.iter().map(|p| WALL_RADIUS - (*p - a).dot(n)).fold(f32::NEG_INFINITY, f32::max);
+        (n, depth)
+    };
+    if !walls.iter().any(|w| plane(w).1 > 1e-6) {
+        return Vec2::ZERO;
+    }
+    let mut best = None;
+    // The nearest point lies on a face or at one of its two ends.
+    // Intersect each face with all the other inward half-planes, then
+    // clamp the perpendicular projection to the remaining interval.
+    for w in walls {
+        let (normal, depth) = plane(w);
+        if depth <= 0. {
+            continue;
+        }
+        let base = normal * (depth / normal.length_squared());
+        let tangent = normal.perp();
+        let (mut lo, mut hi) = (f32::NEG_INFINITY, f32::INFINITY);
+        for other in walls {
+            let (n, d) = plane(other);
+            let along = tangent.dot(n);
+            let gap = d - base.dot(n);
+            if along.abs() < 1e-6 {
+                if gap > 1e-5 {
+                    lo = f32::INFINITY;
+                    hi = f32::NEG_INFINITY;
+                    break;
+                }
+            } else if along > 0. {
+                lo = lo.max(gap / along);
+            } else {
+                hi = hi.min(gap / along);
             }
-            let along = (*pos - a).dot(ab) / ab.length_squared();
-            let extra = 0.28 / ab.length();
-            if (-extra..=1. + extra).contains(&along) {
-                *pos += normal * (0.28 - d)
+        }
+        if lo <= hi {
+            let candidate = base + tangent * 0f32.clamp(lo, hi);
+            if best.is_none_or(|b: Vec2| candidate.length_squared() < b.length_squared()) {
+                best = Some(candidate);
             }
         }
     }
+    best.unwrap_or_default()
 }
 
 impl Fight {
     pub fn new(mode: Mode, ids: [usize; 2], data: Rc<Combat>, arena: usize) -> Self {
-        // In Moonlit Wilderness the opening camera looks down the positive X axis.
-        let origin = if arena == 5 { Vec2::Y } else { Vec2::X };
+        // USA opening axes. The Pirate's Cove crane looks straight down
+        // on a diagonal grid and settles with the ship behind player two.
+        let origin = match arena {
+            5 => Vec2::Y,
+            6 => Vec2::from_angle(std::f32::consts::FRAC_PI_4),
+            _ => Vec2::X,
+        };
         Self {
+            ranked: None,
+            menu: ranked::Menu::default(),
+            controls: [ranked::Settings::new(1); 2],
+            poses: Default::default(),
             mode,
             players: [Player::new(ids[0], -origin), Player::new(ids[1], origin)],
             difficulty: 1,
@@ -625,11 +918,17 @@ impl Fight {
             finish_delay: 0,
             pair: None,
             swapped: false,
+            settle: None,
+            jump_heights: Default::default(),
+            tracking: None,
         }
     }
     pub fn entrance(&self) -> Option<(usize, u16)> {
         match self.phase {
-            Phase::Intro(n) => Some((usize::from(n >= 120), n % 120)),
+            Phase::Intro(n) => {
+                let span = self.intro_span(0);
+                Some(if n < span { (0, n) } else { (1, n - span) })
+            }
             _ => None,
         }
     }
@@ -639,6 +938,7 @@ impl Fight {
     fn fresh(&self) -> Self {
         let mut next = Self::new(self.mode, self.players.map(|p| p.fighter), self.data.clone(), self.arena);
         next.training = self.training;
+        next.controls = self.controls;
         next.difficulty = self.difficulty;
         next.goal = self.goal;
         next
@@ -651,14 +951,185 @@ impl Fight {
     fn side(&self, i: usize) -> usize {
         i ^ usize::from(self.swapped)
     }
+    pub fn ready_ticks(&self) -> u16 {
+        if self.ranked.is_some() { ranked::READY_TICKS } else { READY }
+    }
+    pub fn framing(&self) -> (Vec2, f32) {
+        let [a, b] = self.players.map(|p| p.pos);
+        self.tracking.map_or(((a + b) * 0.5, a.distance(b)), |t| (t.mid, t.width))
+    }
+
+    // Sample the same common motion as the skeleton. Only the heights
+    // are needed by the simulation, including on ticks with no draw.
+    fn jump_height(&self, frame: u16) -> Option<f32> {
+        self.jump_heights
+            .get_or_init(|| {
+                let Ok(bank) = ok_tekken5_converter::motion::Bank::parse(&self.data.common) else { return vec![] };
+                let Some(&offset) = bank.offsets.get(0x13f) else { return vec![] };
+                bank.decode(offset).unwrap_or_default().iter().map(|pose| pose[0][1] + pose[1][1]).collect()
+            })
+            .get(usize::from(frame))
+            .copied()
+    }
+
+    fn track_camera(&mut self) {
+        if self.pair.is_some() {
+            self.tracking = None;
+            return;
+        }
+        let [a, b] = self.players.map(|p| p.pos);
+        let mid = (a + b) * 0.5;
+        let width = a.distance(b);
+        let axis = if self.swapped { -self.axis() } else { self.axis() };
+        let last = self.tracking.unwrap_or(Tracking {
+            mid,
+            width,
+            right: axis,
+            heading: axis,
+            orbit: false,
+            sweep: 0,
+            rise: 0.,
+            height: 1.14,
+            pitch: 0.04,
+            distance: Self::camera_distance(width),
+        });
+        // A single sidestep recentres. A sustained walk lets the
+        // fighters turn about 25 degrees off square before following,
+        // and holds that composition when they stop.
+        let walking = self.players.iter().find(|p| matches!(p.action, Action::SideWalk(_)));
+        let idle = self.players.iter().all(|p| p.action == Action::Idle && !p.recovering());
+        let stepping = self.players.iter().any(|p| matches!(p.action, Action::Side(_)));
+        let orbit = walking.map_or((last.orbit && idle) || (stepping && width < 1.5), |p| width < 1.5 || p.frame >= 24);
+        let margin = if orbit {
+            25_f32.to_radians()
+        } else if idle || walking.is_some() || stepping {
+            0.
+        } else {
+            0.32
+        };
+        let offset = axis.angle_to(last.heading).clamp(-margin, margin);
+        let heading = Vec2::from_angle(offset).rotate(axis);
+        let turn = last.right.angle_to(heading);
+        let right = Vec2::from_angle((turn * 0.10).clamp(-0.025, 0.025)).rotate(last.right);
+        // Rise during the initial sweep, then descend more slowly.
+        let sweep = if orbit && (last.sweep > 0 || walking.is_some() && offset.abs() >= margin) {
+            last.sweep.saturating_add(1)
+        } else {
+            0
+        };
+        let rise = if (1..=48).contains(&sweep) {
+            let lift = (0.54 / width.max(1.)).min(0.40);
+            last.rise + (lift - last.rise) * 0.055
+        } else {
+            (last.rise - 0.005).max(0.)
+        };
+        let span = (b - a).dot(right).abs();
+        let distance = Self::camera_distance(span);
+        // Track the height of the attacking and receiving clips. Stop
+        // following the hips down once a fighter is lying on the ground.
+        let heights = [0, 1].map(|i| {
+            let p = &self.players[i];
+            let frame = usize::from(p.frame.saturating_sub(1));
+            if let Action::Jump(_) = p.action {
+                return self.jump_height(p.frame).unwrap_or(1040.) * 0.001;
+            }
+            let y = match p.action {
+                Action::Block(true) | Action::CrouchWalk | Action::Side(_) => Some(965),
+                Action::SideWalk(_) if p.frame < 16 => Some(965),
+                Action::SideWalk(_) => Some(1080),
+                Action::Attack(id) => self.book(i).strikes[&id].body.get(frame).map(|pose| pose[3][1]),
+                Action::Stun(slot, ..) | Action::Guard(slot, ..) => {
+                    self.book(1 - i).reactions.get(&slot).and_then(|r| r.heights.get(frame).copied())
+                }
+                Action::Ground(_) | Action::Rise | Action::ProneRise => Some(960),
+                _ => None,
+            };
+            f32::from(y.unwrap_or(1040)) * 0.001
+        });
+        let aim = 0.1 + 0.5 * (heights[0].max(0.965) + heights[1].max(0.965));
+        let height = last.height + (aim - last.height) * 0.10;
+        // Pitch catches up at half the aim rate. Preserve it through
+        // landing instead of snapping level when the jump clip ends.
+        let pitch = last.pitch + ((height - 1.10).max(0.03) - last.pitch) * 0.05;
+        self.tracking = Some(Tracking {
+            mid: last.mid.lerp(mid, 0.10),
+            width: last.width + (width - last.width) * 0.10,
+            distance: last.distance + (distance - last.distance) * 0.10,
+            height,
+            pitch,
+            rise,
+            orbit,
+            sweep,
+            heading,
+            right,
+        });
+    }
+    fn camera_distance(width: f32) -> f32 {
+        4.2 + 0.94 * (width - 2.35).max(0.)
+    }
+    pub fn camera(&self) -> (f32, f32, f32) {
+        let (radius, height, eye) = self.tracking.map_or_else(
+            || (Self::camera_distance(self.framing().1), 1.14, 1.10),
+            |c| (c.distance, c.height, c.height - c.pitch + c.rise),
+        );
+        let vertical = height - eye;
+        ((radius * radius - vertical * vertical).max(0.).sqrt(), height, eye)
+    }
+    pub fn marker(&self, h: Impact) -> (f32, f32) {
+        // Apply the same pan, zoom and perspective as the 4:3 fight view.
+        let (distance, height, eye) = self.camera();
+        let axis = self.screen_axis();
+        let delta = h.point - self.framing().0;
+        let ray = Vec2::new(distance, height - eye).normalize_or(Vec2::X);
+        let point = Vec2::new(distance - delta.dot(axis.perp()), h.height - eye);
+        let depth = ray.dot(point).max(0.5);
+        let scale = 640. / ((FIGHT_FOV.to_radians() * 0.5).tan() * depth);
+        (640. + delta.dot(axis) * scale, 480. - ray.perp().dot(point) * scale)
+    }
+
     pub fn screen_axis(&self) -> Vec2 {
         if let Some(p) = self.pair {
             let t = &self.book(p.attacker).throws[p.hand];
-            let progress = (f32::from(p.frame) / (t.path.len() as f32 * 0.8).max(1.)).min(1.);
-            let smooth = progress * progress * (3. - 2. * progress);
-            return Vec2::from_angle(smooth * p.turn).rotate(p.camera);
+            // Keep the grip side-on during a lift. Swing behind the
+            // landing as the last impact separates the players.
+            let end = t.path.len() as f32;
+            let release = t.hits.iter().map(|&(frame, _)| f32::from(frame)).fold(0., f32::max);
+            let now = f32::from(p.frame);
+            let ease = |from: f32, until: f32| {
+                let u = ((now - from) / (until - from).max(1.)).clamp(0., 1.);
+                u * u * (3. - 2. * u)
+            };
+            // Live USA captures in Moonlit Wilderness. The kick starts
+            // panning at the catch. The lift has a small counter-turn
+            // before the camera swings through on release.
+            let angle = match t.camera {
+                Some(207) => {
+                    // First 18 ticks on the grip. In the capture the
+                    // camera has turned 0.42 rad by tick 40 and 1.76 by
+                    // tick 108. Scale the pan to the live landing axis.
+                    let pan = ((now - 20.) / (end - 30.).max(1.)).clamp(0., 1.);
+                    p.turn * pan + 0.047 * (ease(0., 18.) - ease(18., 32.))
+                }
+                Some(204) => {
+                    let grip = 0.13 * (ease(0., 22.) - ease(42., 62.));
+                    grip + p.turn * ease(release + 4., release + 40.)
+                }
+                _ => {
+                    let start = (release - 5.).min(end - 19.).max(0.);
+                    p.turn * ease(start, end.min(start + 32.))
+                }
+            };
+            return Vec2::from_angle(angle).rotate(p.camera);
         }
-        if self.swapped { -self.axis() } else { self.axis() }
+        let axis = self.tracking.map_or_else(|| if self.swapped { -self.axis() } else { self.axis() }, |t| t.right);
+        if let Some((from, tick)) = self.settle {
+            let age = self.ticks.wrapping_sub(tick);
+            if age < 30 {
+                let remaining = (1. - age as f32 / 30.).powi(2);
+                return Vec2::from_angle(axis.angle_to(from) * remaining).rotate(axis);
+            }
+        }
+        axis
     }
     pub fn winner(&self) -> Option<usize> {
         let [a, b] = self.players.map(|p| p.hp);
@@ -717,22 +1188,121 @@ impl Fight {
         };
         self.cpu[i]
     }
+    // The USA game checks separate balls around the neck, elbows, hips,
+    // knees and ankles. A close kick can push the attacker back before
+    // the striking foot arrives. The displacement affects the next pose.
+    fn crowding(&self) -> Vec2 {
+        let axis = self.axis();
+        let [a, b] = &self.players;
+        if a.pos.distance_squared(b.pos) > 4.
+            || !matches!(a.action, Action::Attack(_)) && !matches!(b.action, Action::Attack(_))
+        {
+            return Vec2::ZERO;
+        }
+        let points = |p: &Player, book: &Book, opposite: &Book, dir: Vec2| {
+            let pose = |frames: &[crate::book::Body]| frames.get(usize::from(p.frame) % frames.len().max(1)).copied();
+            let mut radii = [288., 115., 115., 360., 144., 144., 144., 144.];
+            let body = match p.action {
+                Action::Attack(id) => {
+                    let m = &book.strikes[&id];
+                    if m.first > 0 {
+                        radii[1..3].fill(0.);
+                    } else if !m.steps.is_empty() {
+                        // The returning foot crosses the opponent's shin
+                        // when a stance dash stops at close range. Let
+                        // the upper bodies set the gap through that step.
+                        radii[4..].fill(0.);
+                    }
+                    for (i, r) in radii.iter_mut().enumerate() {
+                        if m.disabled & (1 << i) != 0 {
+                            *r = 0.;
+                        }
+                    }
+                    m.body.get(usize::from(p.frame.checked_sub(1)?)).copied()?
+                }
+                Action::Stun(slot, ..) | Action::Guard(slot, ..) if p.frame > 0 => {
+                    radii[6..].fill(0.);
+                    *opposite.reactions.get(&slot)?.body.get(usize::from(p.frame - 1))?
+                }
+                Action::Guard(..) | Action::Stun(..) => pose(&book.standing_body)?,
+                Action::Block(true) | Action::CrouchWalk => pose(&book.crouching_body)?,
+                Action::Idle | Action::Block(false) | Action::Step(_) => pose(p.steps.body(book))?,
+                _ => return None,
+            };
+            let face = p.facing(dir);
+            Some(
+                body.map(|v| {
+                    let [x, y, z] = v.map(f32::from);
+                    let pos = p.pos * 1000. + face * z - face.perp() * x;
+                    glam::Vec3::new(pos.x, y, pos.y)
+                })
+                .into_iter()
+                .zip(radii),
+            )
+        };
+        let Some(left) = points(a, self.book(0), self.book(1), axis) else { return Vec2::ZERO };
+        let Some(right) = points(b, self.book(1), self.book(0), -axis) else { return Vec2::ZERO };
+        let mut overlap = 0_f32;
+        // A head kick can still overlap the first flinch pose. The
+        // receiver already has its own impulse. Clear the striking
+        // foot along the fight axis instead of splitting a radial push.
+        let first_flinch = |p: &Player| matches!(p.action, Action::Stun(_, _, false)) && p.frame == 1;
+        let attack = |p: &Player| match p.action {
+            Action::Attack(id) => self.data.fighters[p.fighter].strikes[&id].level == 5,
+            _ => false,
+        };
+        let high = first_flinch(a) && attack(b) || first_flinch(b) && attack(a);
+        for (i, (x, r)) in left.enumerate().filter(|(_, (_, r))| *r > 0.) {
+            for (j, (y, s)) in right.clone().enumerate().filter(|(_, (_, s))| *s > 0.) {
+                let diff = y - x;
+                if diff.length_squared() < (r + s) * (r + s) {
+                    let heel = high && matches!((i, j), (6 | 7, 0) | (0, 6 | 7));
+                    let separation = if heel {
+                        2. * (r + s - Vec2::new(diff.x, diff.z).dot(axis).abs())
+                    } else {
+                        r + s - diff.length()
+                    };
+                    overlap = overlap.max(separation);
+                }
+            }
+        }
+        let push = match (a.action, b.action) {
+            (Action::Attack(_), Action::Idle) if a.locked.dot(axis) > 0. => a.locked,
+            (Action::Idle, Action::Attack(_)) if b.locked.dot(-axis) > 0. => -b.locked,
+            _ => axis,
+        };
+        push * overlap.min(260.) * 0.0005
+    }
     pub fn space(&mut self) {
         let walls = if self.saved.is_some() { &[][..] } else { self.data.arenas[self.arena].as_slice() };
-        let axis = self.axis();
+        let fallback = self.axis();
         let [a, b] = &mut self.players;
-        for _ in 0..3 {
-            let gap = a.pos.distance(b.pos);
-            let push = (GAP - gap).max(0.) * 0.5 - (gap - 6.4).max(0.) * 0.5;
-            a.pos -= axis * push;
-            b.pos += axis * push;
-            wall_limit(&mut a.pos, walls);
-            wall_limit(&mut b.pos, walls);
+        let limit = |p| p + wall_shift(&[p], walls);
+        a.pos = limit(a.pos);
+        b.pos = limit(b.pos);
+        for _ in 0..6 {
+            let delta = b.pos - a.pos;
+            let gap = delta.length();
+            let correction = gap.clamp(GAP, 6.4) - gap;
+            if correction.abs() < 0.0001 {
+                break;
+            }
+            let axis = delta.normalize_or(fallback);
+            let half = axis * (correction * 0.5);
+            let left = limit(a.pos - half);
+            let right = limit(b.pos + half);
+            // Transfer any blocked part of the push to the free fighter.
+            let blocked = ((left - a.pos) + (right - b.pos)).dot(axis);
+            a.pos = limit(left + axis * blocked.min(0.));
+            b.pos = limit(right + axis * blocked.max(0.));
         }
         // Infinite stages scroll with the fighters. Keep the scenery close to the origin.
         if walls.is_empty() {
             let mid = (a.pos + b.pos) * 0.5;
             let scroll = mid - mid.clamp_length_max(3.);
+            if let Some(t) = &mut self.tracking {
+                t.mid -= scroll;
+            }
             a.pos -= scroll;
             b.pos -= scroll;
             if let Some(h) = &mut self.impact {
@@ -748,22 +1318,34 @@ impl Fight {
         let mut sound = Event::None;
         for i in 0..2 {
             let j = 1 - i;
-            let (a, b) = (before[i], before[j]);
+            let (mut a, b) = (before[i], before[j]);
+            a.locked = a.aim.unwrap_or(a.locked);
             let Action::Attack(id) = a.action else { continue };
             let m = &self.data.fighters[a.fighter].strikes[&id];
-            let air = b.airborne();
+            let air = b.airborne(self.book(i));
             if a.connected
                 || m.first == 0
                 || !(m.first..=m.last).contains(&a.frame)
                 || matches!(b.action, Action::Roll(_))
                 || (matches!(b.action, Action::Stun(_, _, true)) && !air)
                 || (m.level == 1 && air)
-                || b.action == Action::Rise && b.frame < 12
+                || matches!(b.action, Action::Rise | Action::ProneRise) && b.frame < 12
             {
                 continue;
             }
             let delta = b.pos - a.pos;
-            let Some(height) = connects(&a, m, delta, air) else { continue };
+            let Some(height) = connects(&a, m, delta, air)
+                .or_else(|| reaches_elbow(self.book(j), &a, &b, m))
+                .or_else(|| reaches_reaction(&self.data, &a, &b, m))
+            else {
+                continue;
+            };
+            let grounded = matches!(b.action, Action::Ground(_));
+            // A prone target has no standing hurt volume. Use the sampled
+            // hand or foot height to reject attacks that pass overhead.
+            if grounded && (height > 0.53 || matches!(m.level, 4 | 5)) {
+                continue;
+            }
             let low = m.level == 1;
             if (m.level == 5 || m.level == 4 && m.damage > 10) && b.action.low() {
                 continue;
@@ -804,39 +1386,72 @@ impl Fight {
                     && self.training.mode != PracticeMode::Cpu
                     && self.training.counter
                     && !continuing);
-            let clean = m.clean.filter(|c| !blocked && !air && delta.length() <= f32::from(c.distance) * 0.001);
+            let clean =
+                m.clean.filter(|c| !grounded && !blocked && !air && delta.length() <= f32::from(c.distance) * 0.001);
             let air_hits = if air && matches!(b.action, Action::Stun(..)) { b.air_hits } else { 0 };
-            let r = if air {
-                // The common airborne recoil has its own fall and landing.
-                // Successive hits push the receiver farther out of range.
-                Reaction {
+            let crouching = b.action.low();
+            let mut r = if grounded {
+                m.grounded[usize::from(b.prone(self.book(i)))]
+            } else if air {
+                // Prefer the move's airborne branch. A strike without one
+                // uses the common tumbling motion and juggle scaling.
+                m.airborne.unwrap_or(Reaction {
                     motion: 0x8140,
                     frames: 50,
                     knockdown: true,
                     slide: (32, if air_hits == 0 { 15 } else { 55 }),
                     ..Reaction::default()
-                }
+                })
             } else if blocked {
-                m.guard
+                if crouching && m.crouch_guard.motion != 0 { m.crouch_guard } else { m.guard }
             } else if let Some(c) = clean {
                 c.hit
+            } else if counter && crouching && m.crouch_counter.motion != 0 {
+                m.crouch_counter
             } else if counter && m.counter.motion != 0 {
                 m.counter
+            } else if crouching && m.crouch_hit.motion != 0 {
+                m.crouch_hit
             } else {
                 m.hit
             };
-            self.freeze = self.freeze.max(if blocked {
-                3
-            } else if m.damage >= 20 {
-                7
-            } else {
-                4
-            });
+            // A zero switch tick on a fall leaves the length to the clip.
+            if r.knockdown
+                && r.frames == 0
+                && let Some(clip) = self.book(i).reactions.get(&r.motion)
+            {
+                r.frames = clip.travel.len() as u16;
+            }
             self.quiet = 0;
-            let impact = Impact { point: b.pos - a.locked * 0.22, height, blocked, age: 0 };
+            let push = delta.normalize_or(a.locked);
+            let angle = f32::from(r.angle) * (std::f32::consts::TAU / 65536.);
+            let impulse = Vec2::from_angle(angle).rotate(push);
+            // Keep the training marker on the point of contact. The burst
+            // travels along the impact line after the limb pulls back.
+            let drift = if blocked { Vec2::ZERO } else { impulse * (0.011 + 0.0012 * f32::from(m.damage.min(32))) };
+            let contact_pose = b.motion(self.book(j));
+            let impact = Impact { drift, point: b.pos - a.locked * 0.22, height, blocked, age: 0 };
             self.impact = Some(impact);
             let target = &mut self.players[j];
-            target.stagger(-a.locked, r, blocked, low);
+            if grounded && r.motion == 0 {
+                // No floor reaction recorded for this side of the body.
+                target.pos += a.locked * 0.13;
+            } else {
+                // The receiving animation keeps the victim's heading. Push
+                // follows the hip-to-hip line at contact, plus the reaction
+                // record's signed deflection. Successive hits may turn it.
+                let facing = b.facing(-push);
+                target.stagger(
+                    if facing.dot(push) < 0. { facing } else { -push },
+                    r,
+                    blocked,
+                    if blocked { crouching } else { low },
+                );
+                target.impulse = impulse;
+                // A paired throw uses an external frame stream that ends
+                // when the grab releases. It cannot become a common slot.
+                target.contact_pose = (contact_pose.0 != 0xffff).then_some(contact_pose);
+            }
             target.air_hits = if air { air_hits.saturating_add(1) } else { 0 };
             self.players[i].connected = true;
             self.players[i].string_hit = !blocked;
@@ -848,6 +1463,8 @@ impl Fight {
             }
             let percent = if clean.is_some() {
                 150
+            } else if grounded {
+                70
             } else if !air {
                 100
             } else if air_hits == 0 {
@@ -861,6 +1478,11 @@ impl Fight {
             let target = &mut self.players[j];
             self.totals[j] = self.totals[j].saturating_add(u32::from(damage));
             target.take_damage(damage, self.mode == Mode::Practice);
+            // The ordinary punch string advances on every tick. Reserve
+            // the dramatic hold for the finishing contact.
+            if target.hp == 0 {
+                self.freeze = self.freeze.max(if damage >= 20 { 7 } else { 4 });
+            }
             let attacker = &mut self.players[i];
             if !continuing || a.combo == 0 {
                 attacker.combo = 0;
@@ -897,11 +1519,17 @@ impl Fight {
                 || delta.length() > f32::from(t.range) * 0.001
                 || delta.dot(a.locked) <= 0.
                 || delta.perp_dot(a.locked).abs() > 0.45
-                || b.airborne()
+                || b.airborne(self.book(i))
                 || b.action.low()
                 || matches!(
                     b.action,
-                    Action::Roll(_) | Action::Rise | Action::Stun(..) | Action::Guard(..) | Action::Side(_)
+                    Action::Roll(_)
+                        | Action::Rise
+                        | Action::ProneRise
+                        | Action::Ground(_)
+                        | Action::Stun(..)
+                        | Action::Guard(..)
+                        | Action::Side(_)
                 )
             {
                 continue;
@@ -936,8 +1564,11 @@ impl Fight {
             let final_axis = axis.rotate(separation(*t.path.last().unwrap_or(&first)));
             let camera = self.screen_axis();
             let end = if self.side(i) == 0 { final_axis } else { -final_axis };
-            let swap = camera.dot(end) < -0.25;
+            // Double Face Kick crosses the screen in a live fight.
+            // The command-list demonstration uses the near side instead.
+            let swap = (t.camera == Some(207) && self.saved.is_none()) || camera.dot(end) < -0.25;
             let turn = camera.angle_to(if swap { -end } else { end });
+            self.settle = None;
             let pair = Pair { attacker: i, hand, axis, camera, turn, swap, origin: b.pos, frame: 0 };
             for p in &mut self.players {
                 p.buffer = None;
@@ -952,8 +1583,10 @@ impl Fight {
             if self.mode == Mode::Practice && i == 0 {
                 // The catch is labelled high before the throw deals damage.
                 self.marks.fill(None);
-                self.marks[3] =
-                    Some((Impact { point: b.pos - a.locked * 0.22, height: 1.51, blocked: false, age: 0 }, 5));
+                self.marks[3] = Some((
+                    Impact { drift: Vec2::ZERO, point: b.pos - a.locked * 0.22, height: 1.51, blocked: false, age: 0 },
+                    5,
+                ));
             }
             self.quiet = 0;
             self.pair = Some(pair);
@@ -965,16 +1598,54 @@ impl Fight {
         let axis = self.axis();
         for (i, p) in self.players.iter_mut().enumerate() {
             let face = if i == 0 { axis } else { -axis };
-            p.stagger(
-                face,
-                Reaction { frames: 17, push: [95, 78, 50, 39, 20, 0, 0, 0], ..Default::default() },
-                true,
-                false,
-            );
+            let mut r = Reaction { frames: 17, ..Default::default() };
+            r.push[..5].copy_from_slice(&[95, 78, 50, 39, 20]);
+            p.stagger(face, r, true, false);
         }
         self.pair = None;
     }
-    fn throw_frame(&mut self, mut pair: Pair, press: u16) -> Event {
+    // The pose and wall correction also run after a finishing throw.
+    // Only the live match can break a grip, score a hit or start another combo.
+    fn throw_motion(&mut self, mut pair: Pair, path: [[i16; 2]; 2]) {
+        let i = pair.attacker;
+        let j = 1 - i;
+        for (side, [x, z]) in [i, j].into_iter().zip(path) {
+            let pos = pair.origin - (pair.axis * f32::from(z) + pair.axis.perp() * f32::from(x)) * 0.001;
+            self.players[side].pos = pos;
+            self.players[side].frame = pair.frame;
+            self.players[side].locked = pair.axis;
+        }
+        if self.saved.is_none() {
+            let offset = wall_shift(&self.players.map(|p| p.pos), &self.data.arenas[self.arena]);
+            for p in &mut self.players {
+                p.pos += offset;
+            }
+            pair.origin += offset;
+        }
+        pair.frame = pair.frame.saturating_add(1);
+        self.pair = Some(pair);
+    }
+    fn release_pair(&mut self, pair: Pair) {
+        if self.book(pair.attacker).throws[pair.hand].camera == Some(204) {
+            self.settle = Some((self.screen_axis(), self.ticks));
+        }
+        self.pair = None;
+        self.swapped ^= pair.swap;
+    }
+    fn land_throw(&mut self, pair: Pair) {
+        let grab = &self.data.fighters[self.players[pair.attacker].fighter].throws[pair.hand];
+        // Some paired moves end standing. Only keep a grounded receiver
+        // when the hips actually finish below the crouching stance.
+        if let Some(end) = grab.victim.last()
+            && end[0][1] + end[1][1] < 550.
+        {
+            let p = &mut self.players[1 - pair.attacker];
+            p.locked = pair.axis;
+            p.action = Action::Ground(Landing::Throw(pair.hand));
+            p.frame = pair.frame.saturating_sub(1);
+        }
+    }
+    fn throw_frame(&mut self, pair: Pair, press: u16) -> Event {
         let i = pair.attacker;
         let j = 1 - i;
         let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
@@ -982,9 +1653,8 @@ impl Fight {
             self.break_grip();
             return Event::Guard;
         }
-        let Some(path) = t.path.get(usize::from(pair.frame)) else {
-            self.pair = None;
-            self.swapped ^= pair.swap;
+        let Some(&path) = t.path.get(usize::from(pair.frame)) else {
+            self.release_pair(pair);
             self.think = [0; 2];
             for p in &mut self.players {
                 p.tap = (0, 0);
@@ -992,26 +1662,21 @@ impl Fight {
                 p.buffer = None;
                 p.steps = Default::default();
             }
+            self.land_throw(pair);
+            let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
+            let receiver = &mut self.players[j];
+            if matches!(receiver.action, Action::Ground(_)) && usize::from(pair.frame) < t.victim.len() {
+                receiver.frame = pair.frame;
+                receiver.follow_landing(t);
+            }
             self.space();
             return Event::None;
         };
-        let mut offset = Vec2::ZERO;
-        for (side, [x, z]) in [i, j].into_iter().zip(*path) {
-            let pos = pair.origin - (pair.axis * f32::from(z) + pair.axis.perp() * f32::from(x)) * 0.001;
-            let mut limited = pos;
-            if self.saved.is_none() {
-                wall_limit(&mut limited, &self.data.arenas[self.arena]);
-            }
-            offset += limited - pos;
-            self.players[side].pos = pos;
-            self.players[side].frame = pair.frame;
-            self.players[side].locked = pair.axis;
-        }
         for p in &mut self.players {
             p.decay();
-            p.pos += offset
         }
-        pair.origin += offset;
+        self.throw_motion(pair, path);
+        let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
         let mut event = Event::None;
         for &(frame, damage) in &t.hits {
             if frame != pair.frame {
@@ -1020,7 +1685,14 @@ impl Fight {
             let target = &mut self.players[j];
             self.totals[j] = self.totals[j].saturating_add(u32::from(damage));
             target.take_damage(damage, self.mode == Mode::Practice);
-            self.impact = Some(Impact { point: target.pos, height: 0.82, blocked: false, age: 0 });
+            let hips = t.victim.get(usize::from(pair.frame)).map_or(0.82, |f| (f[0][1] + f[1][1]) * 0.001);
+            self.impact = Some(Impact {
+                drift: Vec2::ZERO,
+                point: target.pos,
+                height: hips.clamp(0.2, 1.7),
+                blocked: false,
+                age: 0,
+            });
             self.quiet = 0;
             let a = &mut self.players[i];
             a.damage = if a.combo == 0 { damage as u16 } else { a.damage.saturating_add(damage as u16) };
@@ -1032,12 +1704,11 @@ impl Fight {
             a.chain = 45.max(u16::try_from(t.path.len()).unwrap_or(u16::MAX).saturating_sub(pair.frame));
             event = Event::Hit;
         }
-        pair.frame += 1;
-        self.pair = Some(pair);
         event
     }
     fn next_round(&mut self) {
         let mut next = self.fresh();
+        next.poses = std::mem::take(&mut self.poses);
         next.wins = self.wins;
         next.round = self.round.saturating_add(1);
         next.seed = self.seed;
@@ -1066,6 +1737,52 @@ impl Fight {
         if let Some(row) = self.list {
             return self.command_list(input, row);
         }
+        if let Phase::Intro(n) = self.phase
+            && !self.paused
+            && !input.blurred
+            && !key(Key::Back)
+        {
+            self.ticks = self.ticks.wrapping_add(1);
+            let skip = input.keys.iter().any(|(_, k)| matches!(k, Key::Start | Key::Button(_)));
+            let first = self.intro_span(0);
+            let total = first + self.intro_span(1);
+            let next = if !skip {
+                n + 1
+            } else if n < first {
+                first
+            } else {
+                total
+            };
+            let ready = self.ready_ticks();
+            self.phase = if next >= total { Phase::Ready(ready) } else { Phase::Intro(next) };
+            return Event::None;
+        }
+        if self.paused && self.mode != Mode::Practice {
+            return self.battle_menu(input);
+        }
+        if self.ranked.is_some() {
+            if key(Key::Back) && !self.paused {
+                return Event::Leave;
+            }
+            if input.blurred || (key(Key::Start) && matches!(self.phase, Phase::Ready(_) | Phase::Play)) {
+                self.paused = true;
+                self.menu = ranked::Menu::default();
+                return Event::None;
+            }
+            if let Phase::Result(n) = self.phase {
+                self.ticks = self.ticks.wrapping_add(1);
+                for p in &mut self.players {
+                    p.trail_ticks = p.trail_ticks.saturating_sub(1);
+                }
+                if let Some(h) = &mut self.impact {
+                    h.age += 1;
+                    if h.age >= 15 {
+                        self.impact = None;
+                    }
+                }
+                return self.arcade_result(n, input);
+            }
+        }
         if self.paused && self.mode == Mode::Practice && self.training.confirm.is_some() {
             return self.practice_menu(input);
         }
@@ -1076,37 +1793,35 @@ impl Fight {
             }
             return Event::Leave;
         }
-        if matches!(self.phase, Phase::Intro(_))
-            && !self.paused
-            && !input.blurred
-            && input.keys.iter().any(|(_, k)| matches!(k, Key::Start | Key::Button(_)))
-        {
-            self.phase = Phase::Ready(READY);
-            return Event::None;
-        }
         if self.mode == Mode::Demo && key(Key::Start) {
             self.mode = Mode::Solo;
             self.paused = false;
             return Event::None;
         }
         if input.blurred {
-            self.paused = true
+            self.paused = true;
+            self.menu = ranked::Menu::default();
+            return Event::None;
         } else if key(Key::Start) {
             if matches!(self.phase,Phase::Result(n) if n>=45) && self.finished() {
                 return Event::Continue;
             }
             if !matches!(self.phase, Phase::Result(_)) || self.paused {
                 self.paused = !self.paused;
+                self.menu = ranked::Menu::default();
             }
             return Event::None;
         }
         if self.paused {
-            if self.mode == Mode::Practice {
-                return self.practice_menu(input);
-            } else if key(Key::Button(2)) {
-                *self = self.fresh();
+            return self.practice_menu(input);
+        }
+        // Save the pose actually shown on the preceding tick, before
+        // advancing the scenery, spark age or red life trail.
+        if self.phase == Phase::Play && self.ranked.is_some() {
+            let frame = self.frame();
+            if let Some(state) = &mut self.ranked {
+                state.remember(frame);
             }
-            return Event::None;
         }
         self.ticks = self.ticks.wrapping_add(1);
         for p in &mut self.players {
@@ -1122,15 +1837,12 @@ impl Fight {
         }
         if let Some(h) = &mut self.impact {
             h.age += 1;
-            if h.age >= 15 {
+            if h.age >= if h.blocked { 15 } else { 26 } {
                 self.impact = None
             }
         }
         match self.phase {
-            Phase::Intro(n) => {
-                self.phase = if n >= 239 { Phase::Ready(READY) } else { Phase::Intro(n + 1) };
-                return Event::None;
-            }
+            Phase::Intro(_) => return Event::None,
             Phase::Ready(n) => {
                 self.phase = if n <= 1 { Phase::Play } else { Phase::Ready(n - 1) };
                 for p in &mut self.players {
@@ -1139,11 +1851,24 @@ impl Fight {
                 return if n == 1 { Event::Round } else { Event::None };
             }
             Phase::Result(n) => {
-                for p in &mut self.players {
+                // Long launches can still be travelling when the victory
+                // pose would normally start. Finish the recoil first.
+                let falling = self
+                    .players
+                    .iter()
+                    .any(|p| matches!(p.action, Action::Stun(_, duration, true) if p.frame < duration));
+                let follow = self.time != 0 && (n < 36 || self.pair.is_some() || falling);
+                if follow {
+                    self.follow_through();
+                }
+                let winner = if n >= 36 && self.finished() { self.winner() } else { None };
+                for (side, p) in self.players.iter_mut().enumerate() {
                     p.decay();
-                    p.frame = p.frame.saturating_add(1);
-                    if n == 36 && p.hp > 0 && self.wins.contains(&self.goal) {
-                        p.set(Action::Win)
+                    if !follow {
+                        p.frame = p.frame.saturating_add(1);
+                        if winner == Some(side) {
+                            p.set(Action::Win)
+                        }
                     }
                 }
                 self.phase = Phase::Result(n.saturating_add(1));
@@ -1160,12 +1885,18 @@ impl Fight {
         }
         let axis = self.axis();
         let mut pads = [input.pads[0], input.pads[1]];
+        if let Some(state) = &self.ranked {
+            pads[0] = state.settings.pad(pads[0]);
+        } else if self.mode != Mode::Practice {
+            pads = std::array::from_fn(|i| self.controls[i].pad(pads[i]));
+        }
         if self.mode == Mode::Demo {
             pads[0] = self.ai(0);
         }
         match self.mode {
             Mode::Practice => pads = self.practice_pads(pads[0]),
             Mode::Versus => {}
+            Mode::Arcade if self.ranked.is_some() => pads[1] = self.arcade_cpu(),
             _ => pads[1] = self.ai(1),
         }
         let press = [pads[0] & !self.previous[0], pads[1] & !self.previous[1]];
@@ -1176,22 +1907,56 @@ impl Fight {
         self.previous = pads;
         if self.freeze > 0 {
             self.freeze -= 1;
+            if self.ranked.is_some() {
+                self.time = self.time.saturating_sub(1);
+                if self.time == 0 {
+                    return self.end_round(axis);
+                }
+            }
             return Event::None;
         }
         let event = if let Some(pair) = self.pair {
             self.throw_frame(pair, press[1 - pair.attacker])
         } else {
             let prior = self.players;
+            let correction = self.crowding();
+            // The sideways leg flinch can leave the planted feet crossed
+            // after the first impulse. Move the receiver clear as well
+            // as clearing the attacking foot on the following tick.
+            let leg = prior.iter().any(|p| matches!(p.action, Action::Stun(0x82bb, _, false)) && p.frame == 1);
+            for (p, dir) in self.players.iter_mut().zip([-1., 1.]) {
+                let shift = if leg {
+                    correction * if matches!(p.action, Action::Attack(_)) { 2. } else { 1. }
+                } else if matches!(p.action, Action::Stun(..) | Action::Guard(..)) {
+                    Vec2::ZERO
+                } else if matches!(p.action, Action::Idle | Action::Step(_) | Action::Block(_)) {
+                    correction.clamp_length_max(0.035)
+                } else {
+                    correction
+                };
+                p.pos += shift * dir;
+            }
             for i in 0..2 {
                 let opponent = &self.data.fighters[self.players[1 - i].fighter];
                 let side = self.side(i);
                 let roll = self.quick_roll(i, pads[i]);
+                let neutral_dummy = self.mode == Mode::Practice
+                    && i == 1
+                    && self.training.mode == PracticeMode::Freestyle
+                    && self.training.dummy == 0
+                    && self.saved.is_none()
+                    && pads[i] == 0;
                 let p = &mut self.players[i];
                 // A stationary opponent takes time to realign. Use the
                 // previous tick for both sides so player order is irrelevant.
                 let face = if i == 0 { axis } else { -axis };
                 if p.action != Action::Idle || pads[i] != 0 {
                     p.turn_delay = 0;
+                } else if matches!(prior[1 - i].action, Action::Attack(_)) {
+                    if p.turn_delay == 0 {
+                        p.locked = face;
+                    }
+                    p.turn_delay = 2;
                 } else if matches!(prior[1 - i].action, Action::Side(_) | Action::SideWalk(_)) {
                     if p.turn_delay == 0 {
                         p.locked = face;
@@ -1199,6 +1964,27 @@ impl Fight {
                     p.turn_delay = 26;
                 } else {
                     p.turn_delay = p.turn_delay.saturating_sub(1);
+                }
+                if let Action::Ground(Landing::Throw(hand)) = p.action
+                    && self.ranked.is_none()
+                    && usize::from(p.frame) + 1 >= opponent.throws[hand].victim.len()
+                    && pads[i] & 15 == 0
+                {
+                    // The neutral Practice dummy holds the last key
+                    // for about 22 ticks. A recorded input can wake it
+                    // immediately. Arcade waits for a wake-up command.
+                    if self.mode == Mode::Practice
+                        && i == 1
+                        && pads[i] == 0
+                        && usize::from(p.frame) + 1 < opponent.throws[hand].victim.len() + 22
+                    {
+                        p.frame += 1;
+                        p.decay();
+                        p.buffer = None;
+                    } else {
+                        p.rise_from_floor(opponent);
+                    }
+                    continue;
                 }
                 p.advance(
                     &self.data.fighters[p.fighter],
@@ -1208,15 +1994,38 @@ impl Fight {
                     prior[1 - i].pos - prior[i].pos,
                     side,
                 );
-                if p.action == Action::Rise
-                    && p.frame == 0
-                    && let Some(left) = roll
+                // A connected string turns to follow a staggered receiver
+                // while keeping its authored footwork on the takeoff axis.
+                // Stop tracking once the opponent can sidestep again.
+                if matches!(p.action, Action::Attack(_))
+                    && !p.connected
+                    && p.string_hit
+                    && matches!(prior[1 - i].action, Action::Stun(_, _, false))
+                    && p.locked.dot(face) > 0.
                 {
-                    p.set(Action::Roll(left));
+                    p.aim = Some(face);
+                }
+                if matches!(p.action, Action::Rise | Action::ProneRise) && p.frame == 0 {
+                    if let Some(left) = roll {
+                        p.set(Action::Roll(left));
+                    } else if (self.ranked.is_some() || neutral_dummy)
+                        && pads[i] & (LEFT | RIGHT | UP | TARGET) == 0
+                        && let Action::Stun(slot, duration, true) = prior[i].action
+                    {
+                        p.action = Action::Ground(Landing::Hit(slot));
+                        p.frame = duration;
+                        p.floor_wait = if neutral_dummy { if p.reaction.prone { 20 } else { 21 } } else { 0 };
+                        p.buffer = None;
+                    }
                 }
             }
             self.space();
             let event = self.contact();
+            // A grounded hit can move the receiver after normal movement,
+            // immediately before hit stop freezes both roots.
+            if event != Event::None {
+                self.space();
+            }
             if event == Event::None
                 && self.catch(press)
                 && let Some(pair) = self.pair
@@ -1226,6 +2035,7 @@ impl Fight {
                 event
             }
         };
+        self.track_camera();
         if self.mode == Mode::Practice {
             self.quiet = self.quiet.saturating_add(1);
             if self.quiet > 120 {
@@ -1237,21 +2047,32 @@ impl Fight {
         } else {
             self.time = self.time.saturating_sub(1);
             if self.time == 0 || self.players.iter().any(|p| p.hp == 0) {
-                if let Some(pair) = self.pair.take() {
-                    self.swapped = self.axis().dot(pair.camera) < 0.;
-                }
-                self.phase = Phase::Result(0);
-                for (i, p) in self.players.iter_mut().enumerate() {
-                    p.locked = if i == 0 { axis } else { -axis };
-                    p.set(if p.hp == 0 { Action::Down } else { Action::Idle });
-                }
-                if let Some(i) = self.winner() {
-                    self.wins[i] += 1;
-                    return Event::Finish(i);
-                }
+                return self.end_round(axis);
             }
         }
         event
+    }
+    fn end_round(&mut self, axis: Vec2) -> Event {
+        self.phase = Phase::Result(0);
+        if self.time != 0 {
+            // Keep the actual strike, reaction or paired throw on the KO frame.
+            if self.ranked.is_some() {
+                self.record_ko();
+            }
+        } else {
+            if let Some(pair) = self.pair.take() {
+                self.swapped = self.axis().dot(pair.camera) < 0.;
+            }
+            for (i, p) in self.players.iter_mut().enumerate() {
+                p.locked = if i == 0 { axis } else { -axis };
+                p.set(if p.hp == 0 { Action::Down } else { Action::Idle });
+            }
+        }
+        if let Some(i) = self.winner() {
+            self.wins[i] += 1;
+            return Event::Finish(i);
+        }
+        Event::None
     }
 }
 
@@ -1270,17 +2091,29 @@ fn connects(a: &Player, m: &Strike, delta: Vec2, air: bool) -> Option<f32> {
     let previous = m.contacts.get(sample).copied().unwrap_or(current);
     let width = if m.level == 1 { 0.7 } else { 0.48 };
     let [x, y, z] = current.map(|v| f32::from(v) * 0.001);
+    // High round kicks pass beside the head before crossing it. Use
+    // the full lateral ankle offset. About 44 cm (head plus foot)
+    // keeps Jin's rising kick in range without counting the corner
+    // of the old rectangular test as an early hit for Hwoarang.
+    if !air && m.level == 5 && m.last > m.first && matches!(m.limbs[0], 16 | 20) && z >= 0.25 {
+        let miss = Vec2::new(lateral - x, (forward - z).max(0.));
+        return (miss.length_squared() <= 0.44 * 0.44).then_some(y.clamp(0.22, 1.95));
+    }
     // The legs of a tumbling target extend toward the attacker.
     let extension = if air {
         0.24
+    } else if matches!(m.limbs[0], 16 | 20) {
+        // The ankle joint sits behind the foot's contact sphere.
+        0.144
     } else if m.level == 2 && matches!(m.limbs[0], 8 | 12) {
         // The measured joint is at the wrist. Account for the fist.
-        0.10
+        0.115
     } else {
         0.
     };
-    let contact =
-        |x: f32, z: f32, radius: f32| forward <= z + radius + extension && (lateral - x * 0.42).abs() <= width;
+    let contact = |x: f32, z: f32, radius: f32| {
+        forward <= z + radius + extension && ((lateral - x * 0.42).abs() <= width || (lateral - x).abs() <= 0.30)
+    };
     if z < 0.25 {
         if !contact(x, 0.75, 0.43) {
             return None;
@@ -1299,4 +2132,94 @@ fn connects(a: &Player, m: &Strike, delta: Vec2, air: bool) -> Option<f32> {
     } else {
         1.32
     })
+}
+
+// The guard can extend well in front of the hips. For example,
+// Hwoarang's rising right punch catches Feng's leading elbow at the
+// opening gap. Test the two elbow spheres against the sampled wrist.
+fn reaches_elbow(book: &Book, a: &Player, b: &Player, m: &Strike) -> Option<f32> {
+    if m.level != 2 || !matches!(m.limbs[0], 8 | 12) || b.recovering() {
+        return None;
+    }
+    let poses = match b.action {
+        Action::Idle | Action::Block(false) => b.steps.body(book),
+        Action::Block(true) => &book.crouching_body,
+        _ => return None,
+    };
+    let body = poses.get(usize::from(b.frame) % poses.len().max(1))?;
+    let [x, y, z] = m.contacts.get(usize::from(a.frame - m.first) + 1)?.map(f32::from);
+    let delta = b.pos - a.pos;
+    if delta.dot(a.locked) <= 0. || z <= 0. {
+        return None;
+    }
+    let wrist = a.locked * z - a.locked.perp() * x;
+    let face = b.facing(-delta.normalize_or(a.locked));
+    for elbow in &body[1..=2] {
+        let [u, h, v] = elbow.map(f32::from);
+        let center = delta * 1000. + face * v - face.perp() * u;
+        if wrist.distance_squared(center) + (h - y) * (h - y) <= 230. * 230. {
+            return Some(y * 0.001);
+        }
+    }
+    None
+}
+
+// A stagger can take the torso outside the standing capsule while a shoulder,
+// head or leg still crosses the strike. Only decode a receiving pose for
+// otherwise missed follow-ups. Use the defender's rig for both motion banks.
+fn reaches_reaction(data: &Combat, a: &Player, b: &Player, m: &Strike) -> Option<f32> {
+    use glam::Vec3;
+    use ok_tekken5_converter::{motion, skeleton};
+    let (Action::Stun(slot, _, false) | Action::Guard(slot, ..)) = b.action else { return None };
+    let gap = b.pos - a.pos;
+    if gap.dot(a.locked) <= 0. {
+        return None;
+    }
+    let sample = usize::from(a.frame - m.first);
+    let [start, end] = [*m.contacts.get(sample)?, *m.contacts.get(sample + 1)?];
+    if end[2] < 250 || start[2] < 250 {
+        return None;
+    }
+    let shared;
+    let frames = if slot & 0x8000 != 0 {
+        let bank = motion::Bank::parse(&data.common).ok()?;
+        shared = bank.decode(*bank.offsets.get(usize::from(slot & 0x7fff))?).ok()?;
+        &shared
+    } else {
+        &data.fighters[a.fighter].reactions.get(&slot)?.frames
+    };
+    let frame = frames.get(usize::from(b.frame.saturating_sub(1))).or_else(|| frames.last())?;
+    let skeleton = &data.fighters[b.fighter].skeleton;
+    let mut bones = skeleton::parse(skeleton).ok()?;
+    let (root, turns) = motion::pose(frame, skeleton::scale(skeleton).ok()?);
+    // Work in millimetres relative to the defender's hips in the fight plane.
+    bones.first_mut()?.t = [0., root[1], 0.];
+    for (joint, turn) in turns {
+        bones.get_mut(joint)?.turn = Some(turn);
+    }
+    let world = skeleton::world(&bones);
+    let local = |p: [i16; 3]| {
+        let [x, y, z] = p.map(f32::from);
+        let d = a.locked * z - a.locked.perp() * x - gap * 1000.;
+        Vec3::new(d.perp_dot(b.locked), y, d.dot(b.locked))
+    };
+    let start = local(start);
+    let step = local(end) - start;
+    // Sweep from the last sampled limb position to the current one.
+    // Radii include the striking hand or foot.
+    for j in [0, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 15, 16, 18, 19] {
+        let p = world.get(j)?;
+        let center = Vec3::new(p[12], p[13], p[14]);
+        let radius = match j {
+            0 | 3 | 4 => 360.,
+            5 | 6 => 288.,
+            _ => 144.,
+        } + if matches!(m.limbs[0], 16 | 20) { 144. } else { 115. };
+        let t = ((center - start).dot(step) / step.length_squared().max(1.)).clamp(0., 1.);
+        let point = start + step * t;
+        if point.distance_squared(center) <= radius * radius {
+            return Some((point.y * 0.001).clamp(0.22, 1.95));
+        }
+    }
+    None
 }

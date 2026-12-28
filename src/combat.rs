@@ -2,7 +2,7 @@
 //! Offsets in its directory (0x180) and string pool are relative to 0x26c.
 //! A motion is a slot of the fighter's bank (0x4000) or file 18 (0x8000).
 //! The converter writes a GLB clip only for the first slot at each offset.
-use crate::book::{Book, Combat, Command, Link, Reaction, Recording, Sequence, Strike, Throw, Wall};
+use crate::book::{Body, Book, Combat, Command, Cue, Link, Reaction, Recording, Sequence, Strike, Throw, Wall};
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::Vfs;
 use ok_tekken5_converter::{
@@ -27,6 +27,16 @@ fn file(disc: &Disc, id: u32) -> Result<Vec<u8>> {
     disc.read(id)?.with_context(|| format!("missing asset {id}"))
 }
 
+// COM uses the same bank tags in move sound lists and timed 0x814e
+// events. Never truncate an unknown code (e.g. 0x23e7) into a sample.
+fn sound(code: u16) -> Option<Cue> {
+    match code {
+        0x1000..=0x1024 | 0x601e..=0x601f => Some(Cue::Effect(code as u8)),
+        0x2000..=0x200c => Some(Cue::Voice(code as u8)),
+        _ => None,
+    }
+}
+
 struct List<'a>(&'a [u8]);
 impl<'a> List<'a> {
     fn table(&self, k: usize) -> Result<&'a [u8]> {
@@ -46,6 +56,57 @@ impl<'a> List<'a> {
         let s = self.pool(index(m, 0)?)?;
         Ok(std::str::from_utf8(s.split(|&b| b == 0).next().unwrap_or_default()).unwrap_or_default())
     }
+    fn scene_tracks(&self, m: &[u8]) -> Result<[Option<u16>; 4]> {
+        // Indices into the three additional v1 animation banks. The
+        // first face has a shorthand (1). Some fighters (e.g. King)
+        // have a lens command but no face bank at all.
+        let mut tracks = [None; 4];
+        for row in self.table(8)?.as_chunks::<8>().0.iter().skip(index(m, 48)?) {
+            let value = h(row, 4)?;
+            match h(row, 2)? {
+                0 => break,
+                0x814c if value == 1 => tracks[1] = Some(0),
+                0x814c if value & 0xc000 == 0x4000 => tracks[1] = Some(value & 0x3fff),
+                0x8147 if value & 0xc000 == 0x4000 => tracks[0] = Some(value & 0x3fff),
+                0x8144 if value & 0xc000 == 0x4000 => tracks[2] = Some(value & 0x3fff),
+                0x8143 if value & 0xc000 == 0x4000 => tracks[3] = Some(value & 0x3fff),
+                _ => {}
+            }
+        }
+        Ok(tracks)
+    }
+
+    fn timed_sounds(&self, m: &[u8]) -> Result<Vec<(u16, Cue)>> {
+        let mut cues = Vec::new();
+        for row in self.table(8)?.as_chunks::<8>().0.iter().skip(index(m, 48)?) {
+            match h(row, 2)? {
+                0 => break,
+                0x814e => {
+                    if let Some(cue) = sound(h(row, 4)?) {
+                        cues.push((h(row, 0)? & 0x7fff, cue));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(cues)
+    }
+
+    // Offset 44 indexes table 12, in halfwords. A missing list is
+    // 0xffffffff. Voice entries trigger on entry, even on a whiff.
+    fn move_sounds(&self, m: &[u8]) -> Result<impl Iterator<Item = u16> + 'a> {
+        let start = index(m, 44)?;
+        let words = self.table(12)?.as_chunks::<2>().0;
+        let list = if start == u32::MAX as usize {
+            &[][..]
+        } else {
+            let tail = words.get(start..).context("bad sound list")?;
+            let end = tail.iter().position(|v| *v == [255, 255]).context("unterminated sound list")?;
+            &tail[..end]
+        };
+        Ok(list.iter().copied().map(u16::from_le_bytes))
+    }
+
     // 0x8005 splices a group from block 6. Its switch field holds the group length.
     fn cancels(&self, m: &[u8]) -> Result<Vec<&'a [u8]>> {
         let mut out: Vec<&[u8]> = vec![];
@@ -174,9 +235,10 @@ impl<'a> List<'a> {
     // Walk the directional part of the command graph starting at standing
     // and crouching. A directional transition changes the input table used
     // on the next tick. This distinguishes f,n,d,df+2 from a bare df+2.
-    fn footwork(&self) -> Result<BTreeMap<u16, crate::book::State>> {
+    fn footwork(&self, alternate: Option<u16>) -> Result<BTreeMap<u16, crate::book::State>> {
         let stand = h(self.0, 0x1c)?;
         let mut todo = VecDeque::from([stand, h(self.0, 0x20)?]);
+        todo.extend(alternate);
         let mut states = BTreeMap::new();
         let resolve = |id: u16| -> Result<u16> {
             if (0x8000..0x8024).contains(&id) { h(self.0, 0x18 + 4 * (id & 0x7fff) as usize) } else { Ok(id) }
@@ -257,11 +319,82 @@ impl<'a> List<'a> {
         }
         Ok(None)
     }
+    // In Hwoarang's command table 0x3ee means every direction
+    // except back. Unlike an automatic chain this checks the pad at
+    // the switch, even when the kick missed. The dash loop then
+    // alternates a clock-preserving edge (parameter 32) and a restart.
+    fn stance_steps(&self, m: &[u8]) -> Result<Vec<crate::book::StanceStep>> {
+        let name = self.name(m)?;
+        if !name.starts_with("Hw_") {
+            return Ok(vec![]);
+        }
+        let mut out = Vec::new();
+        for c in self.cancels(m)? {
+            let code = u32_at(c, 0)?;
+            let to = h(c, 8)?;
+            if !matches!(code, 0x3ee | 16 | 32 | 64) || to >= 0x8000 {
+                continue;
+            }
+            let target = self.row(11, usize::from(to))?;
+            if code != 0x3ee
+                && (!(name == "Hw_kakerkE" || name.starts_with("Hw_srpD") || name == "Hw_sr_rk00")
+                    || !self.name(target)?.starts_with("Hw_srpD"))
+            {
+                continue;
+            }
+            let q = index(c, 4)?;
+            let beyond = if q == 0 {
+                0
+            } else if h(self.row(1, q)?, 0)? == 33 && h(self.row(1, q + 1)?, 0)? == 321 {
+                h(self.row(1, q)?, 2)?
+            } else {
+                continue;
+            };
+            let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
+            if first > last || switch == 0 || switch > last || last > 255 || h(target, 68)? != 0 {
+                continue;
+            }
+            out.push(crate::book::StanceStep {
+                input: Link { buttons: 0, directions: code as u16, first, last, switch, to },
+                carry: index(c, 12)? == 32 && h(m, 8)? == h(target, 8)?,
+                beyond,
+            });
+        }
+        Ok(out)
+    }
+    // Hwoarang's jumping left kick keeps its clock on contact. Conditions
+    // 40 and 41 both select the same landing, while a miss stays on the
+    // original motion. Require the pair before treating them alike.
+    fn contact_landing(&self, m: &[u8]) -> Result<Option<Link>> {
+        if h(m, 68)? == 0 || !self.name(m)?.starts_with("Hw_jplk00F") {
+            return Ok(None);
+        }
+        let mut conditions = BTreeMap::new();
+        for c in self.cancels(m)? {
+            let to = h(c, 8)?;
+            let q = index(c, 4)?;
+            if u32_at(c, 0)? != 0 || q == 0 || to >= 0x8000 || h(self.row(11, usize::from(to))?, 68)? != 0 {
+                continue;
+            }
+            let test = h(self.row(1, q)?, 0)?;
+            if !matches!(test, 40 | 41) || h(self.row(1, q + 1)?, 0)? != 321 {
+                continue;
+            }
+            let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
+            let mask = conditions.entry((to, first, last, switch)).or_insert(0u8);
+            *mask |= 1 << (test - 40);
+            if *mask == 3 {
+                return Ok(Some(Link { buttons: 0, directions: 0, first, last, switch, to }));
+            }
+        }
+        Ok(None)
+    }
     // Zero-input cancels can continue a single animation through several
     // hit records, or start another motion without a new button edge.
     fn automatic(&self, id: u16, m: &[u8]) -> Result<Option<Link>> {
         for c in self.cancels(m)? {
-            if u32_at(c, 0)? != 0 || index(c, 4)? != 0 {
+            let code = u32_at(c, 0)?;
+            if code != 0 || index(c, 4)? != 0 {
                 continue;
             }
             let to = h(c, 8)?;
@@ -275,7 +408,12 @@ impl<'a> List<'a> {
                 continue;
             }
             let target = self.row(11, usize::from(to))?;
-            if !self.offensive(target)? {
+            // The right-stance mid kick also switches into a separate
+            // recovery clip after frame 17, including on a miss.
+            let stance = h(target, 68)? == 0
+                && ((self.name(m)? == "Hw_kakerkE" && h(m, 8)? == h(target, 8)?)
+                    || (self.name(m)? == "Hw_sr_midk" && self.name(target)? == "Hw_sr_midkE"));
+            if !stance && !self.offensive(target)? {
                 continue;
             }
             return Ok(Some(Link { buttons: 0, directions: 0, first, last, switch, to }));
@@ -295,11 +433,20 @@ impl<'a> List<'a> {
         let terminal = h(end.last().context("reaction without a terminal state")?, 8)?;
         let knockdown = (0x8004..=0x800e).contains(&terminal);
         let p = self.row(3, index(r, push)?)?;
-        let mut delta = [0; 8];
+        let mut delta = [0; crate::book::IMPULSE_TICKS];
+        ensure!(index(p, 4)? <= delta.len(), "pushback record too long");
         for (i, d) in delta.iter_mut().enumerate().take(index(p, 4)?) {
             *d = h(self.row(4, index(p, 8)?.saturating_add(i))?, 0)? as i16;
         }
-        Ok(Reaction { motion, frames: self.duration(m)?, push: delta, slide: (h(p, 0)?, h(p, 2)? as i16), knockdown })
+        Ok(Reaction {
+            motion,
+            frames: self.duration(m)?,
+            angle: if push < 24 { h(r, 28 + push / 2)? as i16 } else { 0 },
+            push: delta,
+            slide: (h(p, 0)?, h(p, 2)? as i16),
+            knockdown,
+            prone: matches!(terminal, 0x8008..=0x800e),
+        })
     }
     // A hit list can begin with conditional (e.g. airborne) records.
     // 321 terminates a requirement list; use the normal standing record.
@@ -421,6 +568,14 @@ struct Source<'a> {
     scale: f32,
     bones: Vec<skeleton::Bone>,
 }
+fn body(world: &[[f32; 16]], root: [f32; 3]) -> Result<Body> {
+    ensure!(world.len() >= 21, "missing fighter joints");
+    Ok([5, 13, 9, 0, 19, 16, 20, 17].map(|i| {
+        let w = world[i];
+        [w[12] - root[0], w[13], w[14] - root[2]].map(|v| v.round() as i16)
+    }))
+}
+
 impl Source<'_> {
     fn motion(&self, m: &[u8]) -> Result<u16> {
         let id = h(m, 8)?;
@@ -430,6 +585,73 @@ impl Source<'_> {
         } else {
             self.slots.get((id & 0x3fff) as usize).copied().context("missing motion slot")
         }
+    }
+    fn stance_body(&self, m: &[u8]) -> Result<Vec<Body>> {
+        let slot = self.motion(m)?;
+        let bank = if slot & 0x8000 != 0 { self.common } else { &self.own };
+        let frames = bank.decode(bank.offsets[(slot & 0x7fff) as usize])?;
+        let mut rig = self.bones.clone();
+        rig.truncate(21);
+        frames
+            .iter()
+            .map(|frame| {
+                let (p, rot) = motion::pose(frame, self.scale);
+                rig[0].t = p;
+                for (i, r) in rot {
+                    if let Some(b) = rig.get_mut(i) {
+                        b.turn = Some(r);
+                    }
+                }
+                body(&skeleton::world(&rig), p)
+            })
+            .collect()
+    }
+    // 0x8092 changes the animation clock in units of 1/4096 of a frame.
+    // Bake the clock once so pad windows, movement and drawing agree.
+    fn clock(&self, m: &[u8], count: usize) -> Result<Vec<u16>> {
+        let start = index(m, 48)?;
+        if start == u32::MAX as usize {
+            return Ok(Vec::new());
+        }
+        let mut changes = Vec::new();
+        for command in self.list.table(8)?.as_chunks::<8>().0.iter().skip(start).take(128) {
+            let when = h(command, 0)?;
+            if when == 0 {
+                break;
+            }
+            if h(command, 2)? != 0x8092 {
+                continue;
+            }
+            let rate = u32_at(command, 4)?;
+            ensure!((256..=16384).contains(&rate), "bad attack playback rate");
+            // Two PCSX2 recordings show the spin begins after the full
+            // 13-tick cancel. Its first three frames run at normal speed.
+            let at = if when == 10 && self.list.name(m)? == "Jz_rp_2_rk" {
+                3
+            } else if when == 0x8001 {
+                0
+            } else {
+                when
+            };
+            changes.push((at, rate));
+        }
+        if changes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut poses = vec![0];
+        let mut frame = 0_u32;
+        let mut rate = 4096;
+        let mut changes = changes.into_iter().peekable();
+        while (frame >> 12) < count as u32 {
+            while let Some(&(_, r)) = changes.peek().filter(|(at, _)| u32::from(*at) <= frame >> 12) {
+                rate = r;
+                changes.next();
+            }
+            frame += rate;
+            poses.push((frame >> 12).min(count as u32) as u16);
+            ensure!(poses.len() < 20000, "attack playback too long");
+        }
+        Ok(poses)
     }
     fn strike(&self, id: u16) -> Result<Strike> {
         let l = &self.list;
@@ -446,18 +668,35 @@ impl Source<'_> {
         let reaction = l.row(0, index(hit, 8)?)?;
         let level = m[17] & 7;
         let guard = if level == 1 { 74 } else { 72 };
-        let mut travel = vec![];
+        let poses = self.clock(m, frames.len())?;
+        let tick = |n: u16| {
+            if poses.is_empty() || n == 0 || usize::from(n) > frames.len() {
+                n
+            } else {
+                poses.partition_point(|&v| v < n) as u16
+            }
+        };
+        let (first, last, end) = (tick(first), tick(last), tick(end));
+        let mut travel = vec![[0, 0]];
+        let mut lean = vec![[0, 0]];
         let mut contacts = vec![];
+        let mut body_frames = vec![];
         let mut previous = None;
         // Preserve root travel. Bake the furthest striking joint for each
         // active frame relative to the hips, in the fighter's coordinates.
         let mut rig = self.bones.clone();
-        for (t, f) in frames.iter().take(usize::from(end) + 1).enumerate() {
-            let (p, rot) = motion::pose(f, self.scale);
-            let prev = previous.unwrap_or(p);
-            previous = Some(p);
+        rig.truncate(21);
+        // Combat ticks start at one. The first tick displays pose zero.
+        let duration = if poses.is_empty() { frames.len() } else { poses.len() - 1 };
+        for t in 1..=duration {
+            let frame = poses.get(t).copied().map(usize::from).unwrap_or(t).saturating_sub(1);
+            let (p, rot) = motion::pose(&frames[frame], self.scale);
+            let offset = frames[frame][1];
+            lean.push([(offset[0] * self.scale).round() as i16, (-offset[2] * self.scale).round() as i16]);
+            let origin = if p[0].hypot(p[2]) < 250. { [0.; 3] } else { p };
+            let prev = previous.replace(p).unwrap_or(origin);
             travel.push([(p[0] - prev[0]).round() as i16, (p[2] - prev[2]).round() as i16]);
-            if first == 0 || !(first.saturating_sub(1)..=last).contains(&(t as u16)) {
+            if t > usize::from(last) + 4 && first != 0 {
                 continue;
             }
             rig[0].t = p;
@@ -467,6 +706,10 @@ impl Source<'_> {
                 }
             }
             let world = skeleton::world(&rig);
+            body_frames.push(body(&world, p)?);
+            if first == 0 || !(first.saturating_sub(1)..=last).contains(&(t as u16)) {
+                continue;
+            }
             let mut best = [0.; 3];
             for bone in m[64..68].iter().copied().filter(|&b| b != 0) {
                 let b = match bone {
@@ -481,7 +724,11 @@ impl Source<'_> {
                     }
                 }
             }
-            contacts.push(best.map(|x| x.round() as i16));
+            let point = best.map(|x| x.round() as i16);
+            if first == 1 && t == 1 {
+                contacts.push(point);
+            }
+            contacts.push(point);
         }
         // Requirement 32 gives the clean-hit range in millimetres.
         // Only use a standalone distance test and its own damage record.
@@ -498,32 +745,98 @@ impl Source<'_> {
         } else {
             None
         };
+        // Requirement 280 selects the airborne receiving motion. Other
+        // conditions can use the same move and must not override it.
+        let airborne = if q != 0 && h(l.row(1, q)?, 0)? == 280 && h(l.row(1, q + 1)?, 0)? == 321 {
+            let alt = l.row(0, index(conditional, 8)?)?;
+            Some(l.reaction(alt, 52, 0)?).filter(|r| r.motion != 0)
+        } else {
+            None
+        };
+        let remap = |l: &mut Link| {
+            l.first = tick(l.first);
+            l.last = tick(l.last);
+            l.switch = tick(l.switch);
+        };
+        let mut links = l.links(m)?;
+        links.iter_mut().for_each(remap);
+        let mut charge = l.charge(m)?;
+        if let Some(link) = &mut charge {
+            remap(link);
+        }
+        let mut steps = l.stance_steps(m)?;
+        for step in &mut steps {
+            remap(&mut step.input);
+        }
+        let mut on_contact = l.contact_landing(m)?;
+        if let Some(link) = &mut on_contact {
+            remap(link);
+        }
+        let mut automatic = l.automatic(id, m)?;
+        if let Some(link) = &mut automatic {
+            remap(link);
+        }
+        let mut parries = l.parries(m)?;
+        for parry in &mut parries {
+            parry.first = tick(parry.first);
+            parry.last = tick(parry.last);
+        }
+        let mut cues = Vec::new();
+        let mut contact_sound = None;
+        for code in l.move_sounds(m)? {
+            match code {
+                0x601e | 0x601f => contact_sound = Some(code as u8),
+                _ => {
+                    if let Some(cue) = sound(code) {
+                        cues.push((0, cue));
+                    }
+                }
+            }
+        }
+        for (at, cue) in l.timed_sounds(m)? {
+            cues.push((tick(at), cue));
+        }
         Ok(Strike {
+            cues,
+            contact_sound,
+            lean,
+            // Bits 8..11 mask the two knees and two ankles, in body order.
+            // Jz_new_com1 and its hit-confirm branch set 0x0a00.
+            disabled: (m[73] & 15) << 4,
+            poses,
+            body: body_frames,
             clean,
+            airborne,
             // The long combo continuations carry this flag even on
             // preparation frames. Ordinary cancellable strings do not.
             extended_string: m[62] & 0x10 != 0,
             limbs: m[64..68].try_into()?,
-            parries: l.parries(m)?,
+            parries,
             motion,
             first,
             last,
             end,
             level,
             damage: u8::try_from(index(hit, 4)?).unwrap_or(0),
-            links: l.links(m)?,
-            charge: l.charge(m)?,
+            links,
+            charge,
+            on_contact,
+            steps,
             automatic: if let Some(to) = l.preparation(m)? {
                 let switch = end.saturating_sub(1);
                 Some(Link { buttons: 0, directions: 0, first: switch, last: switch, switch, to })
             } else {
-                l.automatic(id, m)?
+                automatic
             },
             travel,
             contacts,
             hit: l.reaction(reaction, 52, 0)?,
             counter: l.reaction(reaction, 56, 16)?,
             guard: l.reaction(reaction, guard, 24)?,
+            crouch_hit: l.reaction(reaction, 54, 0)?,
+            crouch_counter: l.reaction(reaction, 58, 16)?,
+            crouch_guard: l.reaction(reaction, 74, 24)?,
+            grounded: [l.reaction(reaction, 76, 20)?, l.reaction(reaction, 78, 20)?],
         })
     }
     // 0x8007 and up refer to timed input strings in blocks 13/14. Read
@@ -635,6 +948,18 @@ impl Source<'_> {
             if hits.is_empty() {
                 hits.push(((path.len() * 2 / 3) as u16, if base == 0 { 35 } else { base }));
             }
+            // COM 0x8153 selects the shared throw camera. Read it
+            // independently of damage, which may live on the other actor.
+            let mut camera = None;
+            for row in l.table(8)?.as_chunks::<8>().0.iter().skip(index(m, 48)?) {
+                if h(row, 0)? == 0 {
+                    break;
+                }
+                if h(row, 2)? == 0x8153 {
+                    camera = Some(h(row, 4)?);
+                    break;
+                }
+            }
             let slot = self.motion(grab)?;
             let mut previous = None;
             let travel = decode(slot)?
@@ -655,6 +980,7 @@ impl Source<'_> {
                 first: h(grab, 68)?,
                 last: h(grab, 70)?,
                 attacker,
+                camera,
                 victim,
                 path,
                 hits,
@@ -662,6 +988,99 @@ impl Source<'_> {
         }
         Ok(None)
     }
+    // The entrance and victory COM entries refer to the same animation
+    // slots as the attack table. Block 8 contains the timed events.
+    fn scenes(&self, files: &dyn Vfs, fighter: u32) -> Result<serde_json::Value> {
+        use serde_json::json;
+        let mut intros = vec![];
+        let mut victories = vec![];
+        let mut round = None;
+        let mut fall = None;
+        let mut loss = None;
+        let mut defeated = None;
+        let l = &self.list;
+        let moves = l.table(11)?.as_chunks::<76>().0;
+        // The losing actor's motion belongs to the winner's bank. Match
+        // by full COM name, independent of table order or GLB aliases.
+        let mut partners = BTreeMap::new();
+        for m in moves {
+            if let Some(base) = l.name(m)?.strip_suffix("_y")
+                && base.contains("_Win_")
+            {
+                partners.insert(base, m);
+            }
+        }
+        for m in moves {
+            let name = l.name(m)?;
+            if name.ends_with("_Win_Round") {
+                round = Some(self.motion(m)?);
+                continue;
+            }
+            // Prefer the common seated pose when available. Eddy
+            // and Christie only have their own numbered pair.
+            if name.ends_with("_Cnt_1") {
+                let slot = self.motion(m)?;
+                let bank = if slot & 0x8000 != 0 { self.common } else { &self.own };
+                let frames = bank.decode(bank.offsets[usize::from(slot & 0x7fff)])?.len();
+                fall = Some((slot, frames));
+                continue;
+            }
+            if name.ends_with("_Cnt_1E") {
+                loss = Some(self.motion(m)?);
+                continue;
+            }
+            if name.ends_with("_Rnd_Lose1") && defeated.is_none() {
+                defeated = Some(self.motion(m)?);
+                continue;
+            }
+            let target = if name.rsplit_once("_Start_").is_some_and(|(_, s)| s.len() == 1) {
+                &mut intros
+            } else if name.rsplit_once("_Win_").is_some_and(|(_, s)| s.len() == 1) {
+                &mut victories
+            } else {
+                continue;
+            };
+            let slot = self.motion(m)?;
+            let bank = if slot & 0x8000 != 0 { self.common } else { &self.own };
+            let frames = bank.decode(bank.offsets[usize::from(slot & 0x7fff)])?.len();
+            let tracks = l.scene_tracks(m)?;
+            let mut subtitles = vec![];
+            let mut voice = vec![];
+            let mut current = None;
+            for row in l.table(8)?.as_chunks::<8>().0.iter().skip(index(m, 48)?) {
+                let at = h(row, 0)? & 0x7fff;
+                let value = h(row, 4)?;
+                match h(row, 2)? {
+                    0 => break,
+                    0x8152 => voice.push((at, value & 255)),
+                    0x80d8 => current = Some((at, value)),
+                    0x80d9 => {
+                        if let Some((start, id)) = current.take() {
+                            subtitles.push((start, at, id))
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let cues = l.timed_sounds(m)?;
+            let mut clip =
+                json!({"slot":slot,"frames":frames,"voice":voice,"cues":cues,"text":subtitles,"tracks":tracks});
+            if let Some(&other) = partners.get(name) {
+                let id = self.motion(other)?;
+                let bank = if id & 0x8000 != 0 { self.common } else { &self.own };
+                let body = bank.decode(bank.offsets[usize::from(id & 0x7fff)])?;
+                ensure!(body.len() == frames && frames > 0, "mismatched partner motion for {name}");
+                let file = format!("t5/victory/{fighter:02}_{slot:04}.t5");
+                let mut payload = b"T5VP".to_vec();
+                payload.extend(postcard::to_allocvec(&body)?);
+                files.write(&file, &payload)?;
+                clip["partner"] = json!({"slot":h(other,8)?, "file":file, "tracks":l.scene_tracks(other)?});
+            }
+            target.push(clip);
+        }
+        Ok(json!({"intro":intros,"victory":victories,"round":round,"fall":fall,"loss":loss,"defeated":defeated}))
+    }
+
     fn build(&self, model: &[&[u8]]) -> Result<Book> {
         let l = &self.list;
         let pose = |offset| l.row(11, index(l.0, offset)?);
@@ -680,7 +1099,11 @@ impl Source<'_> {
             self.motion(stand)
         };
         let openers = l.links(stand)?;
-        let mut states = l.footwork()?;
+        // This stance is entered by an attack or a stance switch. It is
+        // not reachable by walking the normal directional graph alone.
+        let other = l.table(11)?.as_chunks::<76>().0.iter().position(|m| l.name(m).ok() == Some("Hw_sKAMR00_"));
+        let other = other.map(u16::try_from).transpose()?;
+        let mut states = l.footwork(other)?;
         // The command graph can move the player before an attack starts.
         // The first sample is already displaced from the starting pose.
         for (&id, state) in &mut states {
@@ -775,39 +1198,129 @@ impl Source<'_> {
             }
             let strike = self.strike(id).with_context(|| format!("strike {id}"))?;
             todo.extend(strike.links.iter().map(|l| l.to));
+            todo.extend(strike.steps.iter().map(|step| step.input.to));
             todo.extend(strike.parries.iter().map(|p| p.to));
-            for link in [strike.automatic, strike.charge].into_iter().flatten() {
+            for link in [strike.automatic, strike.charge, strike.on_contact].into_iter().flatten() {
                 todo.push_back(link.to);
             }
             strikes.insert(id, strike);
         }
         ensure!(!strikes.is_empty(), "no strikes");
+        let alternate = if let Some(state) = other {
+            let idle = l.row(11, usize::from(state))?;
+            let graph = states.get(&state).context("missing alternate stance")?;
+            let walk = |direction| -> Result<_> {
+                let link = graph.next.iter().find(|c| c.directions == direction).context("missing stance walk")?;
+                Ok((link.to, self.motion(l.row(11, usize::from(link.to))?)?))
+            };
+            let mut after = Vec::new();
+            for &id in strikes.keys() {
+                let m = l.row(11, usize::from(id))?;
+                let cancels = l.cancels(m)?;
+                let end = cancels.last().context("missing stance exit")?;
+                if h(end, 8)? == state {
+                    after.push(id);
+                }
+            }
+            Some(crate::book::Stance {
+                state,
+                stand: self.motion(idle)?,
+                body: self.stance_body(idle)?,
+                walk: [walk(64)?, walk(16)?],
+                after,
+            })
+        } else {
+            None
+        };
         let mut reactions = BTreeMap::new();
         for attack in strikes.values() {
-            for r in [attack.hit, attack.guard, attack.counter].into_iter().chain(attack.clean.map(|c| c.hit)) {
-                if r.motion & 0xc000 == 0x4000 && !reactions.contains_key(&r.motion) {
-                    let off = self.own.offsets.get((r.motion & 0x3fff) as usize).context("invalid reaction index")?;
-                    let frames = self.own.decode(*off)?;
-                    ensure!(!frames.is_empty(), "empty reaction");
-                    // Model placement removes ground motion. Keep the motion
-                    // of the receiver in the simulation, like the attacker's.
-                    let mut previous = None;
-                    let travel = frames
-                        .iter()
-                        .map(|frame| {
-                            let (pos, _) = motion::pose(frame, self.scale);
-                            let prev = previous.replace(pos).unwrap_or(pos);
-                            [(pos[0] - prev[0]).round() as i16, (pos[2] - prev[2]).round() as i16]
-                        })
-                        .collect();
-                    reactions.insert(r.motion, crate::book::Receiver { frames, travel });
+            for r in [
+                attack.hit,
+                attack.guard,
+                attack.counter,
+                attack.crouch_hit,
+                attack.crouch_counter,
+                attack.crouch_guard,
+            ]
+            .into_iter()
+            .chain(attack.grounded)
+            .chain(attack.airborne)
+            .chain(attack.clean.map(|c| c.hit))
+            {
+                let shared = r.motion & 0x8000 != 0;
+                if r.motion & 0xc000 == 0 || reactions.contains_key(&r.motion) {
+                    continue;
                 }
+                let (bank, slot) =
+                    if shared { (self.common, r.motion & 0x7fff) } else { (&self.own, r.motion & 0x3fff) };
+                let off = bank.offsets.get(usize::from(slot)).context("invalid reaction index")?;
+                let frames = bank.decode(*off)?;
+                let start = motion::pose(frames.first().context("empty reaction")?, self.scale).0;
+                // Model::place strips horizontal root travel. Preserve it
+                // for the simulation even when the shared bank draws the pose.
+                let end = motion::pose(frames.last().context("empty reaction")?, self.scale).0;
+                let mut previous = None;
+                let mut travel = Vec::with_capacity(frames.len());
+                let mut shapes = vec![];
+                let mut heights = Vec::with_capacity(frames.len());
+                let mut rig = self.bones.clone();
+                rig.truncate(21);
+                let mut peak = 0_f32;
+                let mut lift = None;
+                for (tick, frame) in frames.iter().enumerate() {
+                    let (pos, turns) = motion::pose(frame, self.scale);
+                    heights.push(pos[1].round() as i16);
+                    if tick < 4 {
+                        rig[0].t = pos;
+                        for (i, r) in turns {
+                            if let Some(b) = rig.get_mut(i) {
+                                b.turn = Some(r)
+                            }
+                        }
+                        shapes.push(body(&skeleton::world(&rig), pos)?);
+                    }
+                    // The first pose of a flinch is displaced relative to
+                    // the impact origin. Apply it on the same tick as the
+                    // first impulse. Large lateral steps keep their own base.
+                    let origin = [
+                        if end[0].abs() < start[0].abs() { 0. } else { start[0] },
+                        0.,
+                        if end[2].abs() < start[2].abs() { 0. } else { start[2].max(0.) },
+                    ];
+                    let prev = previous.replace(pos).unwrap_or(origin);
+                    travel.push([(pos[0] - prev[0]).round() as i16, (pos[2] - prev[2]).round() as i16]);
+                    // Root heights above a standing hip signal a launcher.
+                    // Ignore the small rebound already on the floor.
+                    let height = pos[1] / self.scale;
+                    peak = peak.max(height);
+                    if peak > 1250. && height >= 500. {
+                        lift = Some(tick as u16);
+                    }
+                }
+                let frames = if shared { Vec::new() } else { frames };
+                reactions.insert(r.motion, crate::book::Receiver { body: shapes, frames, travel, lift, heights });
+            }
+        }
+        // The neutral face-up wake-up switches clips without restarting
+        // the frame counter. Keep the displacement across the seam.
+        let mut rise = Vec::new();
+        let mut previous = [0.; 3];
+        for (slot, range) in [(0x173, 0..10), (0x174, 10..30)] {
+            let clip = self.common.decode(self.common.offsets[slot])?;
+            for f in clip.get(range).context("short get-up clip")? {
+                let (pos, _) = motion::pose(f, self.scale);
+                rise.push([(pos[0] - previous[0]).round() as i16, (pos[2] - previous[2]).round() as i16]);
+                previous = pos;
             }
         }
         Ok(Book {
+            rise,
             skeleton: model[3].to_vec(),
             helpers: helpers::params(model[8])?,
             stand: self.motion(stand)?,
+            standing_body: self.stance_body(stand)?,
+            alternate,
+            crouching_body: self.stance_body(pose(0x20)?)?,
             crouch: self.motion(pose(0x20)?)?,
             walk: [movement(0x40)?, movement(0x10)?],
             dash: [movement(0x8001)?, movement(0x8002)?],
@@ -826,12 +1339,13 @@ impl Source<'_> {
     }
 }
 
-fn fighter(disc: &Disc, common: &Bank, n: u32) -> Result<Book> {
+fn fighter(disc: &Disc, common: &Bank, n: u32, files: &dyn Vfs) -> Result<(Book, serde_json::Value)> {
     let id = 230 + 11 * n;
     let data = lz::unpack(&file(disc, id)?)?;
     ensure!(data.get(4..8) == Some(b"COM\0"), "invalid move list");
     let body = file(disc, id + 1)?;
-    let own = Bank::parse(sections(&body)?.first().context("no body motions")?)?;
+    let banks = sections(&body)?;
+    let own = Bank::parse(banks.first().context("no body motions")?)?;
     let mut first = BTreeMap::new();
     let slots = own.offsets.iter().enumerate().map(|(i, &offset)| *first.entry(offset).or_insert(i as u16)).collect();
     let chr = file(disc, id + 10)?;
@@ -839,7 +1353,12 @@ fn fighter(disc: &Disc, common: &Bank, n: u32) -> Result<Book> {
     ensure!(model.len() > 8, "short model");
     let bones = skeleton::parse(model[3])?;
     ensure!(!bones.is_empty(), "empty skeleton");
-    Source { list: List(&data), own, common, slots, scale: skeleton::scale(model[3])?, bones }.build(&model)
+    let source = Source { list: List(&data), own, common, slots, scale: skeleton::scale(model[3])?, bones };
+    let mut scenes = source.scenes(files, n)?;
+    let file = format!("t5/acting/{n:02}.t5");
+    write_acting(files, &file, &banks)?;
+    scenes["acting"] = serde_json::json!({"file":file});
+    Ok((source.build(&model)?, scenes))
 }
 
 // MHO 0.005, section 15. Strip out horizontal ground and overhead
@@ -877,12 +1396,21 @@ fn walls(data: &[u8]) -> Result<Vec<Wall>> {
     Ok(out)
 }
 
-pub fn add(disc: &Disc, files: &dyn Vfs, locked: bool) -> Result<()> {
+pub fn add(
+    disc: &Disc,
+    files: &dyn Vfs,
+    locked: bool,
+    mut arcade: serde_json::Value,
+    within: serde_json::Value,
+) -> Result<()> {
     let bytes = file(disc, 18)?;
     let common = Bank::parse(&bytes)?;
     let mut fighters = vec![];
+    let mut scenes = vec![];
     for (name, range) in FIGHTERS {
-        fighters.push(fighter(disc, &common, range.start).with_context(|| format!("reading {name}"))?);
+        let (book, actor) = fighter(disc, &common, range.start, files).with_context(|| format!("reading {name}"))?;
+        fighters.push(book);
+        scenes.push(actor);
     }
     let mut arenas = vec![];
     for i in 0..arena::ARENAS {
@@ -894,9 +1422,106 @@ pub fn add(disc: &Disc, files: &dyn Vfs, locked: bool) -> Result<()> {
     let combat = Combat { fighters, arenas, common: bytes };
     files.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
     let mut index: serde_json::Value = serde_json::from_slice(&files.read("manifest.json")?)?;
+    crate::cloth::add(disc, &mut index)?;
+    arcade["scenes"] = serde_json::json!(scenes);
+    index["arcade"] = arcade;
+    index["within"] = within;
     index["locked"] = locked.into();
     index["combat"] = serde_json::json!({"file":"t5/combat.t5","version":crate::book::VERSION});
     files.write("manifest.json", &serde_json::to_vec(&index)?)
+}
+
+fn write_acting(files: &dyn Vfs, file: &str, banks: &[&[u8]]) -> Result<()> {
+    let parts = [5usize, 2, 1].map(|k| banks.get(k).copied().unwrap_or_default());
+    let mut payload = b"T5AC".to_vec();
+    payload.extend(postcard::to_allocvec(&parts)?);
+    files.write(file, &payload)
+}
+
+// The second COM contains paired stage-space performances. The voice
+// command's high byte identifies the script's speech bank, while the low
+// byte selects the sample. Some sequences share a bank across two cuts.
+pub(crate) struct Take {
+    pub bank: Option<u8>,
+    pub scene: crate::script::Performance,
+    pub voices: Vec<(u16, u8, u16)>,
+}
+
+pub(crate) fn story_takes(disc: &Disc, hero: usize, files: &dyn Vfs) -> Result<(crate::script::Banks, Vec<Take>)> {
+    use crate::script::{Actor, Asset, Banks, Performance};
+    // Roger Jr.'s bank holds both sides of his encounter with Mokujin.
+    let model = FIGHTERS[if hero == 20 { 22 } else { hero }].1.start;
+    let id = 232 + 11 * model;
+    let data = lz::unpack(&file(disc, id)?)?;
+    let list = List(&data);
+    let body = file(disc, id + 1)?;
+    let parts = sections(&body)?;
+    let motions = *parts.first().context("missing story motion bank")?;
+    let bank = Bank::parse(motions)?;
+    let moves = list.table(11)?.as_chunks::<76>().0;
+    let events = list.table(8)?.as_chunks::<8>().0;
+    let mut takes = vec![];
+    for (k, m) in moves.iter().enumerate() {
+        let name = list.name(m)?;
+        if !name.contains("_START") && !name.contains("_WIN") && !name.contains("_LOSE") {
+            continue;
+        }
+        if name.ends_with("_y") {
+            continue;
+        }
+        let mut scene = Performance::default();
+        let mut voices = Vec::new();
+        for (side, row) in moves[k..].iter().take(2).enumerate() {
+            if side == 1 && list.name(row)? != format!("{name}_y") {
+                break;
+            }
+            let mut actor = Actor::default();
+            for event in events.iter().skip(index(row, 48)?) {
+                let at = (h(event, 0)? & 0x7fff).saturating_sub(1);
+                let value = h(event, 4)?;
+                let track = match h(event, 2)? {
+                    0 => break,
+                    0x8147 => 0,
+                    0x814c => 1,
+                    0x8144 => 2,
+                    0x8143 => 3,
+                    0x8152 => {
+                        voices.push((at, side as u8, value));
+                        continue;
+                    }
+                    _ => continue,
+                };
+                if value & 0xc000 == 0x4000 || (track == 1 && value == 1) {
+                    actor.tracks[track].push((at, if value == 1 { 0 } else { value & 0x3fff }));
+                }
+            }
+            if side == 0 && actor.tracks[0].is_empty() {
+                break;
+            }
+            let slot = h(row, 8)?;
+            ensure!(slot & 0xc000 == 0x4000, "unexpected story motion {name}");
+            actor.slot = slot & 0x3fff;
+            let offset = *bank.offsets.get(usize::from(actor.slot)).context("missing story motion")?;
+            let frames = u32::from(h(motions, offset)?);
+            if side == 0 {
+                scene.ticks = frames;
+            }
+            for track in &mut actor.tracks {
+                track.sort_by_key(|x| x.0);
+            }
+            scene.actors.push(actor);
+        }
+        if scene.actors.is_empty() {
+            continue;
+        }
+        let bank = voices.first().map(|e| (e.2 >> 8) as u8);
+        takes.push(Take { bank, scene, voices });
+    }
+    let body = Asset { file: format!("t5/story/{model:02}.mot") };
+    files.write(&body.file, motions)?;
+    let acting = Asset { file: format!("t5/acting/story_{model:02}.t5") };
+    write_acting(files, &acting.file, &parts)?;
+    Ok((Banks { body, acting }, takes))
 }
 
 #[cfg(test)]

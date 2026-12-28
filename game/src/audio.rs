@@ -1,11 +1,18 @@
 //! Disc effects. Only play menu sounds for accepted actions. Announcer
 //! lines share a voice so a quick second selection interrupts the first.
 use super::*;
-use fight::{Action, Phase};
+use fight::{
+    Action, Phase,
+    ranked::{Cut, READY_TICKS},
+};
 
-fn play(bank: usize, slot: usize, volume: f32, voice: Option<u8>) {
+pub(super) fn play(bank: usize, slot: usize, volume: f32, voice: Option<u8>) {
+    pitched(bank, slot, volume, 1., voice)
+}
+
+fn pitched(bank: usize, slot: usize, volume: f32, speed: f32, voice: Option<u8>) {
     let file = format!("assets/t5/effects/{bank:02}_{slot:02}.flac");
-    sdk::sound_file(sdk::SoundFile { path: &file, volume, speed: 1., voice, loop_at: None });
+    sdk::sound_file(sdk::SoundFile { path: &file, volume, speed, voice, loop_at: None });
 }
 
 fn menu(slot: usize) {
@@ -23,7 +30,26 @@ impl Session {
     // at tick 121. The VS flash follows 52 ticks later. The player can
     // still skip the transition at any point.
     pub(super) fn versus_lead(&self) -> u32 {
-        if self.page == Page::Versus(Mode::Arcade) && self.bout == 0 { 161 } else { 0 }
+        if self.page != Page::Versus(Mode::Arcade) {
+            return 0;
+        }
+        if self.story.is_some() {
+            return 88;
+        }
+        if self.bout == 0 || self.arcade.retry {
+            161
+        } else if self.ranked() {
+            88
+        } else {
+            0
+        }
+    }
+
+    pub(super) fn versus_duration(&self) -> u32 {
+        if self.story.is_some() {
+            return 160;
+        }
+        if self.ranked() { if self.bout == 0 || self.arcade.retry { 310 } else { 160 } } else { VS_TICKS }
     }
 
     pub(super) fn menu_audio(&mut self) {
@@ -37,7 +63,7 @@ impl Session {
             if self.time == lead + 12 {
                 menu(8);
             }
-            let call = if lead > 0 { 121 } else { 12 };
+            let call = if lead > 0 { lead - 40 } else { 12 };
             if (self.time == call && self.name_ticks == 0) || (self.time > call && finishing) {
                 announce(54, 1);
             }
@@ -99,13 +125,52 @@ impl Session {
     }
 }
 
+fn cue(fighter: usize, side: usize, cue: book::Cue, at: u16, allow_voice: bool) {
+    match cue {
+        book::Cue::Voice(slot) if allow_voice => {
+            play(fighter, usize::from(slot), 11832. / 16384., Some(1 + side as u8));
+        }
+        book::Cue::Voice(_) => {}
+        book::Cue::Effect(24) => {
+            // Quiet steps under the entrance dialogue. The SPU2 varies
+            // pitch between steps. Use a repeatable set for replays.
+            let (pitch, gain) = [(0x4cb, 1181.), (0x486, 1271.), (0x510, 1271.)][usize::from(at / 10) % 3];
+            pitched(35, 24, gain / 16384., pitch as f32 / 0x555 as f32, None);
+        }
+        book::Cue::Effect(slot) => play(35, usize::from(slot), 0.25, None),
+    }
+}
+
+pub(super) fn speech(data: &Catalog, f: &Fight) {
+    if let Some((side, clip, n)) = f.scene_cue() {
+        for &(frame, sound) in &clip.cues {
+            if frame == n {
+                cue(f.players[side].fighter, side, sound, n, true);
+            }
+        }
+        for &(frame, slot) in &clip.voice {
+            if n == frame
+                && let Some(line) = data.arcade.speech.get(f.players[side].fighter).and_then(|lines| lines.get(slot))
+            {
+                sdk::sound_file(sdk::SoundFile {
+                    path: &format!("assets/{}", line.file),
+                    volume: 0.74,
+                    speed: 1.,
+                    voice: Some(1 + side as u8),
+                    loop_at: None,
+                });
+            }
+        }
+    }
+}
+
 fn round(f: &Fight) {
     match f.phase {
-        Phase::Ready(113) => {
+        Phase::Ready(n) if n == if f.ranked.is_some() { READY_TICKS - 1 } else { 113 } => {
             let last = f.goal > 1 && f.wins == [f.goal - 1; 2];
             announce(54, if last { 19 } else { 9 + usize::from(f.round.clamp(1, 9)) });
         }
-        Phase::Ready(29) => announce(35, 37),
+        Phase::Ready(n) if n == if f.ranked.is_some() { 55 } else { 29 } => announce(35, 37),
         Phase::Result(0) => announce(
             35,
             match f.winner() {
@@ -115,7 +180,7 @@ fn round(f: &Fight) {
                 Some(_) => 64,
             },
         ),
-        Phase::Result(48) if f.mode == Mode::Solo || f.mode == Mode::Arcade => announce(
+        Phase::Result(48) if f.ranked.is_none() && (f.mode == Mode::Solo || f.mode == Mode::Arcade) => announce(
             35,
             match f.winner() {
                 Some(0) => 43,
@@ -131,14 +196,41 @@ fn kick(m: &book::Strike) -> bool {
     m.limbs.iter().any(|&v| matches!(v, 16 | 20))
 }
 
+fn contact_layer(strike: &book::Strike) {
+    if let Some(layer) = strike.contact_sound {
+        let gain = if layer == 31 { 4679. } else { 3679. };
+        play(35, usize::from(layer), gain / 16384., None);
+    }
+}
+
 pub fn tick(f: &mut Fight, input: &Input) -> Event {
-    let ui = |f: &Fight| (f.paused, f.list, f.training, f.difficulty, f.drill.choices.len(), f.preview());
+    let ui = |f: &Fight| {
+        (
+            f.paused,
+            f.list,
+            f.training,
+            f.difficulty,
+            f.drill.choices.len(),
+            f.preview(),
+            (f.menu, f.controls, f.selected),
+            f.ranked.as_ref().map(|r| (r.settings, r.choice)),
+        )
+    };
+    let before_cut = f.ranked.as_ref().map(|r| r.cut);
     let previous = ui(f);
     let phase = f.phase;
     let run = f.playback;
-    let before = f.players.map(|p| (p.action, p.frame));
-    let totals = f.totals;
+    let last = f.replay();
+    let before = last.as_ref().map_or(&f.players, |s| &s.players).map(|p| (p.action, p.frame));
+    let totals = last.as_ref().map_or(f.totals, |s| s.totals);
+    let actor = f.scene_cue().map(|(side, _, _)| side);
     let event = f.tick(input);
+    if let Some(side) = actor
+        && (matches!(event, Event::Leave | Event::Continue | Event::Select)
+            || f.scene_cue().is_none_or(|(next, _, _)| next != side))
+    {
+        sdk::voice(1 + side as u8, &[]);
+    }
     if !input.blurred
         && let Some(&(_, key)) = input.keys.first()
         && (ui(f) != previous || matches!(event, Event::Leave | Event::Select | Event::Continue))
@@ -152,6 +244,16 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
     if f.paused || previous.0 || input.blurred || matches!(event, Event::Leave | Event::Continue | Event::Select) {
         return event;
     }
+    if before_cut != Some(Cut::Victory(0)) && f.ranked.as_ref().is_some_and(|r| r.cut == Cut::Victory(0)) {
+        announce(
+            35,
+            match f.winner() {
+                Some(0) => 43,
+                Some(_) => 44,
+                None => 46,
+            },
+        );
+    }
     if phase != f.phase {
         round(f);
     }
@@ -162,27 +264,41 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
     {
         play(35, 67, 4047. / 16384., None);
     }
-    for (side, p) in f.players.iter().enumerate() {
+    // Compare the two *displayed* poses. This plays each recorded cue
+    // once even when the replay holds a hit frame for four ticks.
+    let replay = f.replay();
+    let (players, damage_totals, guard) = match (&last, &replay) {
+        (Some(a), Some(b)) if a.ticks != b.ticks => {
+            (&b.players, b.totals, b.impact.is_some_and(|h| h.blocked && h.age == 0))
+        }
+        (None, None) => (&f.players, f.totals, event == Event::Guard),
+        _ => return event,
+    };
+    for (side, p) in players.iter().enumerate() {
         let (action, frame) = before[side];
         if (action, frame) != (p.action, p.frame)
             && let Action::Attack(id) = p.action
         {
             let m = &f.book(side).strikes[&id];
-            if m.first > 0 && p.frame == m.first.saturating_sub(4) {
-                play(35, 30, 3497. / 16384., None);
-                if kick(m) {
-                    play(35, 31, 4679. / 16384., None);
-                    if m.damage >= 13 && (f.preview().is_none() || side == 0) {
-                        let (voice, gain) = if m.limbs[0] == 20 { (0, 11928.) } else { (2, 11736.) };
-                        play(p.fighter, voice, gain / 16384., Some(1 + side as u8));
-                    }
+            // A linked attack may enter on tick 1. A branch that keeps
+            // the current clock must not repeat the startup voice.
+            for &(at, sound) in &m.cues {
+                if at == p.frame || (at == 0 && p.frame == 1 && action != p.action) {
+                    cue(p.fighter, side, sound, at, f.preview().is_none() || side == 0);
                 }
             }
+            // Whiffs in VS trigger one whoosh at the first active frame.
+            if m.first > 0 && p.frame == m.first {
+                let (slot, gain) = if kick(m) { (31, 4679.) } else { (30, 3407.) };
+                play(35, slot, gain / 16384., None);
+            }
         }
+    }
+    for (side, p) in players.iter().enumerate() {
         // Practice keeps the target alive even at one remaining point.
-        if f.totals[side] > totals[side] {
+        if damage_totals[side] > totals[side] {
             let other = 1 - side;
-            let attacker = f.players[other];
+            let attacker = players[other];
             let damage = attacker.last_damage;
             let strike = match attacker.action {
                 Action::Attack(id) => Some(&f.book(other).strikes[&id]),
@@ -193,31 +309,58 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
             // Limb 12 is the left hand, 8 the right.
             let hand = strike.filter(|m| m.level == 5 && m.first <= 12 && !leg).map(|m| m.limbs[0]);
             let effect = match (leg, damage) {
-                (false, 6..=10) if hand == Some(12) => 6,
-                (false, 6..=10) if hand == Some(8) => 7,
+                (false, _) if hand == Some(12) => 6,
+                (false, _) if hand == Some(8) => 7,
                 (_, 0..=5) => 2,
                 (true, 6..=12) => 15,
-                (true, 13..=20) => 16,
+                (true, 13..=21) => 16,
                 (true, _) => 17,
                 (false, 6..=10) => 5,
                 (false, 11..=18) => 7,
                 (false, _) => 11,
             };
-            let gain = if leg { 5905. } else { 5087. };
+            let gain = match effect {
+                15 => 6814.,
+                16 => 5905.,
+                _ => 5087.,
+            };
             play(35, effect, gain / 16384., None);
-            if hand.is_some() {
-                play(35, 30, 3679. / 16384., None);
+            if let Some(m) = strike {
+                contact_layer(m);
+            }
+            if leg && damage > 20 {
+                play(35, 11, 5087. / 16384., None);
             }
             if damage >= 18 && (f.preview().is_none() || side == 0) {
-                let (voice, gain) =
-                    if p.fighter == book::KAZUYA { (book::KAZUYA_HURT, 11832. / 16384.) } else { (1, 0.54) };
+                // Receiving voices are separate from the attacker's COM
+                // list. Keep the old fallback outside the sampled banks.
+                let (voice, gain) = match p.fighter {
+                    8 => (10, 11832. / 16384.),
+                    16 => (if damage > 20 { 9 } else { 8 }, 11832. / 16384.),
+                    _ => (1, 0.54),
+                };
                 play(p.fighter, voice, gain, Some(1 + side as u8));
             }
-            sdk::rumble(side as u8, 0.35, 0.35);
+            let vibration = f.ranked.as_ref().map_or_else(
+                || f.mode == Mode::Practice || f.controls[side].vibration,
+                |r| r.settings.vibration && side == 0,
+            );
+            if replay.is_none() && vibration {
+                sdk::rumble(side as u8, 0.35, 0.35);
+            }
         }
     }
-    if event == Event::Guard {
-        play(35, 20, 0.36, None);
+    if guard {
+        // A blocked strike keeps its extra contact sample. Throw escapes
+        // and parries also emit Guard but have no receiving guard pose.
+        if let Some(defender) = players.iter().position(|p| matches!(p.action, Action::Guard(..)))
+            && let Action::Attack(id) = players[1 - defender].action
+        {
+            play(35, 18, 5087. / 16384., None);
+            contact_layer(&f.book(1 - defender).strikes[&id]);
+        } else {
+            play(35, 20, 0.36, None);
+        }
     }
     event
 }

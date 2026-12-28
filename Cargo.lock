@@ -325,6 +325,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "filmcraft-mpeg2v"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2e014fdc8f78eff0f4280a829b78f04a561f0ea5caf4a9d3506adb4b00c7819e"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
 name = "flacenc"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -759,9 +768,10 @@ dependencies = [
 
 [[package]]
 name = "ok_tekken5_pak_builder"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
+ "image",
  "kumite_pak",
  "ok_converter_common",
  "ok_pak_common",
@@ -1009,10 +1019,11 @@ dependencies = [
 
 [[package]]
 name = "tekken5_pak"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
  "bytemuck",
+ "filmcraft-mpeg2v",
  "glam",
  "image",
  "kumite_assets",

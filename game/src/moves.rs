@@ -11,6 +11,22 @@ pub struct Footwork {
     history: [(u16, u16); 8],
 }
 impl Footwork {
+    // The final cancel controls which standing moves are available
+    // during recovery. Hit stun and a new opener both reset this state.
+    pub fn finish(&mut self, b: &Book, id: u16) {
+        if let Some(s) = &b.alternate
+            && s.after.binary_search(&id).is_ok()
+        {
+            self.state = s.state;
+            self.frame = 0;
+        }
+    }
+    pub fn stance<'a>(&self, b: &'a Book) -> Option<&'a crate::book::Stance> {
+        b.alternate.as_ref().filter(|s| self.state == s.state || s.walk.iter().any(|&(id, _)| id == self.state))
+    }
+    pub fn body<'a>(&self, b: &'a Book) -> &'a [crate::book::Body] {
+        self.stance(b).map_or(&b.standing_body, |s| &s.body)
+    }
     pub fn motion(&self, b: &Book) -> Option<(u16, u16, i16)> {
         let m = b.states.get(&self.state)?.step.as_ref()?;
         Some((m.slot, self.frame, *m.travel.get(usize::from(self.frame))?))
@@ -206,8 +222,20 @@ pub fn hold(m: &crate::book::Strike, frame: u16, dir: u16, pending: &mut Option<
 
 // An input may replace the next hit *before* its active frame, or lead
 // into a later hit on the same animation. Restart only on a fresh clip.
-pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>) -> Option<(u16, u16)> {
+pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>, dir: u16, gap: f32) -> Option<(u16, u16)> {
     let m = &b.strikes[&id];
+    // A buffered attack takes priority over stance movement. Check
+    // direction on the last pose before switching to the next one.
+    if pending.is_none()
+        && let Some(step) = m.steps.iter().find(|s| {
+            let l = s.input;
+            l.directions & dir != 0
+                && (l.first.max(l.switch)..=l.last).contains(&frame.saturating_sub(1))
+                && gap >= f32::from(s.beyond) * 0.001
+        })
+    {
+        return Some((step.input.to, if step.carry { frame } else { 1 }));
+    }
     let link = pending.or(m.automatic)?;
     if frame <= link.switch && frame < m.end {
         return None;
@@ -216,6 +244,12 @@ pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>) -> Optio
     // A different clip can contain the same approach before branching
     // into a follow-up. Replaying the approach doubles the travel and
     // drops buttons queued for the next attack. Ignore stationary starts.
+    if next.first == 0
+        && link.buttons == 0
+        && (m.motion == next.motion || m.on_contact.is_some_and(|c| c.to == link.to))
+    {
+        return Some((link.to, frame));
+    }
     let prefix = usize::from(frame);
     let carry = next.first >= frame
         && ((link.buttons == 0 && link.directions != 0)
@@ -267,7 +301,9 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
                     queued = None;
                 }
                 hold(m, frame, direction(pad, 0), &mut pending);
-                if let Some((to, t)) = transition(b, id, frame, pending) {
+                if let Some((to, t)) =
+                    transition(b, id, frame, pending, direction(pad, 0), f32::from(c.demo().distance) * 0.001)
+                {
                     active = Some(to);
                     frame = t;
                     pending = None;
@@ -276,6 +312,7 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
                 if frame < m.end {
                     continue;
                 }
+                steps.finish(b, id);
                 active = None;
             }
             if let Some(Buffered { buttons, dir, .. }) = queued.take() {

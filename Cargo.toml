@@ -3,7 +3,7 @@ members = ["game"]
 resolver = "3"
 
 [workspace.package]
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -50,6 +50,7 @@ ok_tekken5_converter = { git = "https://github.com/openkumite/ok_tekken5_convert
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
 
 [dev-dependencies]
+image = { version = "0.25.10", default-features = false, features = ["png"] }
 kumite_pak = { git = "https://github.com/openkumite/openkumite", branch = "main" }
 tempfile = "3"
 

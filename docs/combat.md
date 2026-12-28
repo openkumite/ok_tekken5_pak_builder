@@ -1,14 +1,15 @@
-# Local combat in version 0.6
+# Local combat in version 0.7
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 5 uses pak data version 4. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 11 uses pak data version 4. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
 | Source | Use |
 | --- | --- |
-| COM blocks 0–4 | Reaction moves, normal and close-range hit records and the first eight pushback samples plus a separate slide speed and duration |
+| COM blocks 0–4 | Reaction moves, normal and close-range hit records signed deflection, and up to 19 pushback samples plus a separate slide speed and duration |
 | COM blocks 5–6 and 11 | Directional states, attack inputs, animation IDs, follow-up windows, automatic transitions, active frames and recovery |
-| COM blocks 8 and 11 | Front, side and rear throws with damage events on the attacking or receiving track |
+| COM blocks 8 and 11 | Attack playback rates, body collision flags and throws with damage events on the attacking or receiving track |
+| COM blocks 8 and 12 | Timed sounds, attack voices and additional contact effects |
 | COM blocks 13–14 | Timed strings of direction changes ending in a button press |
 | COM blocks 15–18 | English command names, notation, setup commands, defensive training flags, starting distance, pad samples, hold times and icon timing for each recording |
 | Fighter motion banks and common bank 18 | Poses, travel and estimated limb positions during an attack |
@@ -28,7 +29,71 @@ A standalone distance condition (32) in the first hit record can select a separa
 
 For a basic grab the defender’s facing determines which pair to use. A directional throw takes precedence over a parry on the last button press. A matching parry takes precedence over a plain throw. A reactive branch checks attack level, striking limb and the receiving move’s frame window. In a demonstration with a decoded parry, the dummy times an incoming attack to reach that window. Jin’s demo uses a high kick if the opponent has a suitable move. This scheduling is a local estimate. Live play always uses the actual input timing.
 
-A receiver motion with bit 14 set and bit 15 clear comes from the attacker’s bank. The renderer applies it to the defender’s joints. The simulation uses its horizontal movement, the impact impulse and the slide speed to calculate spacing. The terminal state of the reaction determines whether the defender falls. A knockdown uses a common 24-frame recovery animation.
+## Reactions and timing
+
+A receiver motion with bit 14 set and bit 15 clear comes from the attacker’s bank. Bit 15 selects the shared motion bank. Both drive the defender’s joints. The defender holds the contact pose for the impact tick. The next tick applies the receiving hip height and first impulse. The limbs blend into the flinch over two ticks. The impulse follows the line between the hips, rotated by the reaction record’s signed angle in units of 1/65536 turn. The motion itself retains the defender’s heading. This lets a string push the receiver sideways and then back in the other direction.
+
+In PCSX2 Practice, Hwoarang’s left punch and standing left kick against Feng used the same receiving motion (0x8292) with different impulses. The right punch and standing right kick used 0x82ac. The tests start at a 1.24 m gap and compare the hit tick, damage, motion and spacing. A high kick clears the overlapping ankle and neck along the fight axis. A low kick can push both fighters apart during the first sideways flinch (0x82bb).
+
+Hwoarang’s forward right kick connects on tick 18 from 1.24 m and tick 19 from 2 m. For high kicks with multiple active frames, the contact check uses the ankle’s lateral offset and an estimated combined radius of 44 cm for the head and foot. A mid punch can catch the leading elbow before reaching the torso, as Hwoarang’s rising right punch does against Feng at 2 m.
+
+### Hwoarang against Feng in Practice
+
+Hwoarang’s forward right kick checks the held direction at tick 28. Mask `0x3ee` includes neutral and excludes back. Holding back at this point keeps move 407 in left stance. Releasing the direction switches to move 466 on tick 29 even on a miss. Move 467 continues the recovery on the same clock. After the clip ends, the terminal cancel takes Hwoarang to right stance (464). Pressing both kicks together also changes stance. The input reader keeps the initial stance for an extra poll in case the buttons arrive one tick apart.
+
+Holding forward starts move 518 at tick 34. Move 519 keeps its clock, then a continued forward input restarts 518. Pressing back after the stance change steps away instead. For these steps, the collision check uses the upper body while the moving leg crosses the other fighter’s shin. In the two-step sequence with forward released at tick 79, the final gap at tick 103 was 932 mm here and 938 mm in PCSX2.
+
+The USA Practice comparison starts at the opening distance. The second attack starts on tick 85 after the forward right kick. Hit ticks below count from that second input. The final two columns give the gap in millimetres at tick 22 of the follow-up.
+
+| Right stance input | Move | Hit tick | Damage | Feng motion | PCSX2 gap | Pak gap |
+| --- | --- | --- | --- | --- | --- | --- |
+| Left punch | 536 | 10 | 10 | 0x8292 | 1745 | 1805 |
+| Right punch | 538 | 10 | 6 | 0x8292 | 1532 | 1594 |
+| Left kick | 542 | 16 | 18 | 0x8292 | 1525 | 1522 |
+| Right kick | 546 | 12 | 15 | 0x82ac | 1683 | 1610 |
+
+The left kick switches to recovery 543 after tick 17 and returns to left stance. The other three attacks return to right stance. The timing and damage agree in these four samples. Spacing still differs by up to 73 mm. The tests also check the stance switch and follow-up inputs on both controllers. Other stance transitions, including parts of Flamingo, remain unverified.
+
+### Jumping attacks and other reactions
+
+Hwoarang’s jumping left kick uses the paired conditions 40 and 41. A hit switches from move 319 to pose 29 of move 469. A miss stays on move 319. The builder recognizes this landing in the Hw_jplk00F motion family. Other conditional stance transitions need separate verification.
+
+The builder samples the neck, elbows, pelvis, knees and ankles. The game uses these points to separate the fighters during close attacks. Savage Sword’s first punch disables the forward knee and ankle with bits 9 and 11 of the word at move offset 72. The striking limb still uses an approximate contact volume. Follow-ups can turn with a staggered opponent until control returns.
+
+An attack can become interruptible before the animation ends. For example, Jin’s jab allows the next input at tick 26. Without an input, its recovery continues through tick 39. That tail has no new attack frames. The next move starts from the moving origin of the previous clip, excluding the old hip sway.
+
+The reaction table supplies standing and crouching hit, counter and guard poses. Ground hits select a separate record for each landing side. For a standalone leading requirement 280, an airborne target uses that record’s receiving move. Other air hits use the common tumble. For launchers without a known air window, the simulation estimates the final airborne tick from hip height. Contact still uses an approximate capsule. If a follow-up misses a standing stagger or guard, the striking limb is swept against joints from the receiving pose. The radii, air windows and push distances have not been verified across all fighters.
+
+Ordinary hits and blocks advance on the next tick. A knockout holds the impact and then continues the finishing attack and recoil or paired throw. A commanded face-up get-up takes 24 ticks. The face-down version uses a five-tick push-up followed by 25 ticks to stand. After a face-up knockdown the neutral Practice dummy settles for 20 ticks in slot `0x8162` and one in `0x8161`. Its 30-tick rise starts in `0x8173` and continues from tick 11 in `0x8174`. A ground hit can interrupt this wait. Quick rolls and Arcade wake-up commands have separate timing.
+
+### Jin against Kazuya at Moonlit Wilderness
+
+In USA Practice captures from PCSX2, frame zero is the first visible loss of life. OpenKumite uses the corresponding contact event. The local test starts at a 990 mm gap with inputs on ticks 0, 7 and 14.
+
+| String | PCSX2 hit frames | OpenKumite hit ticks relative to first contact | Damage |
+| --- | --- | --- | --- |
+| Left Right Axe Kick | 0, 10, 38 | 0, 10, 38 | 7, 11, 25 |
+| Left Right to Spinning Hook Kick | 0, 10, 31 | 0, 10, 31 | 7, 12, 22 |
+| Savage Sword | 0, 8, 43 | 0, 8, 43 | 12, 15, 21 |
+
+For Savage Sword the inputs are down-back + 2, then 2 and 3. The three contacts also occurred at these intervals after backing away in PCSX2. The automated live test for this string starts at 1.10 m and sends input on ticks 0, 7 and 24.
+
+The hook kick branches from `Jz_lprpF` after tick 13. PCSX2 frame stepping showed three normal ticks in `Jz_rp_2_rk`, followed by a rate of 4710/4096 from COM event `0x8092`. The kick reaches animation tick 20 on simulation tick 18. The three-tick offset is specific to this measured move. Other clock events, late inputs and whiffs need more comparisons.
+
+A separate check used an initial spacing of 1.10 m and compared the distance between the two hip joints on 173 sampled frames starting at contact. Mean absolute error was 18 mm across these eight sequences. The previous local build measured 221 mm on the same samples. These frames were also used for tuning. The measurement covers neither joint rotations nor rendering fidelity.
+
+| Attack | Samples | Mean absolute spacing error |
+| --- | ---: | ---: |
+| Jab | 18 | 22 mm |
+| Standing left kick | 14 | 27 mm |
+| Down-forward + 2 | 17 | 11 mm |
+| Up-forward + 3 | 24 | 7 mm |
+| Left Right Axe Kick | 38 | 8 mm |
+| Left Right to Spinning Hook Kick | 31 | 23 mm |
+| Down + 3 | 12 | 37 mm |
+| Savage Sword | 19 | 30 mm |
+
+After tuning, a separate check of the standing right punch and kick measured a mean error of 24.52 mm over 50 additional frames. The punch landed at tick 10 for 9 damage and averaged 43 mm of spacing error over 26 frames. The kick landed at tick 12 for 17 damage and averaged 5 mm over 24 frames. These measurements cover one matchup and stage.
 
 ## Life gauge
 
@@ -71,9 +136,26 @@ A second test restored a close-range Practice state separately for each face but
 | Cross | J | Left kick | 19 | 35 / 16 | 14 ticks |
 | Circle | K | Right kick | 17 | 35 / 16 | 12 ticks |
 
-The two punches also used bank 35 slot 30. Both kicks used slots 30 and 31. The left kick played Jin’s voice 0 and Kazuya’s voice 8. The right kick played Jin’s voice 2. Other fighters and moves may use different voices.
+The two punches also used bank 35 slot 30. Both kicks used slots 30 and 31. The left kick played Jin’s voice 0 and Kazuya’s voice 8. The right kick played Jin’s voice 2.
 
-These measurements check routing and playback. Sample interpolation, envelopes, reverb, voice priorities and the final mix differ from the PS2. The game estimates the wind-up, impact and fighter voice cues from the strike, limb and damage.
+### VS entrances and attack sounds
+
+The VS matchup screen leads into two separate entrance clips. The disc supplies the motion length, camera, face, hands, dialogue and subtitle intervals. Pressing Start advances one clip and stops the outgoing voice. Bit 15 on a dialogue time is a flag. In the first Devil Jin and Christie pairing, Devil Jin’s clip runs for 176 ticks and his line begins at tick 26. Christie’s first clip runs for 150 ticks with speech at 16 and three movement sounds at 10, 30 and 138. The game counts from zero.
+
+In a PCSX2 VS recording of Kazuya and Christie, her first entrance used move 1015. At move counter 31 the camera eye was (0.12730, 1.23078, 0.47777) metres. The test checks this position and the target against clip 483 at index 30. Devil Jin was locked in that save. His entrance and attack voice checks use the disc records and OpenKumite playback.
+
+Each move’s word at byte 44 points into COM table 12. The list ends at `0xffff`. Entries in bank 2 select fighter voices. Codes `0x601e` and `0x601f` select an extra sample on contact. The builder also reads timed `0x814e` events from table 8 and converts their animation times with the move’s playback clock. Sound triggers follow the displayed frame during hit stop and replay.
+
+| Standing move | Voice at startup | Whoosh on a miss | First active tick |
+| --- | --- | --- | --- |
+| Devil Jin left kick | 29 / 0 | 35 / 31 | 14 |
+| Devil Jin right kick | 29 / 0 | 35 / 31 | 16 |
+| Christie left punch | None | 35 / 30 | 10 |
+| Christie right punch | None | 35 / 30 | 10 |
+| Christie left kick | None | 35 / 31 | 18 |
+| Christie right kick | None | 35 / 31 | 12 |
+
+PCSX2 showed one sample on Christie’s missed jab and missed right kick at ticks 10 and 12. On a hit her right kick added 35 / 16 and 35 / 30. Her left kick used 35 / 31 for the extra layer. Blocking all four standing attacks from both Christie and Kazuya produced 35 / 18 with the move’s contact layer. A hit from Kazuya’s standing left kick played Christie’s receiving voice 10. The primary impact and hurt sound selection still rely on estimates outside the sampled moves. Sample interpolation, envelope, reverb, pitch variation and voice priority can also change the mix.
 
 ## PCSX2 comparison
 
@@ -122,7 +204,9 @@ The throw comparisons below use the displayed total on landing. The middle colum
 | Tidal Wave | 2, 2, 2, 2, 4, 28 | 40 | Left |
 | Complicated Wire | 35 | 35 | Left |
 
-The first pose of each throw aligns its recorded separation to the actual grip. The camera turns toward the landing along a short arc. If the two fighters change sides, directional inputs, CPU movement and defensive recordings use the new screen positions. The local tests run Jin’s front, side and rear grabs using each controller in turn and check movement and low guard after release. Camera height, throw break timing and several recovery poses remain estimates.
+The first pose of each throw aligns its recorded separation to the actual grip. The camera follows both fighters through the lift and turn. COM event 0x8153 selects the throw camera. The pak estimates the movement from PCSX2 captures for cues 204 and 207 and uses the last impact and landing direction for the other throws. If the two fighters change sides, directional inputs, CPU movement and defensive recordings use the new screen positions. The local tests run Jin’s front, side and rear grabs using each controller in turn and check movement and low guard after release. Camera height, throw break timing and several recovery poses remain estimates.
+
+In live Practice at Moonlit Wilderness, Jin’s Double Face Kick crossed the screen, leaving him on the right. The command demonstration above finished on the left. The receiving motion lasts 138 frames and the attack lasts 128. The receiver now finishes the last ten frames independently. The 2+4 throw has a later camera turn that continues for 30 ticks after release. The replay stores the direction and release tick so it can finish that turn too. Arcade holds a grounded landing until the defender chooses to get up or roll. The neutral Practice dummy waits about 22 ticks. A face-down receiver uses common motions 0x81b4 and 0x81b7 to push up and stand, while a face-up receiver uses 0x8174. A recorded finish and its replay retain that landing without scoring additional damage.
 
 The second punch in the axe kick string deals 11. It deals 12 in the other two sequences starting with 1, 2. The uppercut caused a standing recoil. Both kick finishers knocked the target down.
 
@@ -157,11 +241,11 @@ Live capture stores one pad mask per tick, including hit stop, with a 30-second 
 
 ## Local checks
 
-The SLUS-21059 conversion produced 4,418 strike, stance and preparation records, 429 automatic transitions, 619 fighter-specific receiver clips and 298 paired throw entries. Several commands can lead to one strike. A combination can also use several strikes. Throw entries include different ways of starting the same throw.
+The SLUS-21059 conversion produced 4,438 strike, stance and preparation records, 432 automatic transitions, 28 directional stance transitions, 2,022 receiving clips across the fighter tables and 298 paired throw entries. Several commands can lead to one strike. A combination can also use several strikes. Throw entries include different ways of starting the same throw.
 
 The disc contains 2,971 named commands and 3,252 recordings. Of the named commands, 469 have prerequisites and 2,687 offer defensive drills. Among the drills, 131 use a second recording.
 
-The practice test ran the first recording of every named command against the next fighter in roster order. The input checker reported 2,360 mapped button sequences, 303 throw inputs, 15 directional inputs and 293 partial sequences. In 2,531 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
+The practice test ran the first recording of every named command against the next fighter in roster order. The input checker reported 2,370 mapped button sequences, 303 throw inputs, 15 directional inputs and 283 partial sequences. In 2,563 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
 
 Run the checks on an existing local pak from the repository root.
 
@@ -173,9 +257,93 @@ Additional local tests check Jin’s Savage Sword, the two side throws, a rear t
 
 Tests include both basic grabs for every fighter, all extracted throw pairs, a throw break, Kazuya’s directional punch, Jin’s recorded Evil Intent opener and Left Right Combo, guard during a string, trades, knockouts and timeouts. Other tests check automatic branches, live simultaneous punches, presses one tick apart, the axe kick, jump kick, knockback and recovery. The renderer test checks every selectable costume and stage for missing resources and non-finite vertices. See the [full checks](../README.md#development) to test conversion and the actual engine.
 
+### Head movement
+
+During the countdown and live rounds, [head tracking](../game/src/gaze.rs) uses both fighters’ current poses after placement. The target moves from the face toward the chest as the opponent’s spine becomes horizontal. At the fighter’s side, the head can turn up to 58 degrees before the correction fades behind the shoulder. When a roll takes the other fighter underneath the chin, horizontal tracking eases off while the head keeps looking down. The neck and head share the rotation. The renderer moves their child joints, including the face, hair and headwear, before simulating loose clothing. The collision volumes and combat inputs stay unchanged.
+
+Tracking continues through attacks, guard and recovery. The correction eases out while the observer flinches, falls or rolls. Paired throws, entrances, story scenes and victories retain their recorded poses. A disc test checks Hwoarang’s gaze against Feng’s position through a launch, landing and wake-up. Instant replay reuses the recorded turn and a paused frame holds its angle. The neck share, turn limits and response speed are visual estimates. The disc test checks the attachment transforms on all 79 outfits.
+
+## Arena boundaries and camera
+
+The 12 enclosed arenas in the USA data have convex collision rings in section 15 of the stage file. Their inward normals define the playable area. The test checks every edge against the other vertices, allowing a 6 mm tolerance for seams. Section 16 also appears as a placeholder on an open stage.
+
+The game projects each root inside the ring with 28 cm of clearance, including large single-tick movements. A fighter pinned against a wall transfers the remaining separation to the free fighter. At an angled corner, the game compares the nearest valid points on the surrounding walls. This keeps a long knockback from sliding along a second wall just because it was processed last. A throw shifts the grip origin and both roots by a shared correction, preserving the recorded distance between them. Grounded hits resolve before hit stop. The KO follow-through uses the same constraints. Wall stagger, damage and breakable scenery still need separate work.
+
+Camera position, distance and direction update on simulation ticks and travel with the replay sample. The level round opening starts about 9.85 m away with a 50° horizontal field of view at 4:3. The close fight camera settles at 4.2 m and 50° in the sampled USA Practice fights. It follows the midpoint and hip heights over successive simulation ticks. The camera eases around lateral attacks and pulls back on longer knockbacks. The opening and the first knockout frames use the same lens as free play. A jump uses hip height from common motion 0x813f. The target follows 10% of the remaining height change per tick and the pitch follows 5%. During a long sideways walk, the camera can settle about 25° away from square. The yaw limits and smoothing are estimates.
+
+In Moonlit Wilderness, 130 ticks walking back from a 2 m gap followed by 30 neutral ticks left the PCSX2 camera about 5.51 m away. The simulation uses 13.4 mm per tick walking back. The quick step continues into sideways walking without restarting its initial burst. These speeds approximate the measured motion. Throws and replays have their own camera paths. The first Arcade round keeps its overhead opening. In the PCSX2 Paul run, Dragon’s Nest, The Final Frontier and Pirate’s Cove also opened overhead. The Pirate’s Cove camera settles on a diagonal across the floor tiles. The pak uses these observations as stage defaults and leaves more room when a bear is in the fight. During a fight, the camera clips foreground scenery when it passes the ring, omits obstructing stage parts and rises slightly. The cutaway uses part bounds, so low details and objects spanning multiple sides can still intersect a fighter.
+
+In Pirate’s Cove the camera keeps the ship, cave walls and light sheets visible, including the glow over the treasure along the left wall. Only perimeter objects in layers 2 and 3 can obstruct the camera. They stay visible when crossing the fight plane. The near plane advances as the lens comes within 1.25 m of the collision wall. The renderer then removes props near the lens while leaving 1.15 m of clearance in front of the nearest fighter. The renderer skips `DRWOFF` meshes and draws the intact variants of the treasure chests, barrels and crates by the ship. Drawing the damaged versions at the same time caused bright stripes as the camera moved. Switching props to their broken state on impact remains unimplemented.
+
+## Belts and clothing
+
+The [costume reader](../src/cloth.rs) matches the material file’s OPTINFO joint list to section 13 of each model. The USA disc supplies 1,507 attached joints across 74 of the 79 outfits. Four detached joints are skipped and 77 joints use the default settings. MOP version 2 connects panels by array index. Version 3 uses joint IDs.
+
+The [renderer](../game/src/cloth.rs) runs the same joint chains in fights, the gallery and Story performances. It takes the blended body pose in stage space and replaces only the loose joints. This prevents a baked clip from adding a second swing. A common move or a receiving pose can inherit motion from the previous clip. Body shapes and the floor redirect a strand that makes contact. Ties pull on both ends when stretched.
+
+Repeated frames hold still during pause and hit stop. The renderer interpolates the driving bones for short gaps between draws. A cut, teleport or gap of more than eight ticks starts with a settled pose. Arcade replay stores local cloth rotations for rendered ticks. Where a tick was never drawn, it simulates from the available poses. Wind, stretch along a strand and contact with the other fighter are outside this model.
+
+## Tekken Devil Within
+
+The [builder](../src/within.rs) reads the TK5DATA2 index from part 4 of TK5DATA3. It exports Laboratory A area 1, Jin and the standard soldier to three GLBs in `t5/within/`. The `within` manifest also lists the TIM2 images from `nut_base` used for the gauge, item count, hit counter and targeting ring.
+
+The [encounter](../game/src/within.rs) starts at (120, 8, 16) in metres. In the SLUS-21059 PCSX2 capture the first active pair had spawn positions (91, 8, 41) and (91, 8, 43). They advanced to about x = 94.7 before closing for the first exchange. The game uses the corresponding EVB records 360 and 361. Collision follows the straight floor strips and the two radii of the first curved pipe. The chase camera checks the line to Jin and slides sideways along the corridor during lock-on.
+
+The first punch against the closed security door started a vertical lift in PCSX2. The game moves all three primitives on the door node from their original vertices on every draw. The passage opens once the bottom clears 2.05 m. The 36-tick stroke and easing are estimates from the capture. The blue crates still disappear on impact.
+
+Jin transitions from `naco_run00` into the 3.8 m, 32-tick `naco_run01` cycle. Jumping plays the ascent and descent of `naco_jump11` through first floor contact, then `naco_chaku`. The [move table](../game/src/within/moves.rs) uses forward travel sampled from each attack, measured hand and foot extension for the basic strikes, and estimated windows for follow-ups. Attacks check reach and lateral separation, with a single contact per target. A short buffer accepts the next input during startup and hit stop. A heavy hit can knock an actor down and play a get-up motion if they survive.
+
+OpenKumite supplies digital directions and button states to the pak. Analog speed, independent right-stick camera control, the complete move list, special moves and the original event scripts are still missing. Timing, enemy tactics, damage, drops, scoring, map geometry and the camera remain approximate. Contact effects and sounds use the battle bank. This section has no dedicated music or speech. It ends on the upper walkway and has no campaign save.
+
+## Story Battle
+
+The [builder](../src/story.rs) reads nine-stage routes from the 64-byte records at 0x3ab708. The opponent entries use the costume map at 0x465b68. Each route has fixed opponents, fixed arenas, exclusions and scene lists indexed by fight and result. King faces Marduk on stage seven. Raven faces Heihachi on stage eight and Jinpachi on stage nine. The playable Jinpachi route ends against Wang. The game draws unassigned opponents and venues locally and keeps the complete draw on a retry.
+
+Files 83–114 contain the three prologue pictures per fighter, 115–146 contain PS-ADPCM narration, and 147–178 contain the timed TK5RESU1 captions. Jinpachi is the exception. The prologue has separate next-page and skip controls. The runtime reuses one picture texture and stops the narrator on a skip. The PCSX2 reference for Raven shows the first two lines at vertical coordinates 230 and 264 of the 448-line picture.
+
+The second COM and motion file of each fighter supply 133 scripted segments. Roger Jr.’s bank contains the tracks for both routes through the Mokujin encounter. A segment can have a single actor, two actors, or a camera or face track that changes mid-shot. The player keeps the stage-space roots, samples each track on its own clock, and masks the picture to the middle 320 of 448 source lines. The two actors use independent speech channels. A scripted entrance replaces the usual introductions. After the replay, a scripted result replaces the stock victory pose.
+
+The USA subtitle table at `0x47efa0` selects both the English resource and a starting time. Four script IDs have no caption file. In Paul’s win against Kuma the timer starts 232 ticks ahead, with three more ticks added by the common setup. The first caption therefore starts at tick 77 of the animation. Using the raw timestamp of 312 leaves it almost four seconds late.
+
+The [ending converter](../src/ending.rs) demultiplexes DATA0 files 5 through 36. It keeps the original MPEG-2 stream, divides it at sequence headers and converts the stereo samples to FLAC. The [player](../game/src/ending.rs) retains the decoder’s reference pictures across parts. It presents frames in display order at 30000/1001 Hz, including the last delayed frame. The 640 × 448 films use 4:3. The 640 × 320 boss film uses 16:9. Eddy shares Christie’s ending in the pak.
+
+With `OK_T5_PAK` set, the tests sample every scripted tick, render three poses from each segment, check the final win and exit for every route, and decode every ending. The PCSX2 comparison covers Paul’s opening, fight and win against Kuma. Other scenes have automated checks and selected visual spot checks. Special effects, incidental sounds, cloth movement, stage lighting, transition timing and the exact choice of round camera still need comparison across the roster.
+
+## Arcade Battle
+
+The reference was a USA disc in PCSX2, using an isolated profile without a memory card. The OpenKumite checks used the same disc through the builder. The two runs cover the same screens with different input timing. Only the local review folder contains captures.
+
+| Observation | Implementation |
+| --- | --- |
+| First Raven run | Dragon's Nest against Jin, 6th kyu. The clock counts active fight time across rounds. The default OpenKumite selection grid includes all fighters. |
+| Win | The observed reward was 1,400 G. The pose offered Kuma at 2nd kyu, Ganryu at 3rd kyu, Law at 6th kyu and Exit. The default was Ganryu at Waterfall. Only the new opponent had an entrance. |
+| Knockdowns | Raven stayed down with neutral input in the PCSX2 recording. Arcade now holds the landing pose until a rise or roll. Ground hits use a 0.53 m height limit and 70% damage as estimates. High strikes and standing grabs miss. |
+| Finish | Four PCSX2 knockouts showed one continuous replay lasting 523 frames at 59.94 Hz. Timeouts skipped the replay. The pak captures up to 180 ticks before the decision, the finishing contact and 78 ticks of follow-through. An early knockout shortens the lead-in. |
+| Loss | Continue showed 9 through 1 with 110 frames between digit changes. The camera pulled back. Start reopened selection with the same opponent. The next fight retained the stage and accumulated time. |
+| Game Over | After about three seconds, the game showed Time Attack, Greatest Survivors and Character Usage. Start returned to Mode Select with Arcade highlighted. The pak cycles the three tables and returns to the title when idle. |
+| Pause | Return, Command List, Difficulty Level, Controller Setup and Mode Select. The list is read-only. The new difficulty applies at the next stage. |
+
+The replay preserves hit stop, knockback, throw paths, spark timing and stage motion. It compares consecutive displayed samples to trigger attack and contact sounds once during slow motion. No replay tick can deal damage, change the match clock, award gold or trigger controller vibration. The slowdown curve and camera are estimates. PCSX2 audio from the countdown and Game Over matched disc tracks 62 and 63. The start of the rankings was silent.
+
+The builder reads 780 opponent labels across 30 rows of 26 ranks. It reads rank titles and English subtitles from file 13. The character COM records identify 290 entrance and victory poses. Block 8 associates them with timed voice events (0x8152) and subtitle start and end events (0x80d8 and 0x80d9). The disc yielded 181 spoken clips. A cue with no associated sound or text is skipped. The game uses the event frames for each selected pose.
+
+[Cinematic playback](../game/src/acting.rs) reads the v1 motion banks from sections 5, 2 and 1 beside the body animation. COM event 0x8147 selects a camera, 0x814c selects the face, and 0x8144 and 0x8143 select hands. The camera stores per-axis scales and origins before the first shot. Its eye, target and horizontal field of view are sampled on the same tick as the actor. The original horizontal root travel is preserved during these shots.
+
+Twelve victory entries on the USA disc have a second role. For example, Kazuya’s `Kz_Win_A` and `Kz_Win_A_y` run together for 200 frames. The builder pairs entries by name and writes the second body motion to `t5/victory/` with the `T5VP` header. Both tracks come from the winner’s bank. The renderer applies the second track to the losing fighter’s selected costume, keeps each actor’s own hand tracks and uses a single clock and camera. Solo shots and scripted story results keep their own cast.
+
+The Poolside regression checks Christie’s hip position against PCSX2 at COM frames 8, 71, 95 and 168, plus the camera position and target at frame 95. It exercises Arcade with Kazuya on the left and VS with Kazuya on the right. VS displays the winner’s name from bank 1230 and the consecutive match count from bank 1231. The counter carries through rematches and resets on returning to the menu. Finger presets, lighting and background motion still differ from the reference.
+
+On the USA disc, 290 clips have cameras, 236 have a face track and 200 have both hands. The face channels drive the jaw, lips, eyelids and brows. A missing track leaves the costume’s pose intact. The local pak test samples all 61,525 body frames. The overhead round opening and the move into play use estimated timing. The console can also open with a wide side view.
+
+Each 12-byte opponent record ends with six 5-bit color selections, three per standard costume. [The palette reader](../src/colors.rs) uses section 18 of each costume to find the base colors and alternate TIM2 palettes. The USA build stores 426 indexed material maps for 58 costumes. Three small 4-bit details retain their stock textures. The renderer applies the selections to the CPU only in Arcade. Jin at 6th kyu now has the gold gloves and trousers visible in the first Raven match. Other combinations still need visual checks.
+
+The local rankings store up to 20 completed Time Attack times and 20 Survival streaks longer than seven wins, separately from the Arcade rank save. Character Usage counts completed Arcade wins and losses per fighter. The stock rows come from a fresh USA profile. The table timing and rules for adding local scores are estimates.
+
+The opening Raven pairing and first choices reproduce the recorded run. Later selections use a local generator. The CPU can use a fighter's recorded strings in addition to neutral decisions. The rank system uses a local points threshold, with promotion and demotion chances before the deciding match. The exact CPU policy, ranking formula, gold rules, camera paths, transition timing and attract sequence after the tables remain unverified or incomplete.
+
 ## Remaining differences
 
 - The 60 Hz simulation interprets a subset of the direction, button and cancel conditions. Special stances, held or released buttons, extended throw chains, parries, reversals, multi-hit behavior, ground attacks and airborne combat are incomplete. An unsupported input can fall back to an ordinary attack.
 - Strike reach uses animated joints and an estimated target volume. Collision, side tracking, blocking, throw range, escape buttons and timing, wall response and knockdowns use local rules. Some attack and throw damage events need fallbacks.
-- The game uses an estimated counter-hit bonus, custom CPU decisions, a fixed arcade ladder and its own camera paths. Animation blending, effects and sound cue timing are approximate.
+- The game uses an estimated counter-hit bonus, custom CPU decisions, local draws for unscripted Story opponents and estimated gameplay and replay cameras. Animation blending, effects and sound cue timing are approximate.
 - The limited practice comparison does not establish frame accuracy, identical inputs across the full roster or a match for other modes. The renderer uses different lighting, font rendering and post-processing.

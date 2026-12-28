@@ -41,18 +41,19 @@ const NAMES: [(u32, u16); 33] = [
     (15, 96),
     (51, 168),
 ];
-const CAPTION: [&str; 11] = [
-    "Fight through eight stages with your character.\nStory movies are unavailable in this build.",
+const CAPTION: [&str; MENU.len()] = [
+    "Follow your character's story through nine stages.\nFace their rivals and the final boss.",
     "Face a series of computer-controlled opponents.",
     "Defeat eight opponents as quickly as possible.",
     "Fight another player. Press Left or Right to change the opponent.",
     "Choose three fighters per side. The last team standing wins.",
     "Defeat as many opponents as you can with one life bar.",
     "Practice different moves and techniques.\nPress START during play to change various functions and settings.",
-    "The action adventure is unavailable in this build.",
+    "Enter Laboratory A as Jin and fight your way past the guards.",
     "The original arcade games are unavailable in this build.",
     "View fighter costumes, accessories and animations.",
     "Set the computer opponent's difficulty.",
+    "Exit Tekken 5.",
 ];
 pub(super) fn face(id: usize) -> u32 {
     match id {
@@ -90,7 +91,18 @@ fn glyph(c: char) -> Option<(u16, u16, u16, u16)> {
         'K' => return Some((47, 43, 11, 9)),
         'N' => return Some((165, 43, 11, 9)),
         'H' => return Some((489, 43, 11, 9)),
+        '0' => return Some((378, 55, 10, 10)),
         '1' => return Some((44, 56, 2, 8)),
+        '3' => return Some((410, 55, 10, 10)),
+        '4' => return Some((3, 43, 10, 9)),
+        '5' => return Some((92, 55, 10, 10)),
+        '6' => return Some((105, 55, 10, 10)),
+        '7' => return Some((119, 55, 10, 10)),
+        '8' => return Some((133, 55, 10, 10)),
+        '9' => return Some((423, 55, 10, 10)),
+        ':' => return Some((222, 67, 3, 9)),
+        '(' => return Some((14, 55, 4, 10)),
+        ')' => return Some((22, 55, 4, 10)),
         '2' => return Some((77, 56, 10, 8)),
         _ => return None,
     };
@@ -98,7 +110,12 @@ fn glyph(c: char) -> Option<(u16, u16, u16, u16)> {
 }
 impl Screen {
     pub(super) fn letters(&mut self, x: f32, y: f32, s: &str, color: Color, align: Align) {
-        let advance = |c| glyph(c).map_or(14., |(_, _, w, _)| f32::from(w) * 2.08 + 6.);
+        self.spaced_letters(x, y, s, color, align, 6.);
+    }
+    pub(super) fn spaced_letters(&mut self, x: f32, y: f32, s: &str, color: Color, align: Align, spacing: f32) {
+        let advance = |c: char| {
+            if c.is_ascii_digit() { 28. } else { glyph(c).map_or(14., |(_, _, w, _)| f32::from(w) * 2.08 + spacing) }
+        };
         let width = s.chars().map(advance).sum::<f32>();
         let mut x = match align {
             Align::Left => x,
@@ -108,7 +125,7 @@ impl Screen {
         for c in s.chars() {
             if let Some((u, v, w, h)) = glyph(c) {
                 let uv = [(u - 2) as f32 / 504., (v - 1) as f32 / 80., (w + 4) as f32 / 504., (h + 2) as f32 / 80.];
-                let r = [x - 4., y - 14., (w + 4) as f32 * 2.08, 27.];
+                let r = [x - 4. + if c == '1' { 8. } else { 0. }, y - 14., (w + 4) as f32 * 2.08, 27.];
                 self.image(FONT, r, uv, color);
             } else if c != ' ' {
                 self.label(x, y, 29., Align::Left, color, c.to_string());
@@ -181,6 +198,8 @@ impl Screen {
                 "Set CPU difficulty by pressing Up or Down.\nBegin game on {level} ({detail}).\nPress Enter to apply.\nYou can change this setting in Options."
             );
             description.as_str()
+        } else if cursor == 7 && g.unavailable {
+            "Rebuild the pak from your disc to play Laboratory A."
         } else {
             CAPTION[cursor]
         };
@@ -204,7 +223,18 @@ impl Screen {
         let stage = g.page == Page::Stage;
         let side = if let Page::Select(i) = g.page { i } else { 1 };
         self.background(g.time);
-        for (i, &p) in g.picks.iter().enumerate().take(side + 1) {
+        if (g.ranked() || g.story.is_some()) && versus && g.time < g.versus_lead() {
+            let start = g.versus_lead() - 40;
+            if g.time + 40 > start {
+                self.stage_title(g);
+            }
+            if g.time + 6 >= start {
+                self.pic(VS + 1, [88., 394., 1104., 172.]);
+            }
+            return;
+        }
+        let count = if g.ranked() && g.arcade.retry { 2 } else { side + 1 };
+        for (i, &p) in g.picks.iter().enumerate().take(count) {
             let x = if i == 0 { 320. } else { 960. };
             let w = if versus { 1140. } else { 964. };
             let shift = if i == 0 { 81. } else { -97. };
@@ -221,7 +251,7 @@ impl Screen {
             }
             let (id, width) = NAMES[p.id];
             let w = f32::from(width) * 2.;
-            if !versus || vs_time >= 24 {
+            if (!g.ranked() && (!versus || (g.story.is_none() && vs_time >= 24))) || (g.ranked() && !versus && i == 1) {
                 self.pic(SELECT + id, [x - w / 2., if versus { 821. } else { 405. }, w, 69.]);
             }
         }
@@ -240,6 +270,17 @@ impl Screen {
             }
             // The white transition washes out the portraits behind the badge.
             self.pic(VS, [640. - 256. * scale, 480. - 162. * scale, 512. * scale, 324. * scale]);
+            if g.ranked() || g.story.is_some() {
+                self.stage_title(g);
+                if g.ranked() {
+                    self.player_card(data, g, 591.);
+                }
+                let tail = g.versus_duration().saturating_sub(vs_time);
+                if tail < 60 {
+                    self.bar([0., 0., 1280., 960.], [0, 0, 0, ((60 - tail) * 8).min(255) as u8]);
+                }
+                return;
+            }
             let mode = match g.cursor {
                 0 => 71,
                 1 => 63,
@@ -255,6 +296,10 @@ impl Screen {
                 self.pic(if g.cursor == 4 { TEAM } else { VERSUS }, [461., 61., 358., 103.]);
             }
             return;
+        }
+        if g.ranked() {
+            self.credits(g.time);
+            self.player_card(data, g, 403.);
         }
         self.pic(SELECT + 1, [400., 44., 480., 34.]);
         let time = (if stage {
@@ -336,7 +381,7 @@ impl Screen {
             [255, 255, 255, (185. + 68. * (g.time as f32 * 0.125).sin()) as u8],
         );
         let who = g.picks[side];
-        if g.cursor == 4 || who.costume > 0 {
+        if g.cursor == 4 || (!g.ranked() && who.costume > 0) {
             let info = if g.cursor == 4 {
                 format!("TEAM   {} / 3", g.team_slot + 1)
             } else {
@@ -344,5 +389,67 @@ impl Screen {
             };
             self.body(640., 496., 24., Align::Center, GOLD, &info);
         }
+    }
+}
+
+impl Screen {
+    pub(super) fn story(&mut self, data: &Catalog, g: &Session) {
+        if let Some(card) = g.card(data) {
+            self.pic(STORY, [0., 0., 1280., 960.]);
+            for (start, y, line) in &card.lines {
+                if g.time >= *start {
+                    let a = (g.time - start).min(8) * 255 / 8;
+                    self.body(140., (*y as f32 + 13.) * 960. / 448., 31., Align::Left, [255, 255, 255, a as u8], line);
+                }
+            }
+            let fade = g.time.min(card.ticks.saturating_sub(g.time)).min(30);
+            self.bar([0., 0., 1280., 960.], [0, 0, 0, (255 - 255 * fade / 30) as u8]);
+        } else if let Page::Dialogue(when) = g.page {
+            if g.performance(data).is_some() {
+                // The USA scene is masked to 320 of the 448 source lines.
+                // Keep the caption in the bottom matte, even on wide screens.
+                let x = self.left / self.scale;
+                let y = self.top / self.sy;
+                let black = [0, 0, 0, 255];
+                self.bar([-x, -y, 1280. + 2. * x, 137. + y], black);
+                self.bar([-x, 823., 1280. + 2. * x, 137. + y], black);
+                if x > 0. {
+                    self.bar([-x, 137., x, 686.], black);
+                    self.bar([1280., 137., x, 686.], black);
+                }
+                self.letters(1241., 29., "STORY BATTLE", WHITE, Align::Right);
+                if let Some((_, _, text)) =
+                    g.lines(data, when).iter().find(|(start, end, _)| (*start..*end).contains(&g.time))
+                {
+                    let top = 881. - 21. * text.lines().count().saturating_sub(1) as f32;
+                    for (i, line) in text.lines().enumerate() {
+                        self.body(640., top + i as f32 * 42., 30., Align::Center, WHITE, line);
+                    }
+                }
+                return;
+            }
+            self.background(g.time);
+            for (i, p) in g.picks.iter().enumerate() {
+                if data.model(*p).portrait.is_some() {
+                    let (x, uv) = if i == 0 { (-160., FULL) } else { (480., [1., 0., -1., 1.]) };
+                    self.image(p.id as u32, [x, 40., 960., 1017.], uv, WHITE);
+                } else {
+                    self.pic(face(p.id), [i as f32 * 640. + 100., 180., 440., 470.]);
+                }
+            }
+            self.bar([0., 650., 1280., 310.], [0, 0, 0, 192]);
+            self.stage_title(g);
+            let lines = g.lines(data, when);
+            if let Some((_, _, text)) = lines.iter().find(|(from, to, _)| (*from..*to).contains(&g.time)) {
+                for (i, line) in text.lines().enumerate() {
+                    self.body(640., 694. + i as f32 * 46., 31., Align::Center, WHITE, line);
+                }
+            }
+        }
+        self.bar([0., 876., 1280., 52.], [0, 0, 0, 105]);
+        self.pic(PAD + 12, [876., 884., 37., 38.]);
+        self.letters(918., 902., "NEXT", WHITE, Align::Left);
+        self.body(1052., 905., 20., Align::Left, WHITE, "START");
+        self.letters(1241., 902., "SKIP", WHITE, Align::Right);
     }
 }

@@ -2,7 +2,7 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Version 0.6 requires a fresh conversion from your disc.** Pak data version 4 includes a new combat file with stance requirements, demonstration timing, defensive recordings, directional throws and close-range hit conditions. The builder also reads the stereo menu cues and fighter announcements from the disc. Save the new pak separately if you want to keep your earlier build. The [combat notes](docs/combat.md) cover the PCSX2 comparisons, tests and known differences.
+**Rebuild from your disc for updated combat, costumes, Story and Arcade Battle.** Combat format 11 adds Hwoarang’s right stance, follow-up attacks and movement after a forward right kick. Press both kicks together to switch stances. Hold back through the forward right kick to stay in left stance. Rebuild the pak so its combat data and game code use the same format. VS Battle now plays the disc camera, face, hand, speech and subtitle tracks for both entrances. The round opening settles into the gameplay camera before control starts. The camera follows launches, jumps and lateral movement. Fighters track the opponent’s face while upright and their upper body during a fall or roll. See the [Practice comparisons](docs/combat.md#jin-against-kazuya-at-moonlit-wilderness). The pak still uses data version 4. Belts, hems, scarves and other loose parts now follow each fighter across moves, throws and Story scenes. The motion gallery uses the same clothing settings. The builder now includes opponent names, ranks, costume palettes, camera paths, facial and hand animation, dialogue and subtitle timing for entrances and victories. It also includes Story routes, narrated prologues, animated rival encounters, character endings and throw camera cues. Save the new pak separately if you want to keep your earlier build. The [combat notes](docs/combat.md) cover the PCSX2 comparisons, tests and known differences.
 
 ## Build a pak
 
@@ -17,25 +17,66 @@ cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso"
 openkumite out/t5.pak
 ```
 
-**All 33 fighters and 18 arenas are unlocked by default.** For the starting selection from a fresh USA save, turn off **Unlock all characters and arenas** in the builder or add `--without t5/unlocks` to the conversion command. This leaves 20 fighters and 13 arenas selectable. The restriction applies to both players, Team Battle and the gallery. Arcade opponents and stage assignments stay intact. The selection is fixed when you build the pak. There is no progression system.
+**All 33 fighters and 18 arenas are unlocked by default.** For the starting selection from a fresh USA save, turn off **Unlock all characters and arenas** in the builder or add `--without t5/unlocks` to the conversion command. This leaves 20 fighters and 13 arenas selectable. The restriction applies to both players, Team Battle and the gallery. Arcade opponents and stage assignments stay intact. The selection is fixed when you build the pak. Arcade rank changes leave these unlock settings alone.
 
-The full pak takes about 2.4 GB. Add `--without t5/music` to omit the 42 music tracks and save about 524 MB. Voices and sound effects remain available. Conversion uses temporary files next to the pak. An archive needs another 4.5 GB for the unpacked image. A failed conversion leaves an existing finished pak intact.
+The full pak takes about 3.9 GB. Add `--without t5/music` to omit the 42 music tracks and save about 524 MB. Voices, sound effects and the stereo audio in ending movies remain available. Conversion uses temporary files next to the pak. An archive needs another 4.5 GB for the unpacked image. A failed conversion leaves an existing finished pak intact.
 
 ## Play
 
 Open the finished pak in OpenKumite. You can add it in **Game data** or pass the pak directly to your existing engine with `openkumite /path/to/t5.pak`. The latter leaves your saved main game unchanged.
 
-On first launch, choose a difficulty with Up or Down and press **Enter**. The game saves the level locally. Later launches open at **Mode Select**. Move with the arrows and confirm with **Enter**, **J** or **K**. **Esc** goes back. Press **J** at fighter selection for the second outfit, or **U / I** to browse costumes and Enter to choose one. The first fighter, second fighter and stage have 30, 20 and 10 second timers.
+On first launch, choose a difficulty with Up or Down and press **Enter**. The game saves the level locally. Later launches open at **Mode Select**. Move with the arrows and confirm with **Enter**, **J** or **K**. **Esc** goes back. Choose **Exit Game** below Options and press **Enter**, **J** or **K** to leave Tekken 5. Press **J** at fighter selection for the second outfit, or **U / I** to browse costumes and Enter to choose one. The first fighter, second fighter and stage have 30, 20 and 10 second timers.
 
-- **Story Battle** and **Arcade Battle** share an eight-match CPU ladder. Enter advances or retries after a match. Story movies, rival events and ranking are absent.
+- **Story Battle** has nine fights per run. The disc sets each fighter’s rivals, their outfits and key arenas. Other matchups vary between runs.
+- **Arcade Battle** runs a series of ranked CPU matches. Choose the next opponent during the victory pose. After a loss, press Enter during the countdown to change fighters and retry the same stage.
 - **Time Attack** tracks fighting time on the ladder. **Survival** carries health between single-round bouts, restoring up to 28 points per win.
 - **VS Battle** starts with two local players. Use Left or Right on the menu row to switch to the CPU. Choose both fighters and the arena. Win two rounds by knockout or leading on health when time runs out.
 - **Team Battle** takes three picks per side. The losing side sends in its next fighter after each round.
 - **Practice** starts in Freestyle. See the controls below.
+- **Tekken Devil Within** opens the first playable section of Laboratory A. Rebuild the pak from your disc to include the new room, characters and motions.
 - **Customize** opens the motion gallery. Orbit and zoom with the arrows. U / I step through clips, K changes arena and J pauses. While paused, U / I jump ten clips and K cycles through accessories. Enter returns to fighter selection.
-- **Options** sets CPU difficulty. **Tekken Devil Within** and **Arcade History** are visible but unavailable.
+- **Options** sets CPU difficulty. **Arcade History** is still unavailable.
 
-On the first row, hold **H** and press **K** for a quick fight or **J** for a CPU demo. Press Enter to take control during a demo. Press Start or an attack button during the VS screen or entrances to skip to the round.
+On the first row, hold **H** and press **K** for a quick fight or **J** for a CPU demo. Press Enter to take control during a demo. In VS Battle, press Start or an attack button to advance past the matchup screen. Each further press skips one entrance.
+
+### Tekken Devil Within
+
+Move with **WASD** or the arrows. A held direction stays steady as the chase camera turns. Release and press again to move in the new camera direction.
+
+| Action | Keyboard | Pad |
+| --- | --- | --- |
+| Punch | U or F | Square |
+| Guard | Hold I or G | Triangle |
+| Kick | J or V | Cross |
+| Jump | K or B | Circle |
+| Lock on | Hold H or L | Hold R1 |
+| Switch target while locked on | O or Tab | L2 or R2 |
+
+Run forward to the floor grate and turn left toward the glass door. Hit the door once. The panel rises and you can pass underneath. Turn right at the bend to meet the soldiers. Hold lock-on to face a target while walking backward or sideways.
+
+Tap punch or kick repeatedly to chain up to four strikes. Try punch followed by kick, kick during a run, or punch or kick during a jump. The two blue crates can be smashed. **Enter** pauses and resumes. **Esc** from pause or the result screen returns to Mode Select. **Enter** at the result screen retries the section.
+
+This first section ends on the upper walkway. Later encounters, transformations, bosses and campaign saves are still in development. See the [implementation notes](docs/combat.md#tekken-devil-within).
+
+### Story Battle
+
+Choose a fighter to play their narrated opening. **J** or **K** advances one picture or one scripted scene. **Enter** skips the whole opening or encounter. Either control skips the ending film. Jinpachi has no prologue on the disc and goes straight to the first match.
+
+Wins advance the story automatically. After a loss, press **Enter** during Continue to retry with the same fighter, opponent and arena. Story Battle keeps Arcade ranks, gold and match records unchanged.
+
+The pak plays all 96 illustrated prologue pages with narration and timed text. The 133 scripted segments use the disc’s body and camera motion, facial and hand tracks, voice cues and English captions where present. A final win starts the character’s ending inside OpenKumite. There are 32 films for the 33 routes. Eddy shares Christie’s film. See the [Story Battle notes](docs/combat.md#story-battle) for route details.
+
+### Arcade Battle
+
+Use **Enter** or an attack to skip an entrance. During the round, Enter opens the pause menu. J or K confirms a selection and Esc, U or I returns. Use the command list to review moves. Difficulty changes take effect on the next stage. In Controller Setup, hold the button to change and tap Left or Right to cycle through assignments. Press H to leave button assignment.
+
+After a knockdown or a throw that leaves you on the floor, leave the controls neutral to stay down. Press Up or a horizontal direction to rise, or use an attack button to roll. Low strikes can still reach you on the floor.
+
+A knockout replays the last exchange once, slowing down around the impact. Enter skips the replay. A timeout goes directly to the result. On a match win, press **Up**, **Right** or **Down** to highlight an opponent or **Left** for Exit. The highlighted choice takes effect when the pose ends. Right is the default. The Continue timer runs from 9 to 1 over about 16.5 seconds. Press an attack to advance the countdown or Esc to end the run.
+
+Game Over leads to the Time Attack, Greatest Survivors and Character Usage tables. Enter or Esc returns to Mode Select. The tables use your local times, Survival streaks and Arcade match records.
+
+The engine saves each fighter's rank and match record locally, along with the gold total. Gold has no shop integration. Opponent selection, prize calculations, rank scoring and CPU decisions are approximations. See the [Arcade comparison](docs/combat.md#arcade-battle) for the recorded match and remaining differences.
 
 ### Practice
 
@@ -49,7 +90,7 @@ H and L share the Select shortcut. The default gamepad binding is R1. Use R1 and
 
 In Freestyle and VS CPU Training, Up and Down move one command and Left and Right move six. A demonstration shows the required stance or earlier move above the current command. Icons light up as the recording plays. Enter, J or K plays the recorded inputs on a separate practice floor. Press Esc to end a demo early, then Esc, U or I to close the list. Command Capture also shows input notation and mapping status in the Freestyle list. Jinpachi has no recorded list.
 
-**Counter Attack** applies counter damage to the opening hit. **Hit Analysis** colors fighters during impact freeze. **Attack Data** shows health meters in Type 1 and damage received by each player in Type 2. Health recovers after two seconds without contact. The numerical totals remain until reset.
+**Counter Attack** applies counter damage to the opening hit. **Hit Analysis** colors fighters for the first four ticks of an impact. **Attack Data** shows health meters in Type 1 and damage received by each player in Type 2. Health recovers after two seconds without contact. The numerical totals remain until reset.
 
 ### Fight controls
 
@@ -67,10 +108,13 @@ In Freestyle and VS CPU Training, Up and Down move one command and Left and Righ
 | Break a basic front throw | U or I as the grab starts | 1 or 2 as the grab starts |
 | Guard / low guard | Neutral or away / Down + away | Neutral or away / Down + away |
 | Pause or resume | Enter | Start |
-| Restart while paused | J | 3 |
+| Confirm a pause menu choice | J / K | 3 / 4 |
+| Back out of a pause menu | Esc / U / I | Back / 1 / 2 |
 | Return to menu | Esc | Back |
 
 For two players on one keyboard, use WASD and F, G, V, B for player one. Player two uses the arrows and the semicolon, quote, period and slash keys. Two gamepads work too.
+
+In VS Battle, pause with **Enter** or **Start**. Both players can scroll their own half of **Command List**. In **Controller Setup**, hold the button to reassign and press Left or Right. Each player has separate bindings and vibration settings. Select **Return to Mode Select**, switch **No** to **Yes**, and confirm to leave the match.
 
 ## What to try
 
@@ -89,7 +133,7 @@ The fighter selector has 33 fighters and 79 named costumes. The converter’s ex
 
 The command list has 2,971 named entries and 3,252 recorded input sequences. Demonstrations use the first recording. Defensive Training offers 2,687 entries, including 131 that use a different recording for the drill. “Button sequence mapped” means the input checker found a route for the button presses. It cannot confirm the intended move, contact or damage. “Throw input” includes positional grabs and the opening grab of some longer sequences. “Partial input support” means at least one step could not be resolved. The [combat notes](docs/combat.md) explain what is decoded and where the simulation still makes estimates.
 
-The pak omits story movies, Devil Within, the bundled arcade games, online play and progression saves. It skips the PS2 startup and memory card screens. Use the converter’s standalone viewer to browse additional media.
+The pak omits the rest of the Devil Within campaign, the bundled arcade games, online play and PS2 memory card import. It skips the PS2 startup and memory card screens. Use the converter’s standalone viewer to browse additional media.
 
 ## Development
 

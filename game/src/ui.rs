@@ -1,8 +1,12 @@
 //! Disc menus and battle UI use the reference 4:3 viewport.
+#[path = "cabinet.rs"]
+mod cabinet;
 #[path = "front.rs"]
 mod front;
 #[path = "letters.rs"]
 mod letters;
+#[path = "standings.rs"]
+mod standings;
 #[path = "training.rs"]
 mod training;
 use crate::{
@@ -23,8 +27,6 @@ fn life_width(hp: f32) -> f32 {
 }
 const GOLD: Color = [255, 193, 69, 255];
 const INK: Color = [10, 11, 18, 235];
-const RED: Color = [209, 40, 32, 255];
-const BLUE: Color = [29, 114, 212, 255];
 pub const HUD: u32 = 100;
 pub const ROUND: u32 = 200;
 pub const SELECT: u32 = 300;
@@ -41,9 +43,13 @@ pub const TEAM: u32 = 620;
 pub const VERSUS: u32 = 621;
 pub const TRAIN: u32 = 630;
 pub const STRIP: u32 = 650;
+pub const PAD: u32 = 670;
+pub const BOARD: u32 = 700;
 pub const LEVEL: u32 = 450;
 pub const TITLE: u32 = 50;
 pub const BACK: u32 = 51;
+pub const STORY: u32 = 770;
+pub const WITHIN: u32 = 780;
 
 struct Screen {
     out: Vec<Draw>,
@@ -92,12 +98,75 @@ impl Screen {
     fn pic(&mut self, id: u32, r: [f32; 4]) {
         self.image(id, r, FULL, WHITE);
     }
+    fn laboratory(&mut self, r: &crate::within::Run) {
+        use crate::within::{FLOOR, LIFE, State};
+        self.pic(WITHIN + 15, [0., 22., 564., 172.]);
+        let life = f32::from(r.jin.hp) / f32::from(LIFE);
+        if life > 0. {
+            self.image(WITHIN + 12, [139., 61., 402. * life, 25.], [0., 0., life, 1.], WHITE);
+        }
+        self.pic(WITHIN + 41, [235., 134., 48., 48.]);
+        self.pic(WITHIN + 45, [280., 146., 23., 23.]);
+        for (i, b) in format!("{:06}", r.score.min(999999)).bytes().enumerate() {
+            self.pic(WITHIN + 40 - u32::from(b - b'0'), [307. + 29. * i as f32, 144., 32., 28.]);
+        }
+        if r.hits >= 2 {
+            self.image(WITHIN + 16, [976., 12., 296., 300.], FULL, [255, 255, 255, 100]);
+            for (i, b) in r.hits.to_string().bytes().rev().enumerate() {
+                self.pic(WITHIN + 26 - u32::from(b - b'0'), [1090. - 42. * i as f32, 104., 74., 108.]);
+            }
+            self.pic(WITHIN + 27, [1150., 143., 87., 58.]);
+        }
+        if let Some(i) = r.locked {
+            use glam::Vec3;
+            let (eye, at, fov) = r.lens();
+            let forward = (Vec3::from(at) - Vec3::from(eye)).normalize();
+            let right = forward.cross(Vec3::Y).normalize();
+            let up = right.cross(forward);
+            let p = r.soldiers[i].pos;
+            let d = Vec3::new(p.x, FLOOR + 1.17, p.y) - Vec3::from(eye);
+            let target = Vec3::new(d.dot(right), d.dot(up), -d.dot(forward));
+            if target.z < -0.1 {
+                let scale = 480. / (-target.z * (fov * 0.5).tan());
+                let x = 640. + target.x * scale;
+                let y = 480. - target.y * scale;
+                let w = 182.;
+                self.pic(WITHIN + 11, [x - w * 0.5, y - w * 0.5, w, w]);
+            }
+        }
+        // The floor plan stays north-up while the player marker turns.
+        let map = |x: f32, z: f32| [1130. + (x - 120.) * 4.2, 756. + (z - 16.) * 4.2];
+        for [x, z, w, d] in crate::within::WALKWAY {
+            let [l, t] = map(x, z);
+            self.bar([l, t, w * 4.2, d * 4.2], [210, 214, 220, 86]);
+        }
+        let [x, y] = map(r.jin.pos.x, r.jin.pos.y);
+        let dir = r.jin.facing;
+        let corners = [dir * 12., -dir * 8. + dir.perp() * 8., -dir * 8. - dir.perp() * 8.]
+            .into_iter()
+            .map(|p| self.xy(x + p.x, y + p.y))
+            .collect();
+        self.out.push(Draw::Polygon { corners, color: [238, 50, 27, 255] });
+        let (title, action) = match r.state {
+            State::Play => return,
+            State::Paused => ("PAUSE", "RESUME"),
+            State::Defeat => ("GAME OVER", "RETRY"),
+            State::Clear => ("SECTION CLEAR", "PLAY AGAIN"),
+        };
+        self.bar([0., 0., 1280., 960.], [0, 0, 0, 110]);
+        self.bar([0., 392., 1280., 172.], INK);
+        self.center(453., 54., GOLD, title);
+        self.center(524., 24., WHITE, format!("START   {action}           BACK   MODE SELECT"));
+    }
+
     fn gauge(&mut self, f: &crate::fight::Fight, i: usize) {
         let p = f.players[i];
         let flip = i == 1;
         let uv = if flip { [1., 0., -1., 1.] } else { FULL };
         let x = if flip { 702. } else { 18. };
-        self.image(HUD + 20 + i as u32, [if flip { 1084. } else { -16. }, 99., 212., 87.], FULL, HUD_TINT);
+        if f.ranked.is_none() {
+            self.image(HUD + 20 + i as u32, [if flip { 1084. } else { -16. }, 99., 212., 87.], FULL, HUD_TINT);
+        }
         self.image(HUD + 11, [x, 40.5, 560., 69.], uv, HUD_TINT);
         // The two fills have different transparent borders. Keep the
         // texture fixed relative to the clock and clip at the outside edge.
@@ -128,6 +197,9 @@ impl Screen {
             let x = if flip { 701. + 32. * f32::from(n) } else { 527. - 32. * f32::from(n) };
             self.image(HUD + 19, [x, 103., 48., 52.], FULL, HUD_TINT);
         }
+        if f.ranked.as_ref().is_some_and(|s| !s.story) {
+            return;
+        }
         // Eddy follows Mokujin in the gauge file.
         let n = match p.fighter {
             9 => 20,
@@ -153,30 +225,69 @@ impl Screen {
         self.image(ROUND + id, [640. - w / 2. + 3., 460. - h / 2. + 7., w, h], [0., 0., 1., 1.], [0, 0, 0, 166]);
         self.pic(ROUND + id, [640. - w / 2., 460. - h / 2., w, h]);
     }
+    fn victory(&mut self, f: &crate::fight::Fight, side: usize) {
+        if matches!(f.mode, Mode::Solo | Mode::Arcade) {
+            self.pic(ROUND + if side == 0 { 12 } else { 50 }, [385., 428., 264., 103.]);
+            self.pic(ROUND + if side == 0 { 13 } else { 14 }, [673., 428., 281., 103.]);
+            return;
+        }
+        // Bank 1230 stores the VS winner lettering separately from the
+        // gauge names. The plate widths vary and WINS is centred below.
+        const NAMES: [(u32, u16); 33] = [
+            (42, 120),
+            (44, 120),
+            (48, 80),
+            (45, 120),
+            (29, 280),
+            (43, 120),
+            (30, 264),
+            (33, 176),
+            (32, 216),
+            (70, 144),
+            (47, 88),
+            (40, 136),
+            (72, 152),
+            (80, 168),
+            (36, 160),
+            (81, 232),
+            (34, 176),
+            (46, 96),
+            (38, 152),
+            (31, 208),
+            (77, 224),
+            (39, 176),
+            (79, 224),
+            (74, 144),
+            (69, 176),
+            (75, 208),
+            (37, 160),
+            (73, 176),
+            (78, 144),
+            (76, 224),
+            (35, 160),
+            (41, 128),
+            (71, 232),
+        ];
+        let (id, width) = NAMES[f.players[side].fighter];
+        let w = f32::from(width) * 2.55;
+        self.pic(ROUND + id, [640. - w * 0.5, 420., w, 128.]);
+        self.pic(ROUND + 16, [512., 538., 256., 80.]);
+    }
+    fn vs_streak(&mut self, side: usize, count: u16) {
+        let digits = count.to_string();
+        let label = if count == 1 { 112. } else { 128. };
+        let width = label + 40. * digits.len() as f32;
+        let x = if side == 0 { 54. } else { 1226. - width };
+        self.image(HUD + if count == 1 { 61 } else { 62 }, [x, 804., label, 52.], FULL, HUD_TINT);
+        for (i, digit) in digits.bytes().enumerate() {
+            self.pic(HUD + 63 + u32::from(digit - b'0'), [x + label - 10. + 40. * i as f32, 789., 64., 68.]);
+        }
+    }
     fn battle(&mut self, data: &Catalog, g: &Session) {
         let Some(f) = &g.game else { return };
         if f.arena == 5 && f.preview().is_none() {
             // The original night scene has a blue haze in front of the actors.
             self.bar([0., 0., 1280., 960.], [53, 65, 106, 43]);
-        }
-        if let Some((side, frame)) = f.entrance()
-            && !f.paused
-        {
-            let x = if side == 0 { 42. } else { 750. };
-            let t = (f32::from(frame) / 16.).min(1.);
-            let x = x + if side == 0 { -1. } else { 1. } * (1. - t).powi(2) * 555.;
-            self.slash([x, 566., 466., 68.], 18., INK);
-            self.slash([x + 18., 562., 466., 5.], 3., if side == 0 { RED } else { BLUE });
-            self.label(
-                x + 243.,
-                601.,
-                31.,
-                Align::Center,
-                WHITE,
-                data.roster[f.players[side].fighter].name.to_uppercase(),
-            );
-            self.label(1230., 680., 17., Align::Right, WHITE, "START    Skip");
-            return;
         }
         if let Some(row) = f.list {
             self.commands(f, row);
@@ -186,16 +297,39 @@ impl Screen {
             if f.mode == Mode::Practice {
                 self.training(f);
             } else {
-                self.bar([0., 0., 1280., 960.], [0, 0, 0, 116]);
-                self.pic(PAUSE, [24., -14., 290., 102.]);
-                self.body(
-                    640.,
-                    848.,
-                    25.,
-                    Align::Center,
-                    WHITE,
-                    "Enter    Resume          J    Restart          Esc    Mode Select",
-                );
+                self.battle_pause(f);
+            }
+            return;
+        }
+        if let Some(state) = &f.ranked {
+            self.arcade_battle(data, g, f, state);
+            return;
+        }
+        if g.cursor == 3 && f.mode == Mode::Versus {
+            // Show the new streak as the final victory begins. Continue
+            // records it once, even if the player skips the shot.
+            let streak = if f.finished()
+                && let Some((side, _, _)) = f.scene_cue()
+            {
+                Some(g.next_vs_streak(side))
+            } else {
+                g.vs_streak
+            };
+            if let Some((side, wins)) = streak {
+                self.vs_streak(side, wins);
+            }
+        }
+        if f.entrance().is_some() {
+            self.scene_subtitles(data, f);
+            return;
+        }
+        if let Some((side, clip, t)) = f.scene_cue() {
+            self.scene_subtitles(data, f);
+            if t >= 32 {
+                self.victory(f, side);
+            }
+            if t >= clip.frames && f.mode != Mode::Demo {
+                self.body(640., 894., 25., Align::Center, WHITE, "Enter    Continue          Esc    Mode Select");
             }
             return;
         }
@@ -241,18 +375,7 @@ impl Screen {
                     };
                     self.announce(id, w, h, f32::from(n));
                 } else if let Some(i) = f.winner() {
-                    let label = if f.mode == Mode::Solo || f.mode == Mode::Arcade {
-                        if i == 0 { "YOU WIN".to_string() } else { "YOU LOSE".to_string() }
-                    } else {
-                        format!("{} WINS", data.roster[f.players[i].fighter].name.to_uppercase())
-                    };
-                    if label == "YOU WIN" || label == "YOU LOSE" {
-                        self.pic(ROUND + if i == 0 { 12 } else { 50 }, [360., 480., 260., 94.]);
-                        self.pic(ROUND + if i == 0 { 13 } else { 14 }, [634., 480., 286., 94.]);
-                    } else {
-                        self.slash([335., 475., 600., 82.], 20., INK);
-                        self.center(516., 36., GOLD, label);
-                    }
+                    self.victory(f, i);
                 } else {
                     self.announce(4, 498., 123., f32::from(n))
                 }
@@ -280,7 +403,7 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
     let scale = (w / 1280.).min(h / 720.);
     let mut s = if g.page == Page::Gallery || g.page == Page::Clear {
         Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 720.) * 0.5 }
-    } else if g.page == Page::Battle {
+    } else if matches!(g.page, Page::Battle | Page::Continue | Page::GameOver | Page::Rankings) {
         Screen { out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0. }
     } else {
         let scale = (w / 1280.).min(h / 960.);
@@ -321,7 +444,12 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
                 s.footer("Arrows    Camera       /       U  I    Motion       /       J    Pause       /       K    Arena       /       Enter    Back");
             }
         }
+        Page::Prologue(_) | Page::Dialogue(_) => s.story(data, g),
+        Page::Within => s.laboratory(&g.within),
         Page::Battle => s.battle(data, g),
+        Page::Continue | Page::GameOver => s.game_end(g),
+        Page::Rankings => s.rankings(g),
+        Page::Ending => {}
         Page::Clear => {
             s.image(BACK, [0., 0., 1280., 720.], [0., 0., 1., 1.], WHITE);
             s.center(
@@ -329,6 +457,7 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
                 40.,
                 GOLD,
                 match g.cursor {
+                    0 => "STORY BATTLE CLEAR".to_owned(),
                     4 => format!("TEAM {} WINS", if g.team[0] >= 3 { 2 } else { 1 }),
                     5 => format!("SURVIVAL    {} WINS", g.bout),
                     2 => format!("TIME ATTACK   {} WINS   {:.2} SEC", g.bout, g.elapsed as f32 / 60.),

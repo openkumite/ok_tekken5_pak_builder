@@ -126,11 +126,37 @@ impl Fight {
     }
     pub(super) fn command_list(&mut self, input: &Input, row: usize) -> Event {
         let key = |k| input.keys.iter().any(|v| v.1 == k);
+        if self.two_pads() {
+            if key(Key::Back) || key(Key::Button(0)) || key(Key::Button(1)) || input.blurred {
+                self.list = None;
+                return Event::None;
+            }
+            for &(player, key) in &input.keys {
+                let side = usize::from(player);
+                if side >= 2 {
+                    continue;
+                }
+                let delta = match key {
+                    Key::Up => -1,
+                    Key::Down => 1,
+                    Key::Left => -3,
+                    Key::Right => 3,
+                    _ => continue,
+                };
+                let last = self.book(side).commands.len().saturating_sub(1);
+                self.selected[side] = self.selected[side].saturating_add_signed(delta).min(last);
+            }
+            self.list = Some(self.selected[0]);
+            return Event::None;
+        }
         let side = self.list_side();
         if key(Key::Back) || key(Key::Button(0)) || key(Key::Button(1)) || input.blurred {
             self.list = None;
             self.selected[side] = row;
         } else if key(Key::Start) || key(Key::Button(2)) || key(Key::Button(3)) {
+            if self.mode != Mode::Practice {
+                return Event::None;
+            }
             if side == 1 {
                 self.drill.stop();
                 let row = self.command_id(row);
@@ -263,7 +289,7 @@ impl Fight {
 
     // Disc command pads are relative to P1 and run-length encoded. Do not
     // consume a new sample on hit stop. Raw player recordings keep every tick.
-    fn sample(&self, side: usize, state: &mut Option<(usize, usize, u8)>) -> u16 {
+    pub(super) fn sample(&self, side: usize, state: &mut Option<(usize, usize, u8)>) -> u16 {
         let Some((row, index, n)) = *state else { return 0 };
         let c = &self.book(side).commands[row];
         let recording = if side == 0 { Some(c.demo()) } else { c.defensive() };
@@ -382,7 +408,7 @@ impl Fight {
     }
 
     pub fn analysis_tint(&self, side: usize) -> Option<[f32; 3]> {
-        if self.mode != Mode::Practice || !self.training.analysis || self.freeze == 0 {
+        if self.mode != Mode::Practice || !self.training.analysis || self.impact.is_none_or(|h| h.age >= 4) {
             return None;
         }
         match self.players[side].action {

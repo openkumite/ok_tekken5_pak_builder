@@ -1,11 +1,17 @@
 //! A motion gallery and experimental local matches for the player's disc.
+mod arcade;
 mod audio;
 mod book;
+mod drape;
+mod ending;
 mod fight;
 mod glb;
 mod moves;
+mod script;
+mod story;
 mod ui;
 mod view;
+mod within;
 
 use anyhow::{Context, Result, ensure};
 use fight::{Event, Fight, Mode};
@@ -13,7 +19,7 @@ use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
 use serde::Deserialize;
 use std::rc::Rc;
 
-const MENU: [&str; 11] = [
+const MENU: [&str; 12] = [
     "STORY BATTLE",
     "ARCADE BATTLE",
     "TIME ATTACK",
@@ -25,7 +31,9 @@ const MENU: [&str; 11] = [
     "ARCADE HISTORY",
     "CUSTOMIZE",
     "OPTIONS",
+    "EXIT GAME",
 ];
+const EXIT_GAME: usize = MENU.len() - 1;
 const GRID: [usize; 33] = [
     9, 27, 23, 25, 22, 20, 28, 24, 12, 29, 13, 19, 1, 6, 3, 30, 32, 26, 31, 8, 0, 21, 2, 5, 18, 7, 16, 15, 10, 17, 11,
     4, 14,
@@ -50,6 +58,9 @@ struct Catalog {
     format: u32,
     #[serde(default)]
     locked: bool,
+    #[serde(default)]
+    arcade: arcade::Labels,
+    within: Option<within::Assets>,
     fighters: Vec<Costume>,
     stages: Vec<Stage>,
     items: Vec<Item>,
@@ -75,6 +86,7 @@ struct Item {
 }
 #[derive(Deserialize)]
 struct Costume {
+    cloth: Option<drape::Rig>,
     costume: usize,
     name: String,
     file: String,
@@ -190,16 +202,28 @@ enum Page {
     Select(usize),
     Stage,
     Gallery,
+    Within,
+    Prologue(usize),
+    Dialogue(story::Moment),
+    Ending,
     Battle,
+    Continue,
+    GameOver,
+    Rankings,
     Clear,
 }
 struct Session {
+    within: within::Run,
+    story: Option<story::Run>,
+    arcade: arcade::Arcade,
     page: Page,
     cursor: usize,
     difficulty: usize,
     pending_level: usize,
     elapsed: u32,
     remaining: u8,
+    vs_streak: Option<(usize, u16)>,
+    controls: [fight::ranked::Settings; 2],
     team: [usize; 2],
     team_picks: [[Pick; 3]; 2],
     team_slot: usize,
@@ -224,12 +248,17 @@ fn cycle(n: usize, delta: isize, len: usize) -> usize {
 impl Default for Session {
     fn default() -> Self {
         Self {
+            within: Default::default(),
+            story: None,
+            arcade: Default::default(),
             page: Page::Menu,
             cursor: 0,
             difficulty: 1,
             pending_level: 1,
             elapsed: 0,
             remaining: fight::LIFE,
+            vs_streak: None,
+            controls: [fight::ranked::Settings::new(1); 2],
             team: [0; 2],
             team_picks: [[Pick::default(); 3]; 2],
             team_slot: 0,
@@ -251,17 +280,27 @@ impl Default for Session {
     }
 }
 impl Session {
+    fn next_vs_streak(&self, side: usize) -> (usize, u16) {
+        let previous = self.vs_streak.filter(|&(winner, _)| winner == side).map_or(0, |(_, count)| count);
+        (side, previous.saturating_add(1))
+    }
+
     fn go(&mut self, page: Page) {
+        self.stop_narration();
+        if matches!(page, Page::Menu | Page::Title) {
+            self.story = None;
+            self.vs_streak = None;
+        }
         self.page = page;
         self.time = 0;
         self.paused = false;
-        if page != Page::Battle {
+        if !matches!(page, Page::Battle | Page::Continue | Page::GameOver | Page::Dialogue(_)) {
             self.game = None;
             sdk::share_keyboard(false);
         }
         sdk::duck(false);
         sdk::release_keys();
-        sdk::touch_menu(page != Page::Battle);
+        sdk::touch_menu(!matches!(page, Page::Battle | Page::Within));
     }
     fn music(&mut self, data: &Catalog) {
         // Disc IDs, including the alternate takes and stage-specific loops.
@@ -269,6 +308,30 @@ impl Session {
         let id = match self.page {
             Page::Menu | Page::Title | Page::Options => 60,
             Page::Select(_) | Page::Stage | Page::Versus(_) => 30,
+            Page::Continue => 62,
+            Page::GameOver => 63,
+            Page::Within | Page::Rankings | Page::Prologue(_) | Page::Dialogue(_) => {
+                if self.track.take().is_some() {
+                    sdk::music_file(None);
+                }
+                return;
+            }
+            Page::Ending => {
+                if let Some(movie) = self.ending(data) {
+                    let track = 100 + movie.hero;
+                    if self.track != Some(track) {
+                        self.track = Some(track);
+                        sdk::music_file(Some(MusicFile {
+                            path: &format!("assets/{}", movie.audio.file),
+                            gain: 0.8,
+                            looped: false,
+                            start: 0.,
+                            loop_at: 0.,
+                        }));
+                    }
+                }
+                return;
+            }
             Page::Clear => 64,
             _ => TRACK[self.arena],
         };
@@ -280,7 +343,7 @@ impl Session {
             sdk::music_file(Some(MusicFile {
                 path: &format!("assets/{}", song.file),
                 gain: 0.45,
-                looped: true,
+                looped: id != 63,
                 start: 0.,
                 loop_at: song.loop_start.unwrap_or_default(),
             }));
@@ -297,7 +360,11 @@ impl Session {
         self.go(Page::Versus(mode));
     }
     fn prepare(&mut self, data: &Catalog, mode: Mode) {
-        if mode == Mode::Arcade {
+        if mode == Mode::Arcade && self.ranked() {
+            self.prepare_arcade(data);
+        } else if mode == Mode::Arcade && self.story.is_some() {
+            self.story_opponent();
+        } else if mode == Mode::Arcade {
             let hero = self.picks[0].id;
             let last = data.roster.len() - 1;
             let boss = if hero == last { last - 1 } else { last };
@@ -321,6 +388,23 @@ impl Session {
     fn begin(&mut self, data: &Catalog, mode: Mode, entrances: bool) {
         let mut fight = Fight::new(mode, self.picks.map(|p| p.id), data.combat.clone(), self.arena);
         fight.difficulty = self.difficulty as u8;
+        fight.controls = self.controls;
+        let arcade = self.ranked() && mode == Mode::Arcade;
+        if arcade || self.story.is_some() {
+            fight.enable_arcade(self.story.as_ref().map_or(self.arcade.settings, |s| s.settings));
+            fight.set_opponent(if arcade { self.arcade.rank } else { 0 });
+            if let Some(r) = &mut fight.ranked {
+                r.story = self.story.is_some();
+                if r.story {
+                    let stage = &data.arcade.story[self.picks[0].id].stages[self.bout];
+                    r.scripted =
+                        [story::Moment::Win, story::Moment::Loss].map(|m| !stage.performances[m as usize].is_empty());
+                }
+            }
+        }
+        if mode != Mode::Practice {
+            fight.poses = self.picks.map(|p| data.arcade.poses(p.id, self.bout));
+        }
         if mode == Mode::Arcade && self.cursor == 5 {
             fight.players[0].hp = self.remaining;
             fight.goal = 1;
@@ -329,33 +413,59 @@ impl Session {
             fight.goal = 1;
         }
         if entrances && mode != Mode::Practice {
-            fight.phase = fight::Phase::Intro(0);
+            let second = arcade && self.bout != 0 && !self.arcade.retry;
+            fight.phase = fight::Phase::Intro(if second { fight.intro_span(0) } else { 0 });
         }
+        self.arcade.retry = false;
         self.name_ticks = 0;
+        audio::speech(data, &fight);
         self.game = Some(fight);
         sdk::share_keyboard(mode == Mode::Versus);
         self.go(Page::Battle);
     }
     fn tick(&mut self, data: &Catalog, input: &Input) {
-        if let Some(f) = self.game.as_mut() {
+        if self.page == Page::Within {
+            self.within_tick(input);
+        } else if matches!(self.page, Page::Continue | Page::GameOver | Page::Rankings) {
+            self.continue_tick(input);
+        } else if matches!(self.page, Page::Prologue(_) | Page::Dialogue(_) | Page::Ending) {
+            self.story_tick(data, input);
+        } else if let Some(f) = self.game.as_mut() {
             let was = f.paused;
             let list = f.list.is_some();
-            if !f.paused && f.phase == fight::Phase::Play {
+            let playing = !f.paused && f.phase == fight::Phase::Play;
+            let event = audio::tick(f, input);
+            if was && f.ranked.is_none() {
+                self.controls = f.controls;
+            }
+            if !was && !f.paused && event == Event::None {
+                audio::speech(data, f);
+            }
+            if playing && !f.paused && !input.blurred && event != Event::Leave {
                 self.elapsed = self.elapsed.saturating_add(1);
             }
-            let event = audio::tick(f, input);
             if was != f.paused || list != f.list.is_some() {
                 sdk::touch_menu(f.paused);
                 sdk::duck(f.paused);
                 sdk::release_keys();
             }
             match event {
+                Event::Finish(i) if self.cursor == 1 && f.ranked.is_some() && f.finished() => {
+                    self.arcade.finish(self.picks[0].id, self.picks[1].id, i == 0);
+                }
                 Event::Leave => self.go(Page::Menu),
                 Event::Select => self.go(Page::Select(0)),
                 Event::Continue => {
                     let mode = f.mode;
                     let victor = usize::from(f.wins[1] >= f.goal);
-                    if self.cursor == 4 && mode == Mode::Versus {
+                    if let (Some(run), Some(state)) = (&mut self.story, &f.ranked) {
+                        run.settings = state.settings;
+                        self.story_scene(data, if victor == 0 { story::Moment::Win } else { story::Moment::Loss });
+                    } else if let Some(state) = &f.ranked {
+                        self.arcade.settings = state.settings;
+                        let choice = state.choice;
+                        self.advance_arcade(data, victor == 0, choice);
+                    } else if self.cursor == 4 && mode == Mode::Versus {
                         let loser = 1 - victor;
                         self.team[loser] += 1;
                         if self.team[loser] >= 3 {
@@ -371,15 +481,24 @@ impl Session {
                                 self.remaining = f.players[0].hp.saturating_add(28).min(fight::LIFE);
                             }
                         } else if self.cursor == 5 || self.cursor == 2 {
+                            if self.cursor == 5 {
+                                self.arcade.score(arcade::Table::Survival, self.picks[0].id, self.bout as u32);
+                            }
                             self.go(Page::Clear);
                             return;
                         }
                         if self.bout >= LADDER && self.cursor != 5 {
+                            if self.cursor == 2 {
+                                self.arcade.score(arcade::Table::Time, self.picks[0].id, self.elapsed);
+                            }
                             self.go(Page::Clear)
                         } else {
                             self.versus(data, mode);
                         }
                     } else {
+                        if mode == Mode::Versus && self.cursor == 3 {
+                            self.vs_streak = Some(self.next_vs_streak(victor));
+                        }
                         self.start(data, mode);
                     }
                 }
@@ -408,9 +527,13 @@ impl Session {
                 self.time = 0;
                 self.press(data, Key::Start, false);
             } else if let Page::Versus(mode) = self.page
-                && self.time >= self.versus_lead() + VS_TICKS
+                && self.time >= self.versus_lead() + self.versus_duration()
             {
-                self.begin(data, mode, true);
+                if self.story.is_some() && !self.arcade.retry {
+                    self.story_scene(data, story::Moment::Before);
+                } else {
+                    self.begin(data, mode, true);
+                }
             } else if let Some(&(_, key)) = input.keys.first() {
                 self.press(data, key, input.pads[0] & button::TAG != 0);
             }
@@ -447,6 +570,8 @@ impl Session {
                 }
                 Key::Left | Key::Right if self.cursor == 3 => self.solo = !self.solo,
                 Key::Back => self.go(Page::Title),
+                Key::Start | Key::Button(2 | 3) if self.cursor == EXIT_GAME => sdk::exit(""),
+                Key::Button(_) if self.cursor == EXIT_GAME => {}
                 Key::Button(2 | 3) if self.cursor == 0 && select => {
                     self.bout = 0;
                     self.arena = 0;
@@ -457,10 +582,17 @@ impl Session {
                     self.bout = 0;
                     self.arena = FIRST_STAGE;
                     self.elapsed = 0;
+                    if self.ranked() {
+                        self.arcade.start(self.difficulty);
+                    }
                     self.remaining = fight::LIFE;
                     self.team = [0; 2];
                     self.team_slot = 0;
                     match self.cursor {
+                        7 if data.within.is_some() => {
+                            self.within = Default::default();
+                            self.go(Page::Within);
+                        }
                         7 | 8 => self.unavailable = true,
                         10 => self.go(Page::Options),
                         _ => {
@@ -492,6 +624,8 @@ impl Session {
                             self.clip = c.clips.iter().position(|(n, _)| *n == c.stance).unwrap_or(0);
                             self.item = 0;
                             self.go(Page::Gallery);
+                        } else if self.cursor == 0 && data.arcade.story.get(p.id).is_some() {
+                            self.start_story(data);
                         } else if matches!(self.cursor, 0..=2 | 5) {
                             self.versus(data, Mode::Arcade);
                         } else {
@@ -533,9 +667,13 @@ impl Session {
                 ),
                 _ => {}
             },
+            Page::Prologue(_) | Page::Dialogue(_) | Page::Ending => {}
             Page::Versus(mode) => match key {
                 Key::Back => self.go(Page::Menu),
-                _ if confirm => self.begin(data, mode, false),
+                _ if confirm && self.story.is_some() && !self.arcade.retry => {
+                    self.story_scene(data, story::Moment::Before)
+                }
+                _ if confirm => self.begin(data, mode, matches!(mode, Mode::Versus | Mode::Solo)),
                 _ => {}
             },
             Page::Gallery => match key {
@@ -551,7 +689,7 @@ impl Session {
                 _ => {}
             },
             Page::Clear => self.go(Page::Menu),
-            Page::Battle => {}
+            Page::Within | Page::Battle | Page::Continue | Page::GameOver | Page::Rankings => {}
         }
     }
 }
@@ -560,12 +698,15 @@ struct Player {
     data: Catalog,
     session: Session,
     view: view::View,
+    picture: Option<String>,
+    movie: Option<Box<ending::Player>>,
 }
 impl Player {
     fn open() -> Result<Self> {
         let data = Catalog::load()?;
         view::portraits(&data)?;
         let mut session = Session::default();
+        session.arcade.load();
         if let Some([level]) = sdk::saved(LEVEL_SAVE).as_deref()
             && usize::from(*level) < DIFFICULTIES.len()
         {
@@ -576,11 +717,30 @@ impl Player {
             session.go(Page::Options);
         }
         session.music(&data);
-        Ok(Self { data, session, view: Default::default() })
+        Ok(Self { data, session, view: Default::default(), picture: None, movie: None })
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let g = &self.session;
-        if matches!(g.page, Page::Battle | Page::Gallery) {
+        if g.page == Page::Ending {
+            let film = g.ending(&self.data).context("missing ending")?;
+            if self.movie.as_ref().is_none_or(|p| p.hero != film.hero || p.time > g.time) {
+                self.view = Default::default();
+                sdk::scene::show(None);
+                self.movie = Some(Box::new(ending::Player::new(film)));
+            }
+            return self.movie.as_mut().context("missing player")?.draw(film, g.time, size);
+        }
+        self.movie = None;
+        if let Some(card) = g.card(&self.data)
+            && self.picture.as_ref() != Some(&card.picture.file)
+        {
+            view::story_picture(&card.picture.file)?;
+            self.picture = Some(card.picture.file.clone());
+        }
+        if g.performance(&self.data).is_some()
+            || g.game.is_some() && !matches!(g.page, Page::Dialogue(_))
+            || matches!(g.page, Page::Within | Page::Gallery | Page::Rankings)
+        {
             self.view.draw(&self.data, g, size[0] / size[1].max(1.))?;
         } else {
             self.view = Default::default();

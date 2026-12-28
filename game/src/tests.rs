@@ -127,6 +127,68 @@ fn practice_heals_and_focus_loss_pauses() {
     assert_eq!(f.time, fight::CLOCK);
 }
 #[test]
+fn local_pause_freezes_battle_and_never_restarts_on_confirm() {
+    for mode in [Mode::Solo, Mode::Versus, Mode::Arcade] {
+        let mut f = close(mode);
+        f.time = 1000;
+        f.players[0].hp = 70;
+        f.wins[1] = 1;
+        let ticks = f.ticks;
+        f.tick(&key(Key::Start));
+        assert!(f.paused);
+        assert_eq!(f.pause_items().len(), 4);
+        for k in [Key::Down, Key::Button(2), Key::Button(2), Key::Back] {
+            assert_eq!(f.tick(&key(k)), Event::None);
+        }
+        assert!(f.paused && f.list.is_none() && f.preview().is_none());
+        assert_eq!((f.menu.row, f.ticks, f.time), (1, ticks, 1000));
+        f.tick(&key(Key::Up));
+        f.tick(&Input { pads: [4, 0, 0, 0], ..key(Key::Button(2)) });
+        assert!(!f.paused);
+        assert_eq!((f.time, f.players[0].hp, f.wins), (1000, 70, [0, 1]));
+        f.tick(&pads(4, 0));
+        assert!(!matches!(f.players[0].action, Action::Attack(_)));
+        f.tick(&Input { blurred: true, ..Default::default() });
+        assert!(f.paused && f.menu.row == 0);
+        f.tick(&key(Key::Up));
+        f.tick(&key(Key::Button(2)));
+        assert_eq!((f.menu.row, f.menu.confirm), (3, Some(false)));
+        assert_eq!(f.tick(&key(Key::Button(2))), Event::None);
+        assert!(f.paused && f.menu.confirm.is_none());
+        f.tick(&key(Key::Button(3)));
+        f.tick(&key(Key::Right));
+        assert_eq!(f.tick(&key(Key::Button(2))), Event::Leave);
+    }
+}
+
+#[test]
+fn vs_pause_keeps_each_controllers_bindings_separate() {
+    let mut f = close(Mode::Versus);
+    for k in [Key::Start, Key::Down, Key::Down, Key::Button(2)] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.menu.controller, Some([0, 0]));
+    f.tick(&Input {
+        pads: [0, 1 | button::RIGHT, 0, 0],
+        keys: vec![(0, Key::Down), (1, Key::Button(0)), (1, Key::Right)],
+        ..Default::default()
+    });
+    assert_eq!(f.menu.controller, Some([1, 0]));
+    assert_eq!(f.controls.map(|c| c.pad(1)), [1, 2]);
+    f.tick(&key(Key::Right));
+    assert_eq!(f.controls.map(|c| c.vibration), [true, false]);
+    f.tick(&pads(0, button::TAG));
+    assert!(f.menu.controller.is_none());
+    f.tick(&key(Key::Start));
+    f.tick(&pads(0, 1));
+    assert_eq!(f.players[1].action, Action::Attack(2));
+    f.phase = Phase::Result(145);
+    f.tick(&Input::default());
+    assert_eq!(f.round, 2);
+    assert_eq!(f.controls.map(|c| c.pad(1)), [1, 2]);
+}
+
+#[test]
 fn dummy_options_and_pause_navigation() {
     let mut f = close(Mode::Practice);
     for k in [Key::Start, Key::Down, Key::Down, Key::Down, Key::Right, Key::Start] {
@@ -353,8 +415,12 @@ fn defensive_drill_waits_for_select_and_mirrors_input() {
 fn knockout_and_timeout() {
     let mut f = close(Mode::Versus);
     f.players[1].hp = 1;
-    for _ in 0..18 {
+    for _ in 0..9 {
         f.tick(&pads(1, button::LEFT));
+    }
+    assert!(matches!(f.players[1].action, Action::Stun(..)));
+    for _ in 0..12 {
+        f.tick(&Input::default());
     }
     assert_eq!(f.wins, [1, 0]);
     assert_eq!(f.players[1].action, Action::Down);
@@ -370,6 +436,47 @@ fn knockout_and_timeout() {
     }
     assert_eq!(f.tick(&key(Key::Start)), Event::Continue);
 }
+#[test]
+fn timeout_starts_only_the_winners_clip_after_follow_through() {
+    for side in 0..2 {
+        let mut f = close(Mode::Versus);
+        f.players[1 - side].hp -= 1;
+        f.goal = 1;
+        f.time = 1;
+        f.poses[side].victory = Some(arcade::Clip { slot: 343, frames: 200, ..Default::default() });
+        assert_eq!(f.tick(&Input::default()), Event::Finish(side));
+        for _ in 0..36 {
+            f.tick(&Input::default());
+            assert!(f.scene_cue().is_none());
+        }
+        for n in 0..200 {
+            f.tick(&Input::default());
+            let (actor, clip, frame) = f.scene_cue().unwrap();
+            assert_eq!((actor, clip.slot, frame), (side, 343, n));
+            assert_ne!(f.players[1 - side].action, Action::Win);
+        }
+    }
+}
+
+#[test]
+fn long_knockout_recoil_finishes_before_victory() {
+    let mut f = close(Mode::Versus);
+    let r = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
+    r.knockdown = true;
+    r.frames = 50;
+    r.slide = (48, 25);
+    f.players[1].hp = 1;
+    for _ in 0..9 {
+        f.tick(&pads(1, button::LEFT));
+    }
+    let start = f.players[1].pos.x;
+    for _ in 0..60 {
+        f.tick(&Input::default());
+    }
+    assert!((f.players[1].pos.x - start - 1.2).abs() < 0.001);
+    assert_eq!(f.wins, [1, 0]);
+}
+
 #[test]
 fn demo_can_be_taken_over_and_stays_in_bounds() {
     let mut f = close(Mode::Demo);
@@ -452,14 +559,91 @@ fn knockdown_slides_and_plays_a_get_up_before_control_returns() {
     r.frames = 12;
     r.slide = (10, 70);
     let mut actions = vec![];
-    for frame in 0..64 {
+    for frame in 0..84 {
         f.tick(&pads(if frame == 0 { 1 } else { 0 }, 0));
         actions.push(f.players[1].action);
     }
-    assert_eq!(actions.iter().filter(|&&a| a == Action::Rise).count(), 24);
+    assert_eq!(actions.iter().filter(|a| matches!(a, Action::Ground(_))).count(), 21);
+    assert_eq!(actions.iter().filter(|&&a| a == Action::Rise).count(), 30);
     assert_eq!(f.players[1].action, Action::Idle);
     assert!((f.players[1].pos.x - 1.22).abs() < 0.001);
 }
+#[test]
+fn crouch_guard_counter_and_normal_hit_use_their_own_reactions() {
+    for (dummy, pad, counter, expected) in [
+        (0, 4, false, Action::Stun(0x8292, 12, false)),
+        (2, 4, false, Action::Stun(0x82bb, 13, false)),
+        (2, 4, true, Action::Stun(0x82ac, 14, false)),
+        (3, button::DOWN | 4, false, Action::Guard(0x8269, 15, true)),
+    ] {
+        let mut f = close(Mode::Practice);
+        let book = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        let reaction = |motion, frames| crate::book::Reaction { motion, frames, ..Default::default() };
+        let mid = book.strikes.get_mut(&3).unwrap();
+        mid.hit = reaction(0x8292, 12);
+        mid.crouch_hit = reaction(0x82bb, 13);
+        mid.crouch_counter = reaction(0x82ac, 14);
+        book.strikes.get_mut(&4).unwrap().crouch_guard = reaction(0x8269, 15);
+        f.training.dummy = dummy;
+        f.training.counter = counter;
+        for _ in 0..9 {
+            f.tick(&pads(pad, 0));
+        }
+        assert_eq!(f.players[1].action, expected);
+        f.tick(&Input::default());
+        assert_eq!(f.players[1].frame, 1);
+    }
+}
+
+#[test]
+fn grounded_hits_keep_the_landing_side_and_full_impulse() {
+    for prone in [false, true] {
+        let mut f = close(Mode::Practice);
+        let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        let jab = b.strikes.get_mut(&1).unwrap();
+        jab.hit = crate::book::Reaction { motion: 0x8049, frames: 16, knockdown: true, prone, ..Default::default() };
+        let low = b.strikes.get_mut(&4).unwrap();
+        let slot = if prone { 0x81c6 } else { 0x81c4 };
+        let r = &mut low.grounded[usize::from(prone)];
+        *r = crate::book::Reaction { motion: slot, frames: 30, knockdown: true, prone, ..Default::default() };
+        r.push[18] = 120;
+        for tick in 0..26 {
+            f.tick(&pads(u16::from(tick == 0), 0));
+        }
+        assert!(matches!(f.players[1].action, Action::Ground(_)));
+        for _ in 0..9 {
+            f.tick(&pads(button::DOWN | 4, 0));
+        }
+        assert_eq!(f.players[1].action, Action::Stun(slot, 30, true));
+        assert_eq!(f.players[0].damage_percent, 70);
+        let start = f.players[1].pos;
+        for _ in 0..18 {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[1].pos, start);
+        f.tick(&Input::default());
+        assert!((f.players[1].pos.x - start.x - 0.12).abs() < 0.001);
+        for _ in 0..if prone { 32 } else { 33 } {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[1].action, if prone { Action::ProneRise } else { Action::Rise });
+    }
+}
+
+#[test]
+fn air_followup_selects_the_attacks_tumble() {
+    let mut f = close(Mode::Practice);
+    let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+    let m = b.strikes.get_mut(&1).unwrap();
+    m.airborne = Some(crate::book::Reaction { motion: 0x8007, frames: 44, knockdown: true, ..Default::default() });
+    f.players[1].action = Action::Jump(0);
+    for _ in 0..9 {
+        f.tick(&pads(1, 0));
+    }
+    assert_eq!(f.players[1].action, Action::Stun(0x8007, 44, true));
+    assert_eq!(f.players[0].damage_percent, 70);
+}
+
 #[test]
 fn active_window_only_hits_once_and_followups_expire() {
     let mut f = close(Mode::Versus);
@@ -496,11 +680,179 @@ fn relative_inputs_and_stage_geometry() {
     assert_eq!(f.players[0].action, Action::Dash(true));
 }
 #[test]
+fn neutral_recovery_finishes_the_clip_but_accepts_a_new_command() {
+    for interrupt in [false, true] {
+        let mut f = close(Mode::Practice);
+        let m = Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap();
+        m.motion = 55;
+        m.travel = vec![[0, 0]; 31];
+        m.travel[26] = [0, 30];
+        for tick in 0..=25 {
+            f.tick(&pads(u16::from(tick == 0), 0));
+        }
+        let p = f.players[0];
+        assert_eq!(p.action, Action::Idle);
+        assert_eq!(p.motion(f.book(0)), (55, 24, false));
+        f.tick(&pads(if interrupt { 4 } else { 0 }, 0));
+        if interrupt {
+            assert_eq!(f.players[0].action, Action::Attack(3));
+            assert_eq!(f.players[0].pos, p.pos);
+        } else {
+            assert!((p.pos.x - f.players[0].pos.x - 0.03).abs() < 0.001);
+            for _ in 0..5 {
+                f.tick(&Input::default());
+            }
+            assert!(!f.players[0].recovering());
+            assert_eq!(f.totals[1], 8);
+        }
+    }
+}
+
+#[test]
+fn deflected_hits_move_the_receiver_after_contact_on_either_side() {
+    for side in 0..2 {
+        let mut f = close(Mode::Versus);
+        let r = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&4).unwrap().hit;
+        r.motion = 0x8292;
+        r.frames = 10;
+        r.push[0] = 200;
+        r.angle = -8192;
+        for tick in 0..=8 {
+            let mut input = [0, 0];
+            if tick == 0 {
+                input[side] = button::DOWN | 4;
+            }
+            f.tick(&pads(input[0], input[1]));
+        }
+        let b = f.players[1 - side];
+        assert_eq!(b.frame, 0);
+        assert_eq!(b.motion(f.book(1 - side)).0, f.book(1 - side).stand);
+        f.tick(&Input::default());
+        let p = f.players[1 - side];
+        assert_eq!(p.motion(f.book(1 - side)), (0x8292, 0, true));
+        let travel = (p.pos - b.pos) * if side == 0 { 1. } else { -1. };
+        assert!(travel.distance(glam::Vec2::new(0.14142, -0.14142)) < 0.001);
+    }
+}
+
+#[test]
+fn disc_impact_clocks_spacing_and_face_up_recovery() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let jin = &data.fighters[10];
+    let hook = &jin.strikes[&369];
+    assert!(jin.strikes[&368].links.iter().any(|l| l.to == 369 && l.switch == 13));
+    assert_eq!((hook.first, hook.poses[6], hook.poses[17], hook.poses[18]), (18, 6, 19, 20));
+    assert_eq!(hook.poses.len(), hook.travel.len());
+    assert!(hook.poses.is_sorted());
+    assert_eq!(jin.strikes[&531].disabled, 0xa0);
+    assert_eq!(jin.strikes[&531].hit.angle, -8191);
+    assert_eq!(jin.strikes[&527].hit.angle, 8191);
+    // SLUS-21059, Moonlit Wilderness. Compare hip spacing in millimetres,
+    // independent of camera easing and Practice damage text.
+    let launcher = button::UP | button::RIGHT | 4;
+    let savage = button::DOWN | button::LEFT | 2;
+    for (pad, contact, mm) in [
+        (1, 10, 1016),
+        (4, 14, 1105),
+        (button::DOWN | 4, 15, 891),
+        (button::DOWN | button::RIGHT | 2, 15, 853),
+        (launcher, 21, 741),
+        (savage, 16, 791),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        f.players[0].pos = glam::Vec2::new(0., -0.091);
+        f.players[1].pos = glam::Vec2::new(0., 1.009);
+        let mut hits = vec![];
+        for t in 0..=124 {
+            let input = match t {
+                0 => pad,
+                7 if pad == savage => 2,
+                24 if pad == savage => 4,
+                _ => 0,
+            };
+            if f.tick(&pads(input, 0)) == Event::Hit {
+                hits.push((t, f.players[0].last_damage));
+            }
+            let [a, b] = f.players;
+            let gap = (a.pos.distance(b.pos) * 1000.).round() as i32;
+            if t == contact {
+                assert_eq!(hits[0].0, contact);
+                assert!((gap - mm).abs() < 60, "input {pad} at {t}: {gap} mm");
+                assert_eq!(b.motion(f.book(1)).0, f.book(1).stand);
+            }
+            if pad == 1 {
+                if t == 10 {
+                    assert_eq!(a.motion(jin).1, 9);
+                }
+                if t == 26 || t == 39 {
+                    assert_eq!(a.action, Action::Idle);
+                    assert_eq!(a.motion(jin).1, t - 1);
+                }
+                if t == 40 {
+                    assert!(!a.recovering());
+                }
+                if t == 35 {
+                    assert!((gap - 1773).abs() < 50);
+                }
+            }
+            if pad == launcher {
+                let pose = b.motion(f.book(1));
+                match t {
+                    21 => assert!((f.camera().0 - 4.2).abs() < 0.02),
+                    49 => assert!(f.camera().1 > 1.30),
+                    66 => assert!((gap - 2737).abs() < 60),
+                    72 => assert_eq!(pose, (0x8162, 0, true)),
+                    92 => assert_eq!(pose, (0x8161, 0, true)),
+                    93 => assert_eq!(pose, (0x8173, 0, true)),
+                    103 => assert_eq!(pose.0, 0x8174),
+                    122 => {
+                        assert_eq!(pose.1, 29);
+                        assert!((gap - 2634).abs() < 60);
+                    }
+                    123 => assert_eq!(b.action, Action::Idle),
+                    _ => {}
+                }
+            }
+        }
+        if pad == savage {
+            assert_eq!(hits, [(16, 12), (24, 15), (59, 21)]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn disc_roster_and_commands() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
     let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let bank = ok_tekken5_converter::motion::Bank::parse(&data.common)?;
+    // Every wall supporting the ring has the entire rest of the ring on
+    // its inner side. One pair of end points has a 4mm seam on the disc.
+    for (arena, walls) in data.arenas.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+        use glam::Vec2;
+        let mut f = Fight::new(Mode::Versus, [0, 1], data.clone(), arena);
+        for w in walls {
+            let normal = Vec2::from(w.normal);
+            assert!((normal.length() - 1.).abs() < 0.0001);
+            for vertex in walls.iter().flat_map(|edge| [edge.a, edge.b]) {
+                assert!((Vec2::from(vertex) - Vec2::from(w.a)).dot(normal) >= -0.006, "nonconvex stage {arena}");
+            }
+            let outside = (Vec2::from(w.a) + Vec2::from(w.b)) * 0.5 - normal * 4.;
+            f.players[0].pos = outside - 0.25 * normal.perp();
+            f.players[1].pos = outside + 0.25 * normal.perp();
+            f.space();
+            for player in &f.players {
+                for edge in walls {
+                    let distance = (player.pos - Vec2::from(edge.a)).dot(Vec2::from(edge.normal));
+                    assert!(distance >= 0.2799, "stage {arena} escaped by {}", 0.28 - distance);
+                }
+            }
+            assert!(f.players[0].pos.distance(f.players[1].pos) > 0.769);
+        }
+    }
     assert_eq!(data.arenas.iter().filter(|a| !a.is_empty()).count(), 12);
     let mut runs = 0;
     let mut setups = 0;
@@ -555,16 +907,48 @@ fn disc_roster_and_commands() -> Result<()> {
             }
             assert!(caught && hit && f.pair.is_none(), "throw {id} for {i} did not complete");
         }
+        if let Some(s) = &b.alternate {
+            assert!(b.states.contains_key(&s.state) && !s.body.is_empty());
+            assert!(s.after.windows(2).all(|pair| pair[0] < pair[1]));
+            assert!(s.after.iter().all(|id| b.strikes.contains_key(id)));
+        }
         for m in b.strikes.values() {
+            for step in &m.steps {
+                let next = &b.strikes[&step.input.to];
+                assert!(step.input.first <= step.input.last && step.input.switch <= step.input.last);
+                assert!(!step.carry || m.motion == next.motion);
+            }
             let mut seen = std::collections::BTreeSet::new();
             let mut next = m.automatic;
             while let Some(l) = next {
                 assert!(seen.insert(l.to), "automatic loop at {i} {}", l.to);
                 next = b.strikes[&l.to].automatic;
             }
-            for r in [m.hit, m.guard, m.counter] {
-                if r.motion & 0xc000 == 0x4000 {
-                    assert!(!b.reactions[&r.motion].frames.is_empty());
+            for r in [m.hit, m.guard, m.counter, m.crouch_hit, m.crouch_guard, m.crouch_counter]
+                .into_iter()
+                .chain(m.grounded)
+                .chain(m.airborne)
+                .chain(m.clean.map(|c| c.hit))
+            {
+                if r.motion & 0xc000 != 0 {
+                    let clip = &b.reactions[&r.motion];
+                    assert!(!clip.travel.is_empty());
+                    assert_eq!(clip.frames.is_empty(), r.motion & 0x8000 != 0);
+                    assert!(clip.lift.is_none_or(|t| usize::from(t) < clip.travel.len()));
+                    if r.knockdown {
+                        // Check each unambiguous landing against the final
+                        // orientation of the pelvis in the original motion.
+                        let last = if r.motion & 0x8000 != 0 {
+                            *bank.decode(bank.offsets[usize::from(r.motion & 0x7fff)])?.last().unwrap()
+                        } else {
+                            *clip.frames.last().unwrap()
+                        };
+                        let (_, turns) = ok_tekken5_converter::motion::pose(&last, 1.);
+                        let up = turns[0].1[1][2];
+                        if up.abs() > 0.7 {
+                            assert_eq!(r.prone, up < 0., "fighter {i}, landing {:x}", r.motion);
+                        }
+                    }
                 }
             }
             assert!(m.first <= m.last && m.last < m.end);
@@ -627,6 +1011,29 @@ fn disc_roster_and_commands() -> Result<()> {
     );
     assert_eq!(total, 2971);
     assert_eq!((setups, drills, runs), (469, 2687, 3252));
+    // At a 990 mm gap the second punch lands 10 ticks after the jab.
+    // The PCSX2 axe and hook kick recordings then take 28 and 21 ticks.
+    for (finish, expected) in [(4, [(10, 7), (20, 11), (48, 25)]), (8, [(10, 7), (20, 12), (41, 22)])] {
+        let mut live = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        live.players[0].pos = glam::Vec2::new(-0.495, 0.);
+        live.players[1].pos = glam::Vec2::new(0.495, 0.);
+        let mut impacts = Vec::new();
+        for tick in 0..60 {
+            let pad = match tick {
+                0 => 1,
+                7 => 2,
+                14 => finish,
+                _ => 0,
+            };
+            if live.tick(&pads(pad, 0)) == Event::Hit {
+                impacts.push((tick, live.players[0].last_damage));
+            }
+            if tick == 11 {
+                assert_eq!(live.players[1].frame, 1);
+            }
+        }
+        assert_eq!(impacts, expected);
+    }
     let jin = &data.fighters[10];
     for command in &jin.commands[30..=33] {
         assert_eq!(command.prerequisites, [29]);
@@ -702,7 +1109,7 @@ fn disc_roster_and_commands() -> Result<()> {
         for t in 1..=31 {
             moves::hold(uppercut, t, if t < release { 16 } else { 32 }, &mut pending);
         }
-        assert_eq!(moves::transition(b, 437, 31, pending), (release == 31).then_some((438, 31)));
+        assert_eq!(moves::transition(b, 437, 31, pending, 16, 2.), (release == 31).then_some((438, 31)));
     }
     // Backdash + right punch has a special command inside 1.8 metres.
     for (gap, expected) in [(1.79, 526), (1.81, 465)] {
@@ -716,7 +1123,7 @@ fn disc_roster_and_commands() -> Result<()> {
     // Its next active frame continues from the shared takeoff.
     assert_eq!(moves::status(b, &b.commands[29]), "Button sequence mapped");
     assert_eq!(
-        moves::transition(b, 320, 26, b.strikes[&320].links.iter().copied().find(|l| l.to == 430)),
+        moves::transition(b, 320, 26, b.strikes[&320].links.iter().copied().find(|l| l.to == 430), 32, 2.),
         Some((430, 26))
     );
     // A brief neutral release appears during Gates of Hell on the disc.
@@ -803,7 +1210,7 @@ fn disc_roster_and_commands() -> Result<()> {
             if let Action::Attack(id) = a.action {
                 opener.get_or_insert(id);
             }
-            rising |= b.action == Action::Rise;
+            rising |= b.action == if row == 33 { Action::ProneRise } else { Action::Rise };
             distance = distance.max(a.pos.distance(b.pos));
             if event == Event::Hit {
                 hits.push(a.last_damage);
@@ -885,9 +1292,53 @@ fn disc_roster_and_commands() -> Result<()> {
             assert_eq!(caught, gap < 2., "side {side}, gap {gap}");
         }
     }
-    // Side and rear grabs in the PS2 demos exchange screen positions.
+    // Let a player-controlled receiver finish the extra ten frames
+    // of the kick landing. Ranked neutral holds the pose until wake-up.
+    let mut down = Fight::new(Mode::Versus, [10, 16], data.clone(), 5);
+    down.enable_arcade(fight::ranked::Settings::new(1));
+    down.phase = Phase::Play;
+    down.players[0].pos.y = -0.54;
+    down.players[1].pos.y = 0.54;
+    down.tick(&pads(5, 0));
+    let kick = moves::Footwork::default().grab(jin, 5, 32).unwrap();
+    let track = &jin.throws[kick];
+    assert_eq!(track.camera, Some(207));
+    assert_eq!(track.victim.len(), track.path.len() + 10);
+    for _ in 0..usize::from(track.first) + track.path.len() {
+        down.tick(&Input::default());
+    }
+    assert!(down.pair.is_none());
+    assert_eq!(down.players[1].action, Action::Ground(fight::Landing::Throw(kick)));
+    assert_eq!(usize::from(down.players[1].frame), track.path.len());
+    for _ in 0..40 {
+        down.tick(&Input::default());
+    }
+    assert_eq!(usize::from(down.players[1].frame), track.victim.len() - 1);
+    down.tick(&pads(0, button::UP));
+    assert_eq!(down.players[1].action, Action::Rise);
+
+    let mut practice = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+    practice.players[0].pos.y = -0.54;
+    practice.players[1].pos.y = 0.54;
+    let lift = moves::Footwork::default().grab(jin, 10, 32).unwrap();
+    let track = &jin.throws[lift];
+    assert_eq!(track.camera, Some(204));
+    practice.tick(&pads(10, 0));
+    for _ in 0..usize::from(track.first) + track.victim.len() + 22 {
+        practice.tick(&Input::default());
+    }
+    assert_eq!(practice.players[1].action, Action::Ground(fight::Landing::Throw(lift)));
+    for frame in 0..30 {
+        practice.tick(&Input::default());
+        assert_eq!(practice.players[1].action, Action::ProneRise);
+        assert_eq!(practice.players[1].slot(practice.book(1)), if frame < 5 { 0x81b4 } else { 0x81b7 });
+    }
+    practice.tick(&Input::default());
+    assert_eq!(practice.players[1].action, Action::Idle);
+
+    // Live Double Face Kick, side and rear throws exchange screen positions.
     // Play the same pads in a live match with each controller in turn.
-    for row in [56, 58, 59, 60] {
+    for row in [56, 57, 58, 59, 60] {
         for attacker in 0..2 {
             let mut f = Fight::new(Mode::Versus, [10, 10], data.clone(), 0);
             f.phase = Phase::Play;
@@ -916,8 +1367,33 @@ fn disc_roster_and_commands() -> Result<()> {
                 paired |= f.pair.is_some();
             }
             assert!(paired && f.pair.is_none(), "missing throw {row}, attacker {attacker}");
-            let switched = row != 56;
+            let switched = row != 57;
             assert_eq!(camera.dot(f.axis()) < 0., switched, "row {row}, attacker {attacker}");
+            if row == 57 {
+                // 2+4 holds the side view through the lift, then keeps
+                // turning for the first half second after release.
+                assert!(camera.dot(f.axis()) < 0.85);
+                for _ in 0..30 {
+                    f.tick(&Input::default());
+                    assert!(camera.dot(f.screen_axis()) > 0.96);
+                    camera = f.screen_axis();
+                }
+                assert!(camera.dot(f.axis()) > 0.999);
+            }
+            if let Action::Ground(fight::Landing::Throw(hand)) = f.players[1 - attacker].action {
+                let track = &jin.throws[hand].victim;
+                let remaining = track.len() - 1 - usize::from(f.players[1 - attacker].frame);
+                for _ in 0..remaining {
+                    f.tick(&Input::default());
+                }
+                assert_eq!(usize::from(f.players[1 - attacker].frame) + 1, track.len());
+                f.tick(&Input::default());
+                let rise = f.players[1 - attacker].action;
+                assert!(matches!(rise, Action::Rise | Action::ProneRise));
+                for _ in 0..if rise == Action::ProneRise { 30 } else { 24 } {
+                    f.tick(&Input::default());
+                }
+            }
             let (forward, back) = if switched { (button::LEFT, button::RIGHT) } else { (button::RIGHT, button::LEFT) };
             f.tick(&pads(forward, back));
             assert!(f.players.iter().all(|p| p.action == Action::Step(true)));
@@ -1061,6 +1537,42 @@ fn disc_roster_and_commands() -> Result<()> {
 }
 
 fn modes(data: &Catalog) {
+    let mut vs =
+        Session { cursor: 3, picks: [Pick { id: 16, costume: 1 }, Pick { id: 8, costume: 1 }], ..Default::default() };
+    vs.begin(data, Mode::Versus, false);
+    for k in [Key::Start, Key::Down, Key::Button(2)] {
+        vs.tick(data, &key(k));
+    }
+    vs.tick(data, &Input { keys: vec![(0, Key::Down), (1, Key::Right)], ..Default::default() });
+    let f = vs.game.as_ref().unwrap();
+    assert_eq!(f.selected, [1, 3]);
+    assert!(f.paused && f.list == Some(1));
+    let draw = ui::draw(data, &vs, [640., 480.]);
+    for id in [ui::STRIP + 4, ui::STRIP + 5, ui::STRIP + 7, ui::STRIP + 8] {
+        assert!(draw.iter().any(|d| matches!(d, sdk::Draw::Image { texture, .. } if *texture == id)));
+    }
+    vs.tick(data, &key(Key::Back));
+    vs.tick(data, &key(Key::Start));
+    for (side, wins) in [(0, 1), (0, 2), (1, 1)] {
+        let f = vs.game.as_mut().unwrap();
+        f.phase = Phase::Play;
+        f.wins[side] = f.goal - 1;
+        f.time = 1;
+        f.players[1 - side].hp -= 1;
+        for _ in 0..75 {
+            vs.tick(data, &Input::default());
+        }
+        let draw = ui::draw(data, &vs, [640., 480.]);
+        let plate = |id| draw.iter().any(|d| matches!(d, sdk::Draw::Image { texture, .. } if *texture == id));
+        assert!(plate(ui::ROUND + if side == 0 { 34 } else { 32 }));
+        assert!(plate(ui::HUD + if wins == 1 { 61 } else { 62 }));
+        assert!(plate(ui::HUD + 63 + u32::from(wins)));
+        vs.tick(data, &key(Key::Start));
+        assert_eq!(vs.vs_streak, Some((side, wins)));
+    }
+    vs.go(Page::Menu);
+    assert_eq!(vs.vs_streak, None);
+
     let mut ids = GRID;
     ids.sort_unstable();
     assert_eq!(ids, std::array::from_fn(|i| i));
@@ -1144,9 +1656,11 @@ fn load_every_stage_and_costume() -> Result<()> {
     quick.tick(&app.data, &Input { pads: [button::TAG | 8, 0, 0, 0], ..key(Key::Button(3)) });
     assert_eq!(quick.game.unwrap().mode, Mode::Solo);
     modes(&app.data);
+    check_story(&app.data);
+    render_story(&app.data)?;
     let size = [1280., 720.];
     app.draw(size)?;
-    for k in [Key::Up, Key::Up, Key::Start, Key::Start] {
+    for k in [Key::Up, Key::Up, Key::Up, Key::Start, Key::Start] {
         app.session.tick(&app.data, &key(k));
     }
     assert_eq!(app.session.page, Page::Gallery);
@@ -1161,6 +1675,7 @@ fn load_every_stage_and_costume() -> Result<()> {
         app.draw(size)?;
     }
     app.session.arena = 17;
+    let mut palettes = 0;
     for id in 0..app.data.roster.len() {
         let data = &app.data;
         let g = &mut app.session;
@@ -1177,6 +1692,57 @@ fn load_every_stage_and_costume() -> Result<()> {
             g.item = 0;
             app.view.draw(data, g, 1.7)?;
             g.picks[1] = Pick { id: (id + 1) % data.roster.len(), costume: 0 };
+            // Draw each recorded opening and victory with every real
+            // costume. The same COM slots can be aliases in the GLBs.
+            let cursor = g.cursor;
+            g.cursor = 1;
+            g.begin(data, Mode::Arcade, true);
+            if let Some(s) = data.arcade.scenes.get(id) {
+                for clip in &s.intro {
+                    let f = g.game.as_mut().unwrap();
+                    f.poses[0].intro = Some(clip.clone());
+                    f.phase = Phase::Intro(clip.frames / 2);
+                    app.view.draw(data, g, 1.7)?;
+                    for &(at, _) in &clip.voice {
+                        let f = g.game.as_mut().unwrap();
+                        f.phase = Phase::Intro(at);
+                        audio::speech(data, f);
+                    }
+                }
+                for clip in &s.victory {
+                    let f = g.game.as_mut().unwrap();
+                    f.wins = [2, 0];
+                    f.players[1].hp = 0;
+                    f.phase = Phase::Result(119);
+                    let r = f.ranked.as_mut().unwrap();
+                    f.poses[0].victory = Some(clip.clone());
+                    r.cut = fight::ranked::Cut::Victory(clip.frames / 2);
+                    let scene = app.view.draw(data, g, 1.7)?;
+                    let has_opponent = scene.meshes.iter().any(|&mesh| mesh / 4096 == 2);
+                    assert_eq!(has_opponent, clip.partner.is_some(), "fighter {id}, slot {}", clip.slot);
+                    for &(at, _) in &clip.voice {
+                        let f = g.game.as_mut().unwrap();
+                        f.ranked.as_mut().unwrap().cut = fight::ranked::Cut::Victory(at);
+                        audio::speech(data, f);
+                    }
+                }
+                g.go(Page::Continue);
+                for t in [16, 400] {
+                    g.time = t;
+                    app.view.draw(data, g, 1.7)?;
+                }
+            }
+            // Load both standard outfits in the CPU slot too. Only the
+            // ranked opponent uses the alternate palette material path.
+            if data.arcade.outfit(g.picks[0], 4, c.costume).is_some() {
+                palettes += 1;
+                g.picks.swap(0, 1);
+                g.arcade.rank = 4;
+                g.begin(data, Mode::Arcade, false);
+                app.view.draw(data, g, 1.7)?;
+                g.picks.swap(0, 1);
+            }
+            g.cursor = cursor;
             g.start(data, Mode::Versus);
             let fight = g.game.as_mut().unwrap();
             fight.phase = Phase::Intro(62);
@@ -1228,15 +1794,19 @@ fn load_every_stage_and_costume() -> Result<()> {
         }
         assert_eq!(g.page, Page::Clear);
     }
+    assert_eq!(palettes, 58);
     Ok(())
 }
 
 fn menu_catalog(locked: bool) -> Catalog {
     Catalog {
+        within: None,
+        arcade: Default::default(),
         pack: "t5".into(),
         format: 1,
         locked,
         fighters: vec![Costume {
+            cloth: None,
             costume: 0,
             name: String::new(),
             file: String::new(),
@@ -1340,6 +1910,38 @@ fn damage_trail_runs_through_hit_stop_and_stops_on_pause() {
 }
 
 #[test]
+fn exit_game_wraps_after_options_and_asks_the_host_to_close_only_on_confirm() {
+    let exits = Rc::new(std::cell::Cell::new(0));
+    let calls = exits.clone();
+    sdk::set_handler(move |call| {
+        if let Call::Exit(message) = call {
+            assert!(message.is_empty());
+            calls.set(calls.get() + 1);
+        }
+        Some(vec![])
+    });
+    let data = menu_catalog(false);
+    let mut g = Session::default();
+    for k in [Key::Up, Key::Down, Key::Up, Key::Up] {
+        g.tick(&data, &key(k));
+    }
+    assert_eq!(MENU[g.cursor], "OPTIONS");
+    g.tick(&data, &key(Key::Down));
+    assert_eq!(MENU[g.cursor], "EXIT GAME");
+    for k in [Key::Button(0), Key::Button(1), Key::Back] {
+        g.tick(&data, &key(k));
+    }
+    assert_eq!(g.page, Page::Title);
+    g.tick(&data, &key(Key::Start));
+    assert_eq!(exits.get(), 0);
+    for (i, k) in [Key::Start, Key::Button(2), Key::Button(3)].into_iter().enumerate() {
+        g.tick(&data, &key(k));
+        assert_eq!(exits.get(), i + 1);
+        assert_eq!(g.page, Page::Menu);
+    }
+}
+
+#[test]
 fn menu_cues_follow_accepted_actions() {
     let audio = Rc::new(std::cell::RefCell::new(vec![]));
     let captured = audio.clone();
@@ -1402,6 +2004,177 @@ fn menu_cues_follow_accepted_actions() {
 }
 
 #[test]
+fn versus_uses_both_disc_entrances_and_stops_skipped_dialogue() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sounds = calls.clone();
+    sdk::set_handler(move |call| match call {
+        Call::FileSize(path) => postcard::to_allocvec(&pak.size(path)?).ok(),
+        Call::FileRead { path, from, len } => pak.read_part(path, from, len).ok(),
+        Call::SoundFile(sound) => {
+            assert!(pak.size(sound.path).is_some(), "{}", sound.path);
+            sounds.borrow_mut().push((sound.path.to_owned(), sound.voice));
+            Some(vec![])
+        }
+        Call::Voice { voice, samples: [] } => {
+            sounds.borrow_mut().push((String::new(), Some(voice)));
+            Some(vec![])
+        }
+        _ => Some(vec![]),
+    });
+    let data = Catalog::load()?;
+    let mut g = Session {
+        page: Page::Versus(Mode::Versus),
+        cursor: 3,
+        picks: [Pick { id: 29, costume: 0 }, Pick { id: 8, costume: 1 }],
+        ..Default::default()
+    };
+    g.tick(&data, &key(Key::Start));
+    calls.borrow_mut().clear();
+    for n in 0..326 {
+        let f = g.game.as_ref().unwrap();
+        let (side, clip, t) = f.scene_cue().unwrap();
+        let expected = if n < 176 { (0, 465, n) } else { (1, 483, n - 176) };
+        assert_eq!((side, clip.slot, t), expected);
+        assert!(clip.tracks.iter().all(Option::is_some));
+        if n == 55 || n == 235 {
+            let id = if side == 0 { 177 } else { 56 };
+            assert!(clip.text.iter().any(|&(from, to, key)| key == id && (from..to).contains(&t)));
+            assert!(data.arcade.subtitles.contains_key(&id));
+        }
+        let expected = match n {
+            26 => vec![("assets/t5/lines/29_00.flac".into(), Some(1))],
+            176 => vec![(String::new(), Some(1))],
+            186 | 206 | 314 => vec![("assets/t5/effects/35_24.flac".into(), None)],
+            192 => vec![("assets/t5/lines/08_00.flac".into(), Some(2))],
+            _ => vec![],
+        };
+        assert_eq!(calls.take(), expected, "entrance tick {n}");
+        g.tick(&data, &Input::default());
+    }
+    assert!(matches!(g.game.as_ref().unwrap().phase, Phase::Ready(_)));
+    assert_eq!(calls.take(), vec![(String::new(), Some(2))]);
+    g.begin(&data, Mode::Versus, true);
+    for side in 0..2 {
+        for _ in 0..34 {
+            g.tick(&data, &Input::default());
+        }
+        assert_eq!(g.game.as_ref().unwrap().entrance(), Some((side, 34)));
+        calls.borrow_mut().clear();
+        g.tick(&data, &key(Key::Start));
+        assert_eq!(calls.take(), vec![(String::new(), Some(side as u8 + 1))]);
+    }
+    assert!(matches!(g.game.as_ref().unwrap().phase, Phase::Ready(_)));
+    g.game = None;
+    g.page = Page::Versus(Mode::Solo);
+    g.tick(&data, &key(Key::Start));
+    assert_eq!(g.game.as_ref().unwrap().entrance(), Some((0, 0)));
+    Ok(())
+}
+
+#[test]
+fn move_cues_are_present_and_whiffs_play_once_at_the_active_frame() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let manifest: Catalog = serde_json::from_slice(&pak.read("assets/manifest.json")?)?;
+    for (id, book) in data.fighters.iter().enumerate() {
+        let scenes = &manifest.arcade.scenes[id];
+        let clips = scenes.intro.iter().chain(&scenes.victory);
+        for &(_, cue) in book.strikes.values().flat_map(|m| &m.cues).chain(clips.flat_map(|clip| &clip.cues)) {
+            let (bank, slot) = match cue {
+                book::Cue::Voice(slot) => (id, slot),
+                book::Cue::Effect(slot) => (35, slot),
+            };
+            let path = format!("assets/t5/effects/{bank:02}_{slot:02}.flac");
+            assert!(pak.size(&path).is_some(), "{path}");
+        }
+    }
+    let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sounds = calls.clone();
+    sdk::set_handler(move |call| {
+        if let Call::SoundFile(sound) = call {
+            sounds.borrow_mut().push((sound.path.to_owned(), sound.voice));
+        }
+        Some(vec![])
+    });
+    // The same two kicks use voice 0 for Devil Jin and neither has
+    // a startup shout for Christie. His right kick is not Jin's.
+    for (side, pad, active) in [(0, 4, 14), (0, 8, 16), (1, 1, 10), (1, 2, 10), (1, 4, 18), (1, 8, 12)] {
+        let mut f = Fight::new(Mode::Versus, [29, 8], data.clone(), 5);
+        f.phase = Phase::Play;
+        f.players[0].pos.y = -2.;
+        f.players[1].pos.y = 2.;
+        for tick in 0..=active + 4 {
+            let mut held = [0; 2];
+            if tick == 0 {
+                held[side] = pad;
+            }
+            audio::tick(&mut f, &pads(held[0], held[1]));
+            let expected = if side == 0 && tick == 0 {
+                vec![("assets/t5/effects/29_00.flac".to_owned(), Some(1))]
+            } else if tick == active {
+                let slot = if pad < 4 { 30 } else { 31 };
+                vec![(format!("assets/t5/effects/35_{slot}.flac"), None)]
+            } else {
+                vec![]
+            };
+            assert_eq!(calls.take(), expected, "side {side}, pad {pad}, tick {tick}");
+        }
+        assert_eq!(f.totals, [0, 0]);
+    }
+    Ok(())
+}
+
+#[test]
+fn guard_retains_the_move_contact_sound_on_either_side() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sounds = calls.clone();
+    sdk::set_handler(move |call| {
+        if let Call::SoundFile(s) = call {
+            sounds.borrow_mut().push(s.path.to_string());
+        }
+        Some(vec![])
+    });
+    // VS, Kazuya vs Christie. Restore the same position for each input.
+    for side in 0..2 {
+        for pad in [1, 2, 4, 8] {
+            let mut f = Fight::new(Mode::Versus, [16, 8], data.clone(), 4);
+            f.phase = Phase::Play;
+            for player in &mut f.players {
+                player.pos *= 0.55;
+            }
+            let mut held = [button::TARGET; 2];
+            held[side] = pad;
+            let mut blocked = 0;
+            for _ in 0..30 {
+                blocked += usize::from(audio::tick(&mut f, &pads(held[0], held[1])) == Event::Guard);
+                held[side] = 0;
+            }
+            assert_eq!(blocked, 1, "side {side}, pad {pad}");
+            assert_eq!(f.totals, [0, 0]);
+            let mut expected = Vec::new();
+            if side == 0 && pad >= 4 {
+                expected.push("16_00");
+            }
+            expected.push(if pad < 4 { "35_30" } else { "35_31" });
+            expected.push("35_18");
+            expected.push(if side == 1 && pad == 4 { "35_31" } else { "35_30" });
+            assert_eq!(
+                calls.take(),
+                expected.iter().map(|k| format!("assets/t5/effects/{k}.flac")).collect::<Vec<_>>(),
+                "side {side}, pad {pad}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
@@ -1415,27 +2188,1066 @@ fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
         }
         Some(vec![])
     });
-    // Jin against Kazuya at close range. The reference used PS2
-    // Square, Triangle, Cross and Circle from the same saved position.
-    for (pad, damage, clips) in [
-        (1, 7, &["35_30", "35_06", "35_30"][..]),
-        (2, 9, &["35_30", "35_07", "35_30"]),
-        (4, 19, &["35_30", "35_31", "10_00", "35_16", "16_08"]),
-        (8, 17, &["35_30", "35_31", "10_02", "35_16"]),
+    // Restore the same position before each input, including hit stop.
+    for (ids, pad, damage, clips) in [
+        ([10, 16], 1, 7, &["35_30", "35_06", "35_30"][..]),
+        ([10, 16], 2, 9, &["35_30", "35_07", "35_30"]),
+        ([10, 16], 4, 19, &["10_00", "35_31", "35_16", "35_30", "16_08"]),
+        ([10, 16], 8, 17, &["10_02", "35_31", "35_16", "35_30"]),
+        ([16, 8], 4, 18, &["16_00", "35_31", "35_16", "35_30", "08_10"]),
+        ([8, 16], 8, 16, &["35_31", "35_16", "35_30"]),
+        ([29, 8], 8, 25, &["29_00", "35_31", "35_17", "35_30", "35_11", "08_10"]),
     ] {
-        let mut f = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        let mut f = Fight::new(Mode::Practice, ids, data.clone(), 5);
         f.players[0].pos.y = -0.635;
         f.players[1].pos.y = 0.635;
         sounds.borrow_mut().clear();
         for tick in 0..60 {
             audio::tick(&mut f, &pads(if tick == 0 { pad } else { 0 }, 0));
         }
-        assert_eq!(f.totals, [0, damage]);
+        assert_eq!(f.totals, [0, damage], "{ids:?} input {pad}");
         assert_eq!(
             *sounds.borrow(),
             clips.iter().map(|slot| format!("assets/t5/effects/{slot}.flac")).collect::<Vec<_>>(),
-            "input {pad}"
+            "{ids:?} input {pad}"
         );
     }
     Ok(())
+}
+
+fn arcade_catalog() -> Catalog {
+    let mut data = menu_catalog(false);
+    data.combat = Rc::new(Combat {
+        fighters: (0..33).map(|_| Rc::get_mut(&mut example()).unwrap().fighters.pop().unwrap()).collect(),
+        arenas: vec![vec![]; 18],
+        common: vec![],
+    });
+    data
+}
+
+fn start_arcade(data: &Catalog) -> Session {
+    let mut g = Session { cursor: 1, ..Default::default() };
+    g.tick(data, &key(Key::Start));
+    g.tick(data, &key(Key::Button(2)));
+    assert_eq!(g.page, Page::Versus(Mode::Arcade));
+    assert_eq!((g.picks.map(|p| p.id), g.arena, g.arcade.rank), ([30, 10], 0, 4));
+    g.tick(data, &key(Key::Start));
+    assert!(g.game.as_ref().unwrap().ranked.is_some());
+    g
+}
+
+#[test]
+fn arcade_pause_freezes_the_clock_and_changes_level_next_stage() {
+    sdk::set_handler(|_| Some(vec![]));
+    let data = arcade_catalog();
+    let mut g = start_arcade(&data);
+    let f = g.game.as_mut().unwrap();
+    f.phase = Phase::Intro(0);
+    f.tick(&key(Key::Start));
+    assert_eq!(f.entrance(), Some((1, 0)));
+    f.tick(&key(Key::Button(0)));
+    assert_eq!(f.phase, Phase::Ready(fight::ranked::READY_TICKS));
+    f.phase = Phase::Play;
+    g.tick(&data, &Input::default());
+    for k in [Key::Start, Key::Down, Key::Button(2)] {
+        g.tick(&data, &key(k));
+    }
+    assert_eq!(g.game.as_ref().unwrap().list, Some(0));
+    for k in [Key::Button(2), Key::Back, Key::Down, Key::Right, Key::Start] {
+        g.tick(&data, &key(k));
+    }
+    assert_eq!(g.elapsed, 1);
+    let f = g.game.as_mut().unwrap();
+    assert!(!f.paused && f.list.is_none() && f.preview().is_none());
+    assert_eq!(f.time, fight::CLOCK - 1);
+    assert_eq!(f.difficulty, 1);
+    assert_eq!(f.ranked.as_ref().unwrap().settings.level, 2);
+    f.players[1].hp = 0;
+    g.tick(&data, &Input::default());
+    for _ in 0..750 {
+        g.tick(&data, &Input::default());
+    }
+    let f = g.game.as_ref().unwrap();
+    assert_eq!((f.round, f.wins, f.difficulty), (2, [1, 0], 1));
+    assert_eq!(f.ranked.as_ref().unwrap().settings.level, 2);
+}
+
+#[test]
+fn arcade_win_replays_once_and_chooses_the_next_opponent() {
+    use fight::ranked::Cut;
+    let data = arcade_catalog();
+    for (choice, expected) in [(Key::Up, Some(12)), (Key::Right, Some(25)), (Key::Down, Some(1)), (Key::Left, None)] {
+        let saves = Rc::new(std::cell::Cell::new(0));
+        let writes = saves.clone();
+        sdk::set_handler(move |call| {
+            if let Call::SaveWrite { name: "arcade", .. } = call {
+                writes.set(writes.get() + 1);
+            }
+            Some(vec![])
+        });
+        let mut g = start_arcade(&data);
+        let f = g.game.as_mut().unwrap();
+        f.phase = Phase::Play;
+        f.wins = [1, 0];
+        // Fill the replay history without allowing the CPU to end the round.
+        for _ in 0..190 {
+            g.tick(&data, &Input::default());
+        }
+        g.game.as_mut().unwrap().players[1].hp = 0;
+        g.tick(&data, &Input::default());
+        assert_eq!(g.arcade.award, 1400);
+        for _ in 0..120 {
+            g.tick(&data, &Input::default());
+        }
+        let mut last = None;
+        for tick in 0..523 {
+            let f = g.game.as_ref().unwrap();
+            assert_eq!(f.ranked.as_ref().unwrap().cut, Cut::Replay(tick));
+            assert_eq!(f.wins, [2, 0]);
+            assert_eq!(f.players[1].hp, 0);
+            let sample = f.replay_pose().unwrap();
+            if let Some(prev) = last {
+                assert!((prev..=prev + 1).contains(&sample.ticks), "jump at tick {tick}");
+            }
+            if tick >= 210 {
+                assert_eq!(sample.players[1].hp, 0);
+            }
+            last = Some(sample.ticks);
+            g.tick(&data, &key(Key::Button(1)));
+        }
+        g.tick(&data, &key(choice));
+        for _ in 0..239 {
+            g.tick(&data, &Input::default());
+        }
+        assert_eq!((g.elapsed, saves.get()), (191, 1));
+        if let Some(id) = expected {
+            assert_eq!(g.page, Page::Versus(Mode::Arcade));
+            assert_eq!((g.bout, g.picks[1].id, g.arena), (1, id, 2));
+            g.time = g.versus_lead() + g.versus_duration() - 1;
+            g.tick(&data, &Input::default());
+            assert_eq!(g.game.as_ref().unwrap().entrance(), Some((1, 0)));
+        } else {
+            assert_eq!(g.page, Page::GameOver);
+        }
+    }
+}
+
+#[test]
+fn arcade_timeout_continue_and_game_over() {
+    sdk::set_handler(|_| Some(vec![]));
+    let data = arcade_catalog();
+    let mut g = start_arcade(&data);
+    for retry in [true, false] {
+        let f = g.game.as_mut().unwrap();
+        f.phase = Phase::Play;
+        f.time = 1;
+        f.wins = [0, 1];
+        f.players[0].hp = 64;
+        for _ in 0..361 {
+            g.tick(&data, &Input::default());
+        }
+        assert_eq!(g.page, Page::Continue);
+        let elapsed = g.elapsed;
+        if retry {
+            g.tick(&data, &key(Key::Start));
+            assert_eq!(g.page, Page::Select(0));
+            g.tick(&data, &key(Key::Left));
+            g.tick(&data, &key(Key::Button(3)));
+            assert_eq!((g.picks[1].id, g.arena, g.bout, g.elapsed), (10, 0, 0, elapsed));
+            assert_ne!(g.picks[0].id, 30);
+            g.tick(&data, &key(Key::Start));
+        } else {
+            for _ in 0..arcade::CONTINUE_TICKS {
+                g.tick(&data, &Input::default());
+            }
+            assert_eq!(g.page, Page::GameOver);
+            for _ in 0..arcade::GAME_OVER {
+                g.tick(&data, &Input::default());
+            }
+            assert_eq!(g.page, Page::Rankings);
+            assert!(g.game.is_none());
+            for tick in 0..arcade::RANKING_TICKS {
+                if tick % 195 == 105 {
+                    assert!(!ui::draw(&data, &g, [1280., 960.]).is_empty());
+                }
+                g.tick(&data, &Input::default());
+            }
+            assert_eq!(g.page, Page::Title);
+            g.go(Page::Rankings);
+            g.tick(&data, &key(Key::Start));
+            assert_eq!((g.page, g.cursor), (Page::Menu, 1));
+        }
+    }
+}
+
+#[test]
+fn arcade_records_survive_reload_and_progress_beyond_eight_stages() {
+    let save = Rc::new(std::cell::RefCell::new(vec![]));
+    let saved = save.clone();
+    sdk::set_handler(move |call| match call {
+        Call::SaveWrite { name: "arcade", data } => {
+            saved.replace(data.to_owned());
+            Some(vec![])
+        }
+        Call::SaveRead("arcade") => Some(saved.borrow().clone()),
+        _ => Some(vec![]),
+    });
+    let data = arcade_catalog();
+    let mut g = start_arcade(&data);
+    for stage in 1..=10 {
+        g.arcade.finish(30, g.picks[1].id, true);
+        let mut ids = std::collections::HashSet::new();
+        for p in &g.arcade.choices {
+            assert!(p.rank < 26 && p.id != 30 && p.id != g.picks[1].id && ids.insert(p.id));
+        }
+        g.advance_arcade(&data, true, 1);
+        assert_eq!(g.page, Page::Versus(Mode::Arcade));
+        assert_eq!(g.bout, stage);
+    }
+    let mut fresh = Session::default();
+    fresh.arcade.load();
+    assert_eq!(fresh.arcade.records[30].rank, 3);
+    assert_eq!(fresh.arcade.records[10].rank, 0);
+    save.replace(b"[1,0,[]]".to_vec());
+    fresh.arcade.load();
+    assert_eq!(fresh.arcade.records[30].rank, 3);
+}
+
+#[test]
+fn arcade_ko_preserves_hit_stop_recoil_and_a_single_decision() {
+    use fight::ranked::{Cut, Settings};
+    // Keep both pads under test control, with the Arcade round rules.
+    let mut f = close(Mode::Versus);
+    f.enable_arcade(Settings::new(1));
+    f.phase = Phase::Play;
+    f.players[1].hp = 1;
+    let m = Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&4).unwrap();
+    m.hit =
+        crate::book::Reaction { motion: 0x8140, frames: 50, knockdown: true, slide: (24, 20), ..Default::default() };
+    m.travel = vec![[0, 0]; 26];
+    m.travel[9] = [0, -12];
+    for _ in 0..8 {
+        f.tick(&pads(button::DOWN | 4, 0));
+    }
+    assert_eq!(f.tick(&Input::default()), Event::Finish(0));
+    let [a, b] = f.players;
+    let time = f.time;
+    assert_eq!(b.action, Action::Stun(0x8140, 50, true));
+    for _ in 0..4 {
+        assert_eq!(f.tick(&pads(2, 5)), Event::None);
+        assert_eq!(f.players.map(|p| p.frame), [a.frame, 0]);
+    }
+    f.tick(&Input::default());
+    assert!(f.players[1].pos.x > b.pos.x && f.players[0].pos.x > a.pos.x);
+    for _ in 5..120 {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.players[0].action, Action::Idle);
+    assert_eq!(f.players[1].action, b.action);
+    assert_ne!(f.replay().unwrap().players[1].hp, 0);
+    while f.replay().is_some_and(|frame| frame.players[1].hp != 0) {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.replay().unwrap().impact.unwrap().age, 0);
+    f.tick(&key(Key::Start));
+    assert_eq!(f.ranked.as_ref().unwrap().cut, Cut::Victory(0));
+    assert_eq!((f.wins, f.time, f.totals), ([1, 0], time, [0, 13]));
+}
+
+#[test]
+fn arcade_finishing_throw_follows_both_paths_without_scoring_later_hits() {
+    use crate::book::{Sequence, Throw};
+    let mut f = close(Mode::Versus);
+    f.enable_arcade(fight::ranked::Settings::new(1));
+    f.phase = Phase::Play;
+    f.players[1].hp = 10;
+    Rc::get_mut(&mut f.data).unwrap().fighters[0].throws.push(Throw {
+        command: Sequence {
+            states: vec![],
+            prefix: vec![],
+            ticks: 0,
+            input: Link { buttons: 5, directions: 32, first: 1, last: 255, switch: 1, to: 0 },
+        },
+        escape: 1,
+        grab: 0,
+        range: 1300,
+        end: 10,
+        travel: vec![],
+        first: 1,
+        last: 5,
+        attacker: 0,
+        camera: None,
+        victim: vec![],
+        path: (0..30).map(|n| [[0, 1040 - n * 8], [0, -n * 20]]).collect(),
+        hits: vec![(3, 10), (12, 20)],
+    });
+    f.tick(&pads(5, 0));
+    for _ in 0..3 {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.tick(&Input::default()), Event::Finish(0));
+    let at = f.players.map(|p| p.pos);
+    for _ in 0..10 {
+        f.tick(&pads(0, 1));
+    }
+    assert!(f.pair.is_some());
+    assert_eq!(f.players.map(|p| p.frame), [13, 13]);
+    assert!(f.players[0].pos.x > at[0].x && f.players[1].pos.x > at[1].x);
+    assert_eq!(f.totals, [0, 10]);
+    for _ in 10..120 {
+        f.tick(&Input::default());
+    }
+    assert!(f.pair.is_none());
+    assert_eq!(f.players[1].action, Action::Down);
+    let mut seen = false;
+    while let Some(sample) = f.replay() {
+        seen |= sample.pair.is_some() && sample.players[1].frame == 13;
+        f.tick(&Input::default());
+    }
+    assert!(seen);
+    assert_eq!((f.wins, f.totals), ([1, 0], [0, 10]));
+}
+
+#[test]
+fn arcade_tables_keep_bests_and_count_both_wins_and_losses() {
+    use crate::arcade::{Arcade, Table};
+    let saved = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let bytes = saved.clone();
+    sdk::set_handler(move |call| match call {
+        Call::SaveWrite { name: "scores", data } => {
+            *bytes.borrow_mut() = data.to_vec();
+            Some(vec![])
+        }
+        Call::SaveRead("scores") => Some(bytes.borrow().clone()),
+        _ => Some(vec![]),
+    });
+    let mut arcade = Arcade::default();
+    assert_eq!(arcade.standings(Table::Time)[19], (31, 99 * 3600));
+    assert_eq!(arcade.standings(Table::Survival)[0], (0, 7));
+    for n in 1..=23 {
+        arcade.score(Table::Time, 1, n * 600);
+        arcade.score(Table::Survival, 2, n);
+    }
+    arcade.finish(30, 10, false);
+    arcade.finish(30, 10, true);
+    arcade.finish(10, 30, false);
+    assert_eq!(arcade.standings(Table::Usage)[..3], [(30, 667), (10, 333), (0, 0)]);
+    let mut reloaded = Arcade::default();
+    reloaded.load();
+    assert_eq!(reloaded.standings(Table::Time)[0], (1, 600));
+    assert_eq!(reloaded.standings(Table::Time)[19], (1, 12000));
+    assert_eq!(reloaded.standings(Table::Survival)[0], (2, 23));
+    assert_eq!(reloaded.standings(Table::Survival)[16], (0, 7));
+    *saved.borrow_mut() = br#"[1,{"times":[[999,100]],"streaks":[]}]"#.to_vec();
+    reloaded.load();
+    assert_eq!(reloaded.standings(Table::Time)[0], (1, 600));
+}
+
+#[test]
+fn arcade_knockdown_waits_for_input_and_only_low_contacts_reach_the_floor() {
+    for (wake, action) in [(button::UP, Action::Rise), (1, Action::Roll(false)), (4, Action::Roll(true))] {
+        let mut f = close(Mode::Versus);
+        f.enable_arcade(fight::ranked::Settings::new(1));
+        f.phase = Phase::Play;
+        f.players[1].action = Action::Stun(0x8140, 50, true);
+        f.players[1].frame = 49;
+        for _ in 0..90 {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[1].action, Action::Ground(fight::Landing::Hit(0x8140)));
+        assert_eq!(f.players[1].frame, 50);
+        for pad in [1, 4, button::DOWN | 4] {
+            f.tick(&pads(pad, 0));
+            for _ in 0..40 {
+                f.tick(&Input::default());
+            }
+        }
+        assert_eq!(f.totals, [0, 9]);
+        assert_eq!(f.players[1].action, Action::Ground(fight::Landing::Hit(0x8140)));
+        f.tick(&pads(0, wake));
+        assert_eq!(f.players[1].action, action);
+    }
+}
+
+#[test]
+fn arcade_replay_plays_the_impact_once_without_repeating_rumble() {
+    let counts = Rc::new(std::cell::Cell::new((0, 0)));
+    let out = counts.clone();
+    sdk::set_handler(move |call| {
+        let (hits, buzzes) = out.get();
+        match call {
+            Call::SoundFile(s) if s.path.ends_with("35_07.flac") => out.set((hits + 1, buzzes)),
+            Call::Rumble { .. } => out.set((hits, buzzes + 1)),
+            _ => {}
+        }
+        Some(vec![])
+    });
+    let mut f = close(Mode::Versus);
+    let mut settings = fight::ranked::Settings::new(1);
+    settings.vibration = true;
+    f.enable_arcade(settings);
+    f.phase = Phase::Play;
+    f.players[0].hp = 1;
+    for _ in 0..45 {
+        audio::tick(&mut f, &Input::default());
+    }
+    audio::tick(&mut f, &pads(0, button::DOWN | 4));
+    for _ in 0..120 {
+        audio::tick(&mut f, &Input::default());
+    }
+    assert_eq!(counts.get(), (1, 1));
+    for _ in 0..520 {
+        audio::tick(&mut f, &Input::default());
+    }
+    assert_eq!(counts.get(), (2, 1));
+    assert_eq!(f.totals, [13, 0]);
+}
+
+#[test]
+fn arcade_countdown_skips_zero_and_allows_a_last_digit_retry() {
+    sdk::set_handler(|_| Some(vec![]));
+    let mut g = Session::default();
+    g.go(Page::Continue);
+    for _ in 0..8 {
+        g.continue_tick(&key(Key::Button(0)));
+    }
+    assert_eq!((g.page, g.time), (Page::Continue, 880));
+    for _ in 0..109 {
+        g.continue_tick(&Input::default());
+    }
+    g.continue_tick(&key(Key::Start));
+    assert_eq!(g.page, Page::Select(0));
+    g.go(Page::Continue);
+    for _ in 0..9 {
+        g.continue_tick(&key(Key::Button(1)));
+    }
+    assert_eq!((g.page, g.time), (Page::GameOver, 0));
+}
+
+#[test]
+fn large_knockbacks_slide_on_closed_walls_and_transfer_blocked_spacing() {
+    use glam::Vec2;
+    let mut f = close(Mode::Versus);
+    Rc::get_mut(&mut f.data).unwrap().arenas[0] = vec![
+        Wall { a: [2., -2.], b: [2., 2.], normal: [-1., 0.] },
+        Wall { a: [2., 2.], b: [-2., 2.], normal: [0., -1.] },
+    ];
+    f.players[1].pos = Vec2::new(5., 1.25);
+    f.space();
+    assert!(f.players[1].pos.distance(Vec2::new(1.72, 1.25)) < 0.0001);
+    f.players[1].pos = Vec2::new(6., 7.);
+    f.space();
+    assert!(f.players[1].pos.distance(Vec2::splat(1.72)) < 0.0001);
+    f.players[0].pos = Vec2::new(1.70, 1.72);
+    f.space();
+    assert!((f.players[0].pos.x - 0.95).abs() < 0.0001);
+    let held = f.players.map(|p| p.pos);
+    for _ in 0..60 {
+        f.space();
+    }
+    assert_eq!(held, f.players.map(|p| p.pos));
+}
+
+#[test]
+fn throw_against_a_wall_uses_one_correction_for_both_fighters() {
+    use crate::book::{Sequence, Throw};
+    let mut f = close(Mode::Versus);
+    let data = Rc::get_mut(&mut f.data).unwrap();
+    data.arenas[0].push(Wall { a: [1., -4.], b: [1., 4.], normal: [-1., 0.] });
+    data.fighters[0].throws.push(Throw {
+        command: Sequence {
+            states: vec![],
+            prefix: vec![],
+            ticks: 0,
+            input: Link { buttons: 5, directions: 32, first: 1, last: 255, switch: 1, to: 0 },
+        },
+        escape: 1,
+        grab: 0,
+        range: 1300,
+        end: 10,
+        travel: vec![],
+        first: 1,
+        last: 5,
+        attacker: 0,
+        camera: None,
+        victim: vec![],
+        path: vec![[[0, 1040], [0, 0]], [[0, -3500], [0, -4300]], [[0, -3700], [0, -4500]]],
+        hits: vec![],
+    });
+    f.tick(&pads(5, 0));
+    f.tick(&Input::default());
+    for _ in 0..2 {
+        f.tick(&Input::default());
+        assert!(f.pair.is_some());
+        assert!((f.players[1].pos.x - 0.72).abs() < 0.0001);
+        assert!((f.players[0].pos.x + 0.08).abs() < 0.0001);
+    }
+}
+
+#[test]
+fn story_retry_and_clear_do_not_change_ranked_progress() {
+    use fight::ranked::Cut;
+    use story::Moment;
+    sdk::set_handler(|_| Some(vec![]));
+    let mut data = arcade_catalog();
+    data.arcade.story = (0..33).map(|_| script::Route::default()).collect();
+    let route = &mut data.arcade.story[30];
+    route.stages[0].opponent = Some([11, 0]);
+    route.stages[0].arena = Some(2);
+    route.stages[8].opponent = Some([32, 0]);
+    for scenes in &mut route.stages[0].scenes {
+        scenes.push(vec![(5, 20, "Cue".to_string())]);
+    }
+    let mut g = Session::default();
+    let enter = key(Key::Start);
+    for _ in 0..3 {
+        g.tick(&data, &enter);
+    }
+    assert_eq!(g.page, Page::Dialogue(Moment::Before));
+    g.tick(&data, &enter);
+    let picks = g.picks;
+    let finish = |g: &mut Session, side: usize| {
+        let f = g.game.as_mut().unwrap();
+        f.phase = Phase::Play;
+        f.wins[side] = 1;
+        f.players[1 - side].hp = 0;
+        g.tick(&data, &Input::default());
+        let f = g.game.as_mut().unwrap();
+        assert!(f.finished());
+        f.phase = Phase::Result(120);
+        f.ranked.as_mut().unwrap().cut = Cut::Victory(20);
+        g.tick(&data, &enter);
+    };
+    finish(&mut g, 1);
+    assert_eq!(g.page, Page::Dialogue(Moment::Loss));
+    g.tick(&data, &enter);
+    assert_eq!(g.page, Page::Continue);
+    g.tick(&data, &enter);
+    assert_eq!(g.page, Page::Versus(Mode::Arcade));
+    assert_eq!((g.picks, g.bout, g.arena), (picks, 0, 2));
+    g.tick(&data, &enter);
+    finish(&mut g, 0);
+    assert_eq!(g.page, Page::Dialogue(Moment::Win));
+    g.tick(&data, &enter);
+    for i in 1..script::BOUTS {
+        assert_eq!((g.page, g.bout), (Page::Versus(Mode::Arcade), i));
+        g.tick(&data, &enter);
+        finish(&mut g, 0);
+    }
+    assert_eq!(g.page, Page::Clear);
+    assert_eq!(g.picks[1].id, 32);
+    let record = serde_json::to_value(g.arcade.records[30]).unwrap();
+    assert_eq!((record["wins"].as_u64(), record["losses"].as_u64()), (Some(0), Some(0)));
+}
+
+fn check_story(data: &Catalog) {
+    let start = key(Key::Start);
+    let next = key(Key::Button(2));
+    for id in 0..data.roster.len() {
+        let mut g = Session::default();
+        g.tick(data, &start);
+        g.picks[0].id = id;
+        g.tick(data, &start);
+        if id != 32 {
+            for i in 0..3 {
+                assert_eq!(g.page, Page::Prologue(i));
+                g.time = 149;
+                g.tick(data, &Input::default());
+                let card = g.card(data).unwrap();
+                assert!(!card.lines.is_empty());
+                assert!(card.lines.iter().all(|(at, y, _)| *at < card.ticks && *y < 448));
+                if i == 0 {
+                    g.time = card.ticks - 1;
+                    g.tick(data, &Input::default());
+                } else {
+                    g.tick(data, &next);
+                }
+            }
+        }
+        assert_eq!(g.page, Page::Versus(Mode::Arcade));
+        let mut seen = std::collections::BTreeSet::new();
+        let route = &data.arcade.story[id];
+        for (i, s) in route.stages.iter().enumerate() {
+            g.bout = i;
+            g.story_opponent();
+            let p = g.picks[1];
+            assert_ne!(p.id, id);
+            assert!(seen.insert(p.id), "repeated opponent for route {id}");
+            assert!(p.costume < data.roster[p.id].count);
+            assert!(g.arena < 17);
+            if let Some(pair) = s.opponent {
+                assert_eq!(pair, [p.id, p.costume]);
+            } else {
+                assert!(!route.exclude.contains(&p.id));
+            }
+        }
+        // All routes reach a playable movie. Check both natural completion
+        // and skipping on the last battle, including Eddy's shared ending.
+        g.bout = script::BOUTS - 1;
+        g.story_scene(data, story::Moment::Win);
+        if matches!(g.page, Page::Dialogue(_)) {
+            g.tick(data, &start);
+        }
+        assert_eq!(g.page, Page::Ending);
+        let film = g.ending(data).unwrap();
+        assert_eq!(film.hero, if id == 9 { 8 } else { id });
+        if id % 2 == 0 {
+            g.time = (film.frames * 1001).div_ceil(500) - 1;
+            g.tick(data, &Input::default());
+        } else {
+            g.tick(data, &start);
+        }
+        assert_eq!(g.page, Page::Clear);
+    }
+    let mut g = Session::default();
+    for _ in 0..3 {
+        g.tick(data, &start);
+    }
+    assert_eq!(g.page, Page::Versus(Mode::Arcade));
+    g.bout = 7;
+    g.story_opponent();
+    g.tick(data, &start);
+    for _ in 0..2 {
+        assert_eq!(g.page, Page::Dialogue(story::Moment::Before));
+        let scene = g.performance(data).unwrap().1;
+        assert_eq!(g.time, 0);
+        assert_eq!(scene.actors.len(), 2);
+        g.time = scene.ticks - 1;
+        g.tick(data, &Input::default());
+    }
+    assert_eq!(g.page, Page::Battle);
+    assert!(g.game.as_ref().unwrap().scene_cue().is_none());
+}
+
+#[test]
+fn disc_hwoarang_reactions_and_kick_recoveries() -> Result<()> {
+    use button::*;
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    // PCSX2, Hwoarang vs Feng at a 1.24 m gap. The four standing
+    // strikes use two flinch motions with different pushback curves.
+    for (pad, contact, motion, damage, sample, gap) in [
+        (1, 10, 0x8292, 5, 5, 1338),
+        (2, 10, 0x82ac, 12, 5, 1511),
+        (4, 14, 0x8292, 15, 5, 1699),
+        (8, 11, 0x82ac, 14, 4, 1532),
+        (DOWN | 4, 17, 0x82bb, 12, 3, 1741),
+        (DOWN | 8, 19, 0x82bb, 7, 7, 1726),
+        (DOWN | RIGHT | 2, 15, 0x8007, 15, 5, 1482),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [6, 31], data.clone(), 5);
+        f.players[0].pos.y = -0.62;
+        f.players[1].pos.y = 0.62;
+        for t in 0..=contact + sample {
+            let event = f.tick(&pads(if t < 6 { pad } else { 0 }, 0));
+            assert_eq!(event == Event::Hit, t == contact, "pad {pad}, tick {t}");
+            let defender = f.players[1].motion(f.book(1));
+            if t == contact {
+                assert_eq!(defender.0, f.book(1).stand);
+                assert_eq!(f.players[0].last_damage, damage);
+            } else if t > contact {
+                assert_eq!(defender, (motion, t - contact - 1, true));
+            }
+        }
+        let mm = (f.players[0].pos.distance(f.players[1].pos) * 1000.).round() as i32;
+        assert!((mm - gap).abs() <= 65, "pad {pad}, {mm} mm vs {gap}");
+    }
+    // A round kick reaches the side of the head a tick later at
+    // spawn. The rising punch still touches Feng's extended elbow.
+    for (gap, pad, contact, id, frame) in [
+        (1.24, RIGHT | 8, Some(18), 466, 6),
+        (2., RIGHT | 8, Some(19), 466, 6),
+        (3.33, RIGHT | 8, None, 466, 6),
+        (1.24, UP | RIGHT | 4, Some(28), 469, 34),
+        (3.33, UP | RIGHT | 4, None, 319, 34),
+        (2., DOWN | RIGHT | 2, Some(15), 433, 34),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [6, 31], data.clone(), 5);
+        f.players[0].pos.y = -gap / 2.;
+        f.players[1].pos.y = gap / 2.;
+        for t in 0..=34 {
+            let event = f.tick(&pads(if t < 6 { pad } else { 0 }, 0));
+            assert_eq!(event == Event::Hit, Some(t) == contact, "pad {pad}, gap {gap}, tick {t}");
+        }
+        let p = f.players[0];
+        assert_eq!((p.action, p.frame), (Action::Attack(id), frame));
+    }
+    Ok(())
+}
+
+#[test]
+fn disc_hwoarang_right_stance_punches_and_kicks() -> Result<()> {
+    use button::*;
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let book = &data.fighters[6];
+    let right = book.alternate.as_ref().unwrap();
+    assert_eq!((right.state, right.stand), (464, 175));
+    assert_ne!(right.stand, book.stand);
+    // PCSX2 Practice, Hwoarang vs Feng. Wait until the opening
+    // forward right kick has ended, then press each single button.
+    // Compare spacing on frame 22 of the follow-up (frame 5 of 543).
+    for (key, id, hit, damage, reaction, gap) in [
+        (1, 536, 10, 10, 0x8292, 1745),
+        (2, 538, 10, 6, 0x8292, 1532),
+        (4, 542, 16, 18, 0x8292, 1525),
+        (8, 546, 12, 15, 0x82ac, 1683),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [6, 31], data.clone(), 5);
+        for t in 0..=153 {
+            let pad = match t {
+                0..=5 => RIGHT | 8,
+                85..=90 => key,
+                _ => 0,
+            };
+            let event = f.tick(&pads(pad, 0));
+            let [a, b] = f.players;
+            assert_eq!(event == Event::Hit, t == 19 || t == 85 + hit, "button {key}, tick {t}");
+            match t {
+                79 => assert_eq!(a.motion(book), (right.stand, 5, false)),
+                85 => assert_eq!(a.action, Action::Attack(id)),
+                t if t == 86 + hit => {
+                    assert_eq!(a.last_damage, damage);
+                    assert_eq!(b.motion(f.book(1)), (reaction, 0, true));
+                }
+                107 => {
+                    if key == 4 {
+                        assert_eq!((a.action, a.frame), (Action::Attack(543), 5));
+                    }
+                    let mm = (a.pos.distance(b.pos) * 1000.).round() as i32;
+                    assert!((mm - gap).abs() <= 80, "button {key}, {mm} vs {gap} mm");
+                }
+                153 => assert_eq!(a.motion(book).0, if key == 4 { book.stand } else { right.stand }),
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn disc_hwoarang_direction_at_the_end_of_a_kick() -> Result<()> {
+    use button::*;
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    // A held back direction bypasses the stance. Back pressed after
+    // tick 28 moves away in stance. Forward loops until release.
+    for (direction, start, release, checkpoints, gap) in [
+        (LEFT, 6, 35, &[(29, 407, 29), (35, 407, 35)][..], None),
+        (LEFT, 30, 72, &[(34, 520, 1), (60, 521, 27), (61, 522, 1), (85, 523, 25)][..], Some((110, 2689))),
+        (RIGHT, 6, 79, &[(34, 518, 1), (58, 519, 25), (59, 518, 1), (85, 519, 27)][..], Some((103, 938))),
+    ] {
+        let mut f = Fight::new(Mode::Practice, [6, 31], data.clone(), 5);
+        for t in 0..=116 {
+            let pad = if t < 6 {
+                RIGHT | 8
+            } else if (start..release).contains(&t) {
+                direction
+            } else {
+                0
+            };
+            let event = f.tick(&pads(pad, 0));
+            assert_eq!(event == Event::Hit, t == 19);
+            let [a, b] = f.players;
+            for &(tick, id, frame) in checkpoints {
+                if tick == t {
+                    assert_eq!((a.action, a.frame), (Action::Attack(id), frame));
+                }
+            }
+            if let Some((tick, mm)) = gap
+                && tick == t
+            {
+                assert!((a.pos.distance(b.pos) * 1000. - mm as f32).abs() < 35.);
+            }
+        }
+        let book = f.book(0);
+        let idle = if gap.is_some() { book.alternate.as_ref().unwrap().stand } else { book.stand };
+        assert_eq!(f.players[0].motion(book).0, idle);
+    }
+    Ok(())
+}
+
+#[test]
+fn disc_hwoarang_stance_switch_on_either_controller() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    for side in 0..2 {
+        for (key, id) in [(1, 536), (2, 538), (4, 542), (8, 546), (12, 479)] {
+            let mut ids = [31; 2];
+            ids[side] = 6;
+            let mut f = Fight::new(Mode::Versus, ids, data.clone(), 0);
+            f.phase = Phase::Play;
+            for t in 0..=68 {
+                // Split the second stance switch over adjacent polls.
+                let pad = match t {
+                    0 => 12,
+                    40 if key == 12 => 4,
+                    40..=41 => key,
+                    _ => 0,
+                };
+                let input = if side == 0 { pads(pad, 0) } else { pads(0, mirror_pad(pad)) };
+                f.tick(&input);
+                let p = f.players[side];
+                let b = f.book(side);
+                match t {
+                    32 => assert_eq!(p.motion(b).0, b.alternate.as_ref().unwrap().stand),
+                    42 => assert_eq!(p.action, Action::Attack(id), "side {side} button {key}"),
+                    68 if key == 12 => assert_eq!(p.motion(b).0, b.stand),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn camera_tracks_retreat_and_does_not_overshoot_a_turn() {
+    use button::*;
+    let mut f = Fight::new(Mode::Practice, [0, 0], example(), 0);
+    f.tick(&Input::default());
+    // USA Practice at 2 m spacing. After 130 ticks walking back,
+    // hold still for 30 ticks to capture the end of the pullback.
+    for tick in 1..=160 {
+        f.tick(&pads(if tick <= 130 { LEFT } else { 0 }, 0));
+        let (distance, focus) = match tick {
+            30 => (4.212, -0.129),
+            60 => (4.520, -0.328),
+            130 => (5.375, -0.788),
+            160 => (5.509, -0.871),
+            _ => continue,
+        };
+        assert!((f.camera().0 - distance).abs() < 0.03);
+        assert!((f.framing().0.x - focus).abs() < 0.025);
+    }
+    for (dir, sign) in [(UP, 1.), (DOWN, -1.)] {
+        for held in [false, true] {
+            let mut f = Fight::new(Mode::Practice, [0, 0], example(), 0);
+            let mut yaw = 0.;
+            for tick in 1..=151 {
+                let pressed = tick <= 3 || held && (7..=81).contains(&tick);
+                f.tick(&pads(if pressed { dir } else { 0 }, 0));
+                let next = f.screen_axis().to_angle().to_degrees() * sign;
+                assert!((-0.01..1.5).contains(&(next - yaw)));
+                yaw = next;
+                if held && tick == 100 {
+                    assert!(f.camera().2 > 1.30);
+                }
+            }
+            let angle = if held { 70.2 } else { 25.1 };
+            assert!((yaw - angle).abs() < 3., "{dir}, held={held}, yaw={yaw}");
+            assert!((f.camera().2 - 1.10).abs() < 0.025);
+        }
+    }
+}
+
+#[test]
+fn disc_jump_camera_follows_the_hips_and_settles_after_landing() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let mut f = Fight::new(Mode::Practice, [10, 16], data, 5);
+    // PCSX2, Moonlit Wilderness. Align by the pose of motion 0x813f,
+    // then continue tracking after control has returned to the player.
+    for t in 0..=81 {
+        f.tick(&pads(if t < 30 { button::UP } else { 0 }, 0));
+        let (aim, eye) = match t {
+            11 => (1.167, 1.130),
+            21 => (1.423, 1.315),
+            31 => (1.517, 1.293),
+            41 => (1.303, 1.049),
+            51 => (1.185, 0.987),
+            81 => (1.143, 1.064),
+            _ => continue,
+        };
+        let (d, target, y) = f.camera();
+        assert!((target - aim).abs() < 0.01 && (y - eye).abs() < 0.012, "tick {t}, target {target}, eye {y}");
+        assert!((d.hypot(target - y) - 4.2).abs() < 0.001);
+    }
+    Ok(())
+}
+
+#[test]
+fn round_camera_settles_before_play_and_holds_through_ko() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    sdk::set_handler(move |call| match call {
+        Call::FileSize(path) => postcard::to_allocvec(&pak.size(path)?).ok(),
+        Call::FileRead { path, from, len } => pak.read_part(path, from, len).ok(),
+        _ => Some(vec![]),
+    });
+    let data = Catalog::load()?;
+    let mut view = view::View::default();
+    for (mode, arena) in [(Mode::Versus, 5), (Mode::Arcade, 0)] {
+        let mut g = Session {
+            cursor: 1,
+            picks: [Pick { id: 10, costume: 0 }, Pick { id: 16, costume: 1 }],
+            arena,
+            ..Default::default()
+        };
+        g.begin(&data, mode, false);
+        let start = view.draw(&data, &g, 4. / 3.)?;
+        if mode == Mode::Arcade {
+            assert!(start.eye[1] > 9.);
+        } else {
+            assert!((start.eye[0].abs() - 9.848).abs() < 0.01);
+        }
+        let mut last = None;
+        for phase in [Phase::Ready(20), Phase::Ready(1), Phase::Play, Phase::Result(0)] {
+            g.game.as_mut().unwrap().phase = phase;
+            let scene = view.draw(&data, &g, 4. / 3.)?;
+            let horizontal = 2. * ((scene.fov * 0.5).tan() * 4. / 3.).atan();
+            assert!((horizontal.to_degrees() - 50.).abs() < 0.01);
+            let camera = (scene.eye, scene.target);
+            if let Some(previous) = last {
+                assert_eq!(camera, previous, "{mode:?}, {phase:?}");
+            }
+            last = Some(camera);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn tracking_eases_a_sidestep_and_survives_a_replay() {
+    use glam::Vec2;
+    let mut f = close(Mode::Versus);
+    f.enable_arcade(fight::ranked::Settings::new(1));
+    f.phase = Phase::Play;
+    f.tick(&Input::default());
+    f.players[1].pos += Vec2::new(0.4, 0.3);
+    f.tick(&Input::default());
+    let direction = f.screen_axis();
+    let (mid, width) = f.framing();
+    assert!(direction.y > 0. && direction.y < f.axis().y);
+    assert!(mid.x > 0. && mid.x < 0.20 && mid.y > 0. && mid.y < 0.15);
+    assert!(width < f.players[0].pos.distance(f.players[1].pos));
+    f.players[1].hp = 0;
+    f.tick(&Input::default());
+    for _ in 0..fight::ranked::KO_TICKS {
+        f.tick(&Input::default());
+    }
+    let mut found = false;
+    while let Some(sample) = f.replay_pose() {
+        if sample.ticks == 2 {
+            assert_eq!(sample.screen_axis(), direction);
+            assert_eq!(sample.framing(), (mid, width));
+            found = true;
+        }
+        f.tick(&Input::default());
+    }
+    assert!(found);
+}
+
+#[test]
+fn bevelled_wall_keeps_the_nearest_corner_in_either_mesh_order() {
+    use glam::Vec2;
+    let diag = -std::f32::consts::FRAC_1_SQRT_2;
+    let mut walls = vec![
+        Wall { a: [2., -1.], b: [2., 1.], normal: [-1., 0.] },
+        Wall { a: [2., 1.], b: [1., 2.], normal: [diag, diag] },
+    ];
+    let corner = Vec2::new(1.72, 3. - 1.72 - 0.28 * std::f32::consts::SQRT_2);
+    for _ in 0..2 {
+        let mut f = close(Mode::Versus);
+        Rc::get_mut(&mut f.data).unwrap().arenas[0] = walls.clone();
+        f.players[0].pos = Vec2::ZERO;
+        f.players[1].pos = corner + Vec2::new(2., 1.);
+        f.space();
+        assert!(f.players[1].pos.distance(corner) < 0.0001);
+        walls.reverse();
+    }
+}
+
+fn render_story(data: &Catalog) -> Result<()> {
+    use story::Moment;
+    let mut count = 0;
+    let mut view = view::View::default();
+    for (id, route) in data.arcade.story.iter().enumerate() {
+        for (bout, stage) in route.stages.iter().enumerate() {
+            for moment in [Moment::Before, Moment::Win, Moment::Loss] {
+                let parts = &stage.performances[moment as usize];
+                if parts.is_empty() {
+                    continue;
+                }
+                let mut g = Session::default();
+                g.picks[0].id = id;
+                g.start_story(data);
+                g.bout = bout;
+                g.story_opponent();
+                g.story_scene(data, moment);
+                for part in parts {
+                    assert_eq!(g.page, Page::Dialogue(moment));
+                    assert_eq!(g.time, 0);
+                    for tick in [0, part.ticks / 2, part.ticks - 1] {
+                        g.time = tick;
+                        let scene = view.draw(data, &g, 4. / 3.)?;
+                        assert!(scene.eye.into_iter().chain(scene.target).all(f32::is_finite));
+                        assert!(scene.fov > 0. && scene.fov < std::f32::consts::PI);
+                        assert!(!ui::draw(data, &g, [640., 480.]).is_empty());
+                    }
+                    g.tick(data, &Input::default());
+                    count += 1;
+                }
+                match moment {
+                    Moment::Before => {
+                        assert_eq!(g.game.as_ref().unwrap().phase, Phase::Ready(fight::ranked::READY_TICKS))
+                    }
+                    Moment::Win if bout + 1 == script::BOUTS => assert_eq!(g.page, Page::Ending),
+                    Moment::Win => assert_eq!(g.page, Page::Versus(Mode::Arcade)),
+                    Moment::Loss => assert_eq!(g.page, Page::Continue),
+                }
+            }
+        }
+    }
+    assert_eq!(count, 133);
+    Ok(())
+}
+
+#[test]
+fn story_result_replaces_stock_victory_and_starts_each_voice_once() {
+    use fight::ranked::{Cut, KO_TICKS, REPLAY_TICKS};
+    use story::Moment;
+    let calls = Rc::new(std::cell::RefCell::new(vec![]));
+    let captured = calls.clone();
+    sdk::set_handler(move |call| {
+        if let Call::SoundFile(s) = call
+            && s.path.contains("voice_")
+        {
+            captured.borrow_mut().push((s.path.to_string(), s.voice));
+        }
+        Some(vec![])
+    });
+    let mut data = arcade_catalog();
+    data.arcade.story = (0..33).map(|_| script::Route::default()).collect();
+    let route = &mut data.arcade.story[30];
+    let asset = |file: &str| script::Asset { file: file.into() };
+    route.banks = Some(script::Banks { body: asset("body"), acting: asset("acting") });
+    let post = &mut route.stages[0].performances[Moment::Win as usize];
+    post.push(script::Performance {
+        ticks: 4,
+        speech: vec![(0, 0, asset("voice_1")), (2, 1, asset("voice_2"))],
+        ..Default::default()
+    });
+    let mut g = Session::default();
+    for _ in 0..3 {
+        g.tick(&data, &key(Key::Start));
+    }
+    let fight = g.game.as_mut().unwrap();
+    fight.phase = Phase::Result(KO_TICKS);
+    fight.wins[0] = fight.goal;
+    fight.players[1].hp = 0;
+    fight.ranked.as_mut().unwrap().cut = Cut::Replay(REPLAY_TICKS - 1);
+    g.tick(&data, &Input::default());
+    assert_eq!(g.page, Page::Dialogue(Moment::Win));
+    assert_eq!(calls.borrow().len(), 1);
+    for _ in 0..4 {
+        g.tick(&data, &Input::default());
+    }
+    assert_eq!(*calls.borrow(), vec![("assets/voice_1".to_owned(), Some(6)), ("assets/voice_2".to_owned(), Some(7))]);
+    assert_eq!((g.bout, g.page), (1, Page::Versus(Mode::Arcade)));
 }

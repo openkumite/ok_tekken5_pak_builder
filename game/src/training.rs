@@ -74,13 +74,7 @@ impl Screen {
             };
             self.letters(right, y, v, if changed { [255, 131, 12, 255] } else { [58, 255, 0, 255] }, Align::Right);
         }
-        self.tile(592., 755., 428, 0, 22, 22);
-        self.letters(652., 755., "SELECT", WHITE, Align::Left);
-        self.buttons(820., 755., true);
-        self.letters(898., 755., "OK", WHITE, Align::Left);
-        self.buttons(982., 755., false);
-        self.letters(1060., 755., "CANCEL", WHITE, Align::Left);
-        self.bar([0., 787., 1280., 173.], [0, 0, 0, 137]);
+        self.pause_footer();
         let help = match (t.cursor, t.mode) {
             (0, Cpu) => {
                 "Practice against the CPU. Adjust the difficulty with CPU Level.\nPress \u{e003}\u{e004} to select another mode."
@@ -108,7 +102,16 @@ impl Screen {
             self.prompts(line, 811. + 39. * i as f32, false, &mut cues);
         }
     }
-    fn buttons(&mut self, x: f32, y: f32, confirm: bool) {
+    pub(super) fn pause_footer(&mut self) {
+        self.tile(598., 758., 428, 0, 22, 22);
+        self.letters(646., 758., ":SELECT", WHITE, Align::Left);
+        self.buttons(842., 758., true);
+        self.letters(911., 758., ":OK", WHITE, Align::Left);
+        self.buttons(996., 758., false);
+        self.letters(1065., 758., ":CANCEL", WHITE, Align::Left);
+        self.bar([0., 787., 1280., 173.], [0, 0, 0, 137]);
+    }
+    pub(super) fn buttons(&mut self, x: f32, y: f32, confirm: bool) {
         // Cross and circle to accept, square and triangle to return.
         for (i, u) in if confirm { [328, 345] } else { [452, 361] }.into_iter().enumerate() {
             let v = if u == 452 { 39 } else { 23 };
@@ -120,7 +123,7 @@ impl Screen {
             );
         }
     }
-    fn tile(&mut self, x: f32, y: f32, u: u16, v: u16, w: u16, h: u16) {
+    pub(super) fn tile(&mut self, x: f32, y: f32, u: u16, v: u16, w: u16, h: u16) {
         self.image(
             FONT,
             [x, y - 22., 46., 47.],
@@ -130,7 +133,7 @@ impl Screen {
     }
     // The notation is a line of text from the disc. It distinguishes
     // taps from held directions, and includes the setup for each move.
-    fn prompts(&mut self, text: &str, y: f32, right: bool, cues: &mut usize) {
+    pub(super) fn prompts(&mut self, text: &str, y: f32, right: bool, cues: &mut usize) {
         let line = text.chars().map(Prompt::new);
         let width: f32 = line.clone().map(|p| p.width()).sum();
         let available = if right { 868. } else { 1180. };
@@ -194,11 +197,39 @@ impl Screen {
         self.command_row(current, y, h, false, &mut cues);
     }
     pub(super) fn commands(&mut self, f: &Fight, row: usize) {
+        self.bar([0., 0., 1280., 960.], [0, 0, 0, 64]);
+        self.pic(LIST, [10., -13., 448., 103.]);
+        self.bar([0., 877., 1280., 52.], [0, 0, 0, 161]);
+        if f.mode != Mode::Practice {
+            self.body(882., 904., 30., Align::Right, WHITE, "When character is facing right.");
+            self.buttons(902., 904., false);
+            self.letters(982., 904., "CANCEL", WHITE, Align::Left);
+        }
+        if f.two_pads() {
+            for (side, &selected) in f.selected.iter().enumerate() {
+                let cmds = &f.book(side).commands;
+                let y = side as f32 * 384.;
+                self.image(STRIP + 7 + side as u32, [0., 77. + y, 300., 408.], FULL, [255, 255, 255, 174]);
+                self.pic(front::face(f.players[side].fighter), [92., 164. + y, 112., 120.]);
+                if cmds.is_empty() {
+                    continue;
+                }
+                self.body(154., 358. + y, 30., Align::Center, WHITE, &format!("{} / {}", selected + 1, cmds.len()));
+                let start = selected.saturating_sub(2).min(cmds.len().saturating_sub(3));
+                let mut cues = usize::MAX;
+                for (j, c) in cmds.iter().skip(start).take(3).enumerate() {
+                    let top = y + 86. + j as f32 * 128.;
+                    let plate = if start + j == selected { 4 + side as u32 } else { 1 };
+                    self.image(STRIP + plate, [282., top - 10., 982., 148.], FULL, [255, 255, 255, 174]);
+                    self.body(356., top + 22., 31., Align::Left, WHITE, &c.name);
+                    self.prompts(&c.notation, top + 61., true, &mut cues);
+                }
+            }
+            return;
+        }
         let side = f.list_side();
         let b = f.book(side);
         let cmds = &b.commands;
-        self.bar([0., 0., 1280., 960.], [0, 0, 0, 64]);
-        self.pic(LIST, [10., -13., 448., 103.]);
         self.bar([0., 88., 278., 380.], [0, 0, 0, 130]);
         self.image(STRIP + 7, [0., 77., 300., 408.], [0., 0., 1., 1.], [255, 255, 255, 132]);
         self.pic(front::face(f.players[side].fighter), [92., 164., 112., 120.]);
@@ -215,7 +246,6 @@ impl Screen {
             }
         }
         let c = &cmds[f.command_id(row)];
-        self.bar([0., 877., 1280., 52.], [0, 0, 0, 161]);
         if side == 1 {
             self.body(46., 904., 30., Align::Left, WHITE, "Select moves CPU will use.");
             self.buttons(455., 904., true);
@@ -230,6 +260,9 @@ impl Screen {
             self.letters(1002., 904., "EXIT", WHITE, Align::Left);
             return;
         }
+        if f.mode != Mode::Practice {
+            return;
+        }
         self.buttons(350., 904., true);
         self.letters(430., 904., "PLAY DEMO", WHITE, Align::Left);
         self.buttons(690., 904., false);
@@ -241,7 +274,7 @@ impl Screen {
     }
     pub(super) fn stats(&mut self, f: &Fight) {
         let t = f.training;
-        let [p, q] = f.players;
+        let p = f.players[0];
         let orange = [255, 131, 12, 255];
         if t.stats != 0 {
             self.body(64., 199., 34., Align::Left, orange, "DAMAGE");
@@ -274,9 +307,7 @@ impl Screen {
                     7 => 3,
                     _ => 1,
                 };
-                let scale = 320. * (3.75 / (1.77 + p.pos.distance(q.pos))).min(1.);
-                let x = 640. + (h.point - (p.pos + q.pos) * 0.5).dot(f.screen_axis()) * scale;
-                let y = 480. - (h.height - 1.12) * scale;
+                let (x, y) = f.marker(h);
                 let opacity = (54 - h.age).saturating_mul(13);
                 let tint = [255, 255, 255, opacity];
                 let uv = [0., 0., 1., 1.];
