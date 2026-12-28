@@ -2,7 +2,7 @@
 use super::*;
 use crate::{
     book::Command,
-    fight::{Fight, Training},
+    fight::{Fight, PracticeMode::*, Training},
     moves,
 };
 const ITEMS: [&str; 10] = [
@@ -22,10 +22,10 @@ const HELP: [&str; 10] = [
     "Resume training.",
     "Browse the fighter's moves. Press J or K to play recorded inputs.",
     "Set the behavior of the training dummy in Freestyle.",
-    "Have the standing dummy try a jab after taking a hit.",
-    "Show the most recent inputs.",
-    "Show damage or additional attack information.",
-    "Display distance and animation frame.",
+    "Choose normal or counter damage on the first hit.",
+    "Record and replay your inputs. Hold H and press K to start or stop recording.\nTap H to play.",
+    "Choose the health meters, numerical damage totals or no attack data.",
+    "Use color to show the freeze period on impact.",
     "Choose both characters again.",
     "End practice and return to Mode Select.",
 ];
@@ -33,20 +33,46 @@ impl Screen {
     pub(super) fn training(&mut self, f: &Fight) {
         let t = f.training;
         self.bar([0., 0., 1280., 960.], [0, 0, 0, 58]);
-        self.pic(TRAIN + [4, 3, 5][t.mode], [12., -13., 352., 103.]);
+        let (title, width) = match t.mode {
+            Freestyle => (4, 352.),
+            Cpu => (5, 512.),
+            Defensive => (3, 564.),
+        };
+        self.pic(TRAIN + title, [12., -13., width, 103.]);
         let flag = |b| if b { "ON" } else { "OFF" };
         for (i, &text) in ITEMS.iter().enumerate() {
-            self.row(i, i == t.cursor, text);
-            let v = match i {
-                0 if t.mode != 0 => Training::MODES[t.mode],
-                3 => Training::DUMMIES[t.dummy],
-                4 => flag(t.respond),
-                5 => flag(t.inputs),
-                6 => ["OFF", "TYPE 1", "TYPE 2"][t.stats],
-                7 => flag(t.analysis),
+            let name = match (i, t.mode) {
+                (3, Cpu) => "CPU LEVEL",
+                (3, Defensive) => "INTERVAL",
+                _ if !t.enabled(i) => "",
+                _ => text,
+            };
+            self.row(i, i == t.cursor, name);
+            if !t.enabled(i) {
+                continue;
+            }
+            let y = 102. + i as f32 * 55.7;
+            let mut right = 1228.;
+            let (v, changed) = match i {
+                3 if t.mode == Cpu => (crate::DIFFICULTIES[f.difficulty as usize], f.difficulty != 1),
+                3 if t.mode == Defensive => (Training::INTERVALS[t.interval], t.interval != 0),
+                3 => {
+                    if t.dummy >= 6 {
+                        self.tile(1185., y, if t.dummy == 6 { 486 } else { 37 }, 22, 19, 20);
+                        right -= 44.;
+                    }
+                    (Training::DUMMIES[t.dummy], t.dummy != 0)
+                }
+                4 => (flag(t.counter), t.counter),
+                5 => (flag(t.capture), t.capture),
+                6 => (["OFF", "TYPE 1", "TYPE 2"][t.stats], t.stats != 1),
+                7 => (flag(t.analysis), t.analysis),
+                8 | 9 if i == t.cursor && t.confirm.is_some() => {
+                    (if t.confirm == Some(true) { "YES" } else { "NO" }, true)
+                }
                 _ => continue,
             };
-            self.letters(1228., 102. + i as f32 * 55.7, v, [58, 255, 0, 255], Align::Right);
+            self.letters(right, y, v, if changed { [255, 131, 12, 255] } else { [58, 255, 0, 255] }, Align::Right);
         }
         self.tile(592., 755., 428, 0, 22, 22);
         self.letters(652., 755., "SELECT", WHITE, Align::Left);
@@ -55,7 +81,29 @@ impl Screen {
         self.buttons(982., 755., false);
         self.letters(1060., 755., "CANCEL", WHITE, Align::Left);
         self.bar([0., 787., 1280., 173.], [0, 0, 0, 137]);
-        for (i, line) in HELP[t.cursor].lines().enumerate() {
+        let help = match (t.cursor, t.mode) {
+            (0, Cpu) => {
+                "Practice against the CPU. Adjust the difficulty with CPU Level.\nPress Left or Right to select another mode."
+            }
+            (0, Defensive) => {
+                "Practice defense against moves from the opponent's Command List.\nPress Left or Right to select another mode."
+            }
+            (2, Defensive) => "Select the moves the CPU will use.\nTap H during practice to start or stop the drill.",
+            (3, Defensive) => "Change the time between the opponent's attacks.",
+            (3, Cpu) => "Choose the difficulty of the CPU opponent.",
+            (3, Freestyle) => [
+                "Stand without guarding.",
+                "Guard while standing.",
+                "Crouch without guarding.",
+                "Guard while crouching.",
+                "Guard against high, middle and low attacks.",
+                "Use standard auto guard.",
+                "Roll toward the foreground after a knockdown.",
+                "Roll toward the background after a knockdown.",
+            ][t.dummy],
+            _ => HELP[t.cursor],
+        };
+        for (i, line) in help.lines().enumerate() {
             self.body(45., 811. + 39. * i as f32, 30., Align::Left, WHITE, line);
         }
     }
@@ -117,18 +165,21 @@ impl Screen {
         }
     }
     pub(super) fn commands(&mut self, f: &Fight, row: usize) {
-        let b = f.book(0);
+        let side = f.list_side();
+        let b = f.book(side);
         let cmds = &b.commands;
         self.bar([0., 0., 1280., 960.], [0, 0, 0, 64]);
         self.pic(LIST, [10., -13., 448., 103.]);
         self.bar([0., 88., 278., 380.], [0, 0, 0, 130]);
         self.image(STRIP + 7, [0., 77., 300., 408.], [0., 0., 1., 1.], [255, 255, 255, 132]);
-        self.pic(front::face(f.players[0].fighter), [92., 164., 112., 120.]);
-        self.body(154., 358., 30., Align::Center, WHITE, &format!("{} / {}", row + 1, cmds.len()));
-        let start = (row / 6) * 6;
-        for (j, c) in cmds.iter().skip(start).take(6).enumerate() {
+        self.pic(front::face(f.players[side].fighter), [92., 164., 112., 120.]);
+        self.body(154., 358., 30., Align::Center, WHITE, &format!("{} / {}", row + 1, f.list_len()));
+        let start = row.saturating_sub(4).min(f.list_len().saturating_sub(6));
+        for (j, visible) in (start..f.list_len()).take(6).enumerate() {
+            let id = f.command_id(visible);
+            let c = &cmds[id];
             let y = 86. + j as f32 * 128.;
-            let selected = row == start + j;
+            let selected = row == visible;
             let color = if selected { [170, 15, 14, 141] } else { [0, 0, 0, 143] };
             let rim = if selected { [244, 95, 95, 140] } else { [138, 138, 138, 75] };
             self.bar([296., y, 953., 127.], color);
@@ -137,14 +188,31 @@ impl Screen {
             }
             self.body(354., y + 24., 31., Align::Left, WHITE, &c.name);
             self.icons(c, y + 63.);
+            if side == 1 && !f.drill.choices.contains(&id) {
+                self.bar([300., y + 3., 945., 121.], [0, 0, 0, 96]);
+            }
         }
-        let c = &cmds[row];
+        let c = &cmds[f.command_id(row)];
         self.bar([0., 877., 1280., 52.], [0, 0, 0, 161]);
+        if side == 1 {
+            self.body(46., 904., 30., Align::Left, WHITE, "Select moves CPU will use.");
+            self.buttons(455., 904., true);
+            let verb = if f.drill.choices.contains(&f.command_id(row)) { "DELETE" } else { "SELECT" };
+            self.letters(535., 904., verb, WHITE, Align::Left);
+            if f.drill.choices.is_empty() {
+                return;
+            }
+            self.buttons(790., 904., false);
+            self.letters(870., 904., "SET", WHITE, Align::Left);
+            self.body(974., 904., 29., Align::Center, WHITE, "&");
+            self.letters(1002., 904., "EXIT", WHITE, Align::Left);
+            return;
+        }
         self.buttons(350., 904., true);
         self.letters(430., 904., "PLAY DEMO", WHITE, Align::Left);
         self.buttons(690., 904., false);
         self.letters(770., 904., "CANCEL", WHITE, Align::Left);
-        if f.training.inputs {
+        if f.training.capture && f.training.mode == Freestyle {
             self.body(150., 478., 19., Align::Center, WHITE, moves::status(b, c));
             self.body(150., 436., 20., Align::Center, GOLD, &moves::notation(c));
         }
@@ -171,7 +239,7 @@ impl Screen {
                 self.body(90., 506., 36., Align::Left, orange, &format!("{}  DAMAGE", p.damage));
             }
             if p.counter {
-                self.body(98., 552., 29., Align::Left, GOLD, "COUNTER HIT");
+                self.body(64., 261., 33., Align::Left, [255, 19, 13, 255], "COUNTER");
             }
             for &(h, level) in f.marks.iter().flatten() {
                 let tex = match level {
@@ -190,21 +258,27 @@ impl Screen {
             }
         }
         if t.stats == 2 {
-            self.body(64., 248., 25., Align::Left, WHITE, &format!("TOTAL   {}   /   LIFE   {}", p.damage, q.hp));
+            for (i, amount) in f.totals.iter().enumerate() {
+                let x = 45. + i as f32 * 640.;
+                self.body(x, 83., 33., Align::Left, WHITE, "TOTAL DAMAGE");
+                self.body(x + 265., 83., 31., Align::Left, WHITE, ":");
+                self.body(x + 429., 83., 35., Align::Right, WHITE, &amount.to_string());
+            }
         }
-        if t.inputs {
-            let inputs: Vec<_> = f.history.iter().copied().filter(|&x| x != 0).map(moves::describe).collect();
-            self.body(54., 875., 26., Align::Left, WHITE, &inputs.join("    "));
-        }
-        if t.analysis {
-            self.body(
-                64.,
-                303.,
-                24.,
-                Align::Left,
-                WHITE,
-                &format!("DISTANCE   {:.2}      FRAME   {}", p.pos.distance(q.pos), p.frame),
-            );
+        if t.mode == Freestyle && t.capture {
+            self.letters(1234., 818., "COMMAND CAPTURE", WHITE, Align::Right);
+            let (hint, color) = if f.drill.recording {
+                ("Recording    Stop   H + K", [255, 45, 30, 255])
+            } else if f.drill.playing.is_some() {
+                ("Playing    Stop   H", WHITE)
+            } else if f.drill.tape.is_empty() {
+                ("Record   H + K", WHITE)
+            } else {
+                ("Play   H      Record   H + K", WHITE)
+            };
+            self.body(1234., 862., 30., Align::Right, color, hint);
+        } else if t.mode == Defensive && !f.drill.choices.is_empty() {
+            self.body(1234., 876., 31., Align::Right, WHITE, if f.drill.running { "Stop   H" } else { "Play   H" });
         }
     }
 }

@@ -33,6 +33,7 @@ const LADDER: usize = 8;
 const COLUMNS: usize = 11;
 const DIFFICULTIES: [&str; 5] = ["EASY", "MEDIUM", "HARD", "VERY HARD", "ULTRA HARD"];
 const VS_TICKS: u32 = 105;
+const LEVEL_SAVE: &str = "difficulty";
 const FIRST_STAGE: usize = 9; // Acid Rain
 fn grid_index(id: usize) -> usize {
     GRID.iter().position(|&i| i == id).unwrap_or(15)
@@ -120,8 +121,8 @@ impl Catalog {
             data.combat_index.as_ref().is_some_and(|c| c.version == book::VERSION),
             "Rebuild the pak from the disc for the new combat data"
         );
-        let bytes =
-            sdk::file("assets/t5/combat.t5").context("Rebuild the pak with the v0.4 builder for disc fight data")?;
+        let bytes = sdk::file("assets/t5/combat.t5")
+            .context("Rebuild the pak with builder v0.4 or later for disc fight data")?;
         let combat: book::Combat = postcard::from_bytes(&bytes)?;
         ensure!(
             data.roster.len() == 33 && combat.fighters.len() == 33 && combat.arenas.len() == 18,
@@ -163,6 +164,7 @@ struct Session {
     page: Page,
     cursor: usize,
     difficulty: usize,
+    pending_level: usize,
     elapsed: u32,
     remaining: u8,
     team: [usize; 2],
@@ -191,6 +193,7 @@ impl Default for Session {
             page: Page::Menu,
             cursor: 0,
             difficulty: 1,
+            pending_level: 1,
             elapsed: 0,
             remaining: fight::LIFE,
             team: [0; 2],
@@ -381,19 +384,19 @@ impl Session {
             };
             if limit > 0 && self.time >= limit * 60 {
                 self.time = 0;
-                self.press(data, Key::Start);
+                self.press(data, Key::Start, false);
             } else if let Page::Versus(mode) = self.page
                 && self.time >= VS_TICKS
             {
                 self.begin(data, mode, true);
             } else if let Some(&(_, key)) = input.keys.first() {
                 cue(34, usize::from(key == Key::Start), 0.25);
-                self.press(data, key);
+                self.press(data, key, input.pads[0] & button::TAG != 0);
             }
         }
         self.music(data);
     }
-    fn press(&mut self, data: &Catalog, key: Key) {
+    fn press(&mut self, data: &Catalog, key: Key, select: bool) {
         let delta = if matches!(key, Key::Up | Key::Left | Key::Button(0)) { -1 } else { 1 };
         let confirm = matches!(key, Key::Start | Key::Button(_));
         match self.page {
@@ -404,9 +407,17 @@ impl Session {
             },
             Page::Options => match key {
                 Key::Up | Key::Down | Key::Left | Key::Right => {
-                    self.difficulty = cycle(self.difficulty, delta, DIFFICULTIES.len())
+                    self.pending_level = cycle(self.pending_level, delta, DIFFICULTIES.len())
                 }
-                Key::Back | Key::Start | Key::Button(_) => self.go(Page::Menu),
+                Key::Back | Key::Button(0 | 1) => {
+                    self.pending_level = self.difficulty;
+                    self.go(Page::Menu);
+                }
+                Key::Start | Key::Button(_) => {
+                    self.difficulty = self.pending_level;
+                    sdk::save(LEVEL_SAVE, &[self.difficulty as u8]);
+                    self.go(Page::Menu);
+                }
             },
             Page::Menu => match key {
                 Key::Up | Key::Down => {
@@ -415,7 +426,7 @@ impl Session {
                 }
                 Key::Left | Key::Right if self.cursor == 3 => self.solo = !self.solo,
                 Key::Back => self.go(Page::Title),
-                Key::Button(2 | 3) if self.cursor == 0 => {
+                Key::Button(2 | 3) if self.cursor == 0 && select => {
                     self.bout = 0;
                     self.arena = 0;
                     self.picks = Session::default().picks;
@@ -542,7 +553,15 @@ impl Player {
         let data = Catalog::load()?;
         view::portraits(&data)?;
         let mut session = Session::default();
-        session.go(Page::Menu);
+        if let Some([level]) = sdk::saved(LEVEL_SAVE).as_deref()
+            && usize::from(*level) < DIFFICULTIES.len()
+        {
+            session.difficulty = usize::from(*level);
+            session.pending_level = session.difficulty;
+            session.go(Page::Menu);
+        } else {
+            session.go(Page::Options);
+        }
         session.music(&data);
         Ok(Self { data, session, view: Default::default() })
     }

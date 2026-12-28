@@ -118,8 +118,8 @@ impl Screen {
     }
     pub(super) fn background(&mut self, t: u32) {
         self.pic(ARENA + 13, [0., -36., 1280., 1019.]);
-        self.bar([0., 0., 1280., 960.], [12, 24, 48, 12]);
-        self.image(ARENA + 12, [287., 581., 705., 120.], [0., 0., 1., 1.], [160, 197, 255, 192]);
+        self.bar([0., 0., 1280., 960.], [12, 24, 48, 22]);
+        self.image(ARENA + 12, [287., 581., 705., 120.], [0., 0., 1., 1.], [192, 209, 255, 202]);
         let a = t as f32 * 0.026;
         for i in 0..2 {
             let sign = if i == 0 { 1. } else { -1. };
@@ -133,7 +133,10 @@ impl Screen {
             let end = 640. - sign * 460. * (a + 0.8).sin();
             let corners =
                 vec![self.xy(x - 8., 0.), self.xy(x + 8., 0.), self.xy(end + 1., 766.), self.xy(end - 1., 766.)];
-            self.out.push(Draw::Polygon { corners, color: [58, 209, 255, 64] });
+            let halo =
+                vec![self.xy(x - 45., 0.), self.xy(x + 45., 0.), self.xy(end + 3., 766.), self.xy(end - 3., 766.)];
+            self.out.push(Draw::Polygon { corners: halo, color: [38, 179, 248, 28] });
+            self.out.push(Draw::Polygon { corners, color: [97, 219, 255, 108] });
             self.image(ARENA + 5, [x - 194., 0., 388., 495.], [0., 0., 1., 1.], [255, 255, 255, 144]);
             self.image(
                 ARENA + 7 + i,
@@ -159,7 +162,7 @@ impl Screen {
         } else {
             self.pic(MODE + 3, [12., -13., 400., 102.]);
         }
-        let (rows, cursor): (&[&str], _) = if options { (&DIFFICULTIES, g.difficulty) } else { (&MENU, g.cursor) };
+        let (rows, cursor): (&[&str], _) = if options { (&DIFFICULTIES, g.pending_level) } else { (&MENU, g.cursor) };
         for (i, text) in rows.iter().enumerate() {
             self.row(i, i == cursor, text);
         }
@@ -202,22 +205,33 @@ impl Screen {
         self.background(g.time);
         for (i, &p) in g.picks.iter().enumerate().take(side + 1) {
             let x = if i == 0 { 320. } else { 960. };
-            let w = if versus { 1140. } else { 1024. };
-            let shift = if i == 0 { 122. } else { -126. };
+            let w = if versus { 1140. } else { 1012. };
+            let shift = if i == 0 { 112. } else { -122. };
             let uv = if i == 0 { [0., 0., 1., 1.] } else { [1., 0., -1., 1.] };
             if data.model(p).portrait.is_some() {
-                self.image(p.id as u32, [x + shift - w / 2., if versus { -68. } else { -38. }, w, w * 1.06], uv, WHITE);
+                self.image(
+                    p.id as u32,
+                    [x + shift - w / 2., if versus { -68. } else { -38. }, w, w * 1.06],
+                    uv,
+                    [238, 238, 238, 255],
+                );
             } else {
                 self.pic(face(p.id), [x - 184., 72., 368., 394.]);
             }
             let (id, width) = NAMES[p.id];
             let w = f32::from(width) * 2.;
-            self.pic(SELECT + id, [x - w / 2., if versus { 821. } else { 400. }, w, 69.]);
+            if !versus || g.time >= 24 {
+                self.pic(SELECT + id, [x - w / 2., if versus { 821. } else { 400. }, w, 69.]);
+            }
         }
         if versus {
             let t = g.time as f32 / VS_TICKS as f32;
             let scale = 1. + (1. - (t * 5.).min(1.)).powi(3);
             self.pic(VS, [640. - 256. * scale, 480. - 162. * scale, 512. * scale, 324. * scale]);
+            let flash = (1. - (t - 0.14).abs() / 0.12).clamp(0., 1.);
+            if flash > 0. {
+                self.bar([0., 0., 1280., 960.], [255, 255, 255, (235. * flash) as u8]);
+            }
             let mode = match g.cursor {
                 0 => 71,
                 1 => 63,
@@ -230,9 +244,6 @@ impl Screen {
                 self.pic(BADGE + mode, [456., 61., 368., 103.]);
             } else {
                 self.pic(if g.cursor == 4 { TEAM } else { VERSUS }, [461., 61., 358., 103.]);
-            }
-            if t < 0.11 {
-                self.bar([0., 0., 1280., 960.], [255, 255, 255, (232. * (1. - t / 0.11)) as u8]);
             }
             return;
         }

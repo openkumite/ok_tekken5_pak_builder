@@ -7,6 +7,11 @@ use glam::Vec2;
 use kumite_sdk::{Input, Key, button::*};
 use std::rc::Rc;
 
+#[path = "practice.rs"]
+mod practice;
+use practice::Drill;
+pub use practice::{PracticeMode, Training};
+
 pub const CLOCK: u16 = 60 * 60;
 pub const LIFE: u8 = 140;
 const READY: u16 = 114;
@@ -27,6 +32,9 @@ pub enum Action {
     Step(bool),
     Dash(bool),
     Side(bool),
+    Jump(i8),
+    CrouchWalk,
+    Roll(bool),
     Block(bool),
     Attack(u16),
     Grab(usize),
@@ -38,7 +46,7 @@ pub enum Action {
 }
 impl Action {
     fn low(self) -> bool {
-        matches!(self, Self::Block(true) | Self::Guard(_, _, true))
+        matches!(self, Self::Block(true) | Self::CrouchWalk | Self::Guard(_, _, true))
     }
     fn vulnerable(self) -> bool {
         matches!(self, Self::Stun(_, _, false))
@@ -67,6 +75,7 @@ pub struct Player {
     push: [i16; 8],
     slide: (u16, i16),
     tap: (u16, u8),
+    vertical_tap: Option<u16>,
     steps: moves::Footwork,
 }
 impl Player {
@@ -93,6 +102,7 @@ impl Player {
             push: [0; 8],
             slide: (0, 0),
             tap: (0, 0),
+            vertical_tap: None,
             steps: moves::Footwork::default(),
         }
     }
@@ -108,6 +118,10 @@ impl Player {
                     0x802e
                 }
             }
+            Action::Jump(_) => 0x813f,
+            Action::CrouchWalk => 0x8034,
+            Action::Roll(true) => 0x8165,
+            Action::Roll(false) => 0x8167,
             Action::Block(true) => b.crouch,
             Action::Attack(a) => b.strikes[&a].motion,
             Action::Grab(k) => b.throws[k].grab,
@@ -117,6 +131,9 @@ impl Player {
             Action::Win => b.win,
         }
     }
+    fn airborne(&self) -> bool {
+        matches!(self.action, Action::Jump(_)) && (8..=36).contains(&self.frame)
+    }
     fn set(&mut self, a: Action) {
         if self.action != a {
             self.frame = 0;
@@ -124,6 +141,7 @@ impl Player {
         }
     }
     fn begin(&mut self, to: u16, axis: Vec2, opener: bool) {
+        self.vertical_tap = None;
         self.opener = opener;
         self.frame = 0;
         self.steps = moves::Footwork::default();
@@ -166,7 +184,40 @@ impl Player {
         self.decay();
         self.tap.1 = self.tap.1.saturating_sub(1);
         self.frame = self.frame.wrapping_add(1);
+        let vertical = self.vertical_tap.take();
+        let dir = moves::direction(pad, side);
+        let guarding = pad & (TARGET | SHOULDERS[3]) != 0;
+        if let Some(tap) = vertical
+            && !guarding
+            && self.buffer.is_none()
+            && self.frame <= 5
+        {
+            if dir == 32 {
+                self.set(Action::Side((tap == 256) ^ (side != 0)));
+                return;
+            } else if dir == tap {
+                self.vertical_tap = Some(tap);
+            }
+        }
         match self.action {
+            Action::Jump(travel) => {
+                // During takeoff a late face button can still select a jumping attack.
+                if self.frame < 46 && (self.frame > 8 || self.buffer.is_none()) {
+                    if self.airborne() {
+                        self.pos += axis * (f32::from(travel) * 0.041);
+                    }
+                    return;
+                }
+                self.set(Action::Idle);
+            }
+            Action::Roll(left) => {
+                if self.frame < 20 {
+                    self.pos += axis.perp() * if left { -0.047 } else { 0.047 };
+                } else {
+                    self.set(Action::Rise);
+                }
+                return;
+            }
             Action::Stun(slot, duration, _) | Action::Guard(slot, duration, _) => {
                 if self.frame <= duration {
                     let frame = usize::from(self.frame);
@@ -269,7 +320,6 @@ impl Player {
                 return;
             }
         }
-        let dir = moves::direction(pad, side);
         self.steps.step(book, dir, press & (LEFT | RIGHT) != 0);
         if press & (LEFT | RIGHT) != 0 && matches!(dir, 16 | 64) {
             if self.tap.0 == dir && self.tap.1 != 0 {
@@ -287,23 +337,38 @@ impl Player {
             return;
         }
         if let Action::Side(left) = self.action
-            && self.frame < 15
-            && pad & (LEFT | RIGHT) == 0
+            && self.frame <= 20
+            && dir == 32
+            && !guarding
         {
-            self.pos += axis.perp() * if left { -0.056 } else { 0.056 };
+            // Approximate the travel of common clips 2c/2e in 5-frame segments.
+            let speed = [0.091, 0.073, 0.021, 0.005][usize::from((self.frame - 1) / 5)];
+            self.pos += axis.perp() * if left { -speed } else { speed };
             return;
         }
-        if pad & (TARGET | SHOULDERS[3]) != 0 || dir == 2 {
+        if guarding || dir == 2 {
             self.set(Action::Block(dir & 14 != 0));
-        } else if dir == 256 || (dir == 4 && press & DOWN != 0) {
-            self.set(Action::Side((dir == 256) ^ (side != 0)));
-            self.frame = 0;
-        } else if dir & 14 != 0 {
+        } else if dir >= 128 {
+            self.set(Action::Jump(match dir {
+                128 => -1,
+                512 => 1,
+                _ => 0,
+            }));
+            if dir == 256 && press & UP != 0 {
+                self.vertical_tap = Some(dir);
+            }
+        } else if dir == 8 {
+            self.set(Action::CrouchWalk);
+            self.pos += axis * 0.0145;
+        } else if dir == 4 {
             self.set(Action::Block(true));
+            if self.frame == 0 && press & DOWN != 0 {
+                self.vertical_tap = Some(dir);
+            }
         } else if dir == 32 {
             self.set(Action::Idle);
         } else {
-            let f = dir & (64 | 512) != 0;
+            let f = dir == 64;
             self.set(Action::Step(f));
             self.pos += axis * if f { 0.024 } else { -0.016 };
         }
@@ -327,6 +392,7 @@ impl Player {
         self.steps = moves::Footwork::default();
         self.action = if blocked { Action::Guard(slot, frames, low) } else { Action::Stun(slot, frames, fall) };
         self.locked = axis;
+        self.vertical_tap = None;
         self.push = r.push;
         self.slide = r.slide;
         self.frame = 0;
@@ -361,39 +427,10 @@ pub struct Pair {
     origin: Vec2,
     frame: u16,
 }
-#[derive(Clone, Copy)]
-pub struct Training {
-    pub cursor: usize,
-    pub mode: usize,
-    pub dummy: usize,
-    pub respond: bool,
-    pub inputs: bool,
-    pub stats: usize,
-    pub analysis: bool,
-}
-impl Default for Training {
-    fn default() -> Self {
-        Self { cursor: 0, mode: 0, dummy: 0, respond: false, inputs: false, stats: 1, analysis: false }
-    }
-}
-impl Training {
-    pub const MODES: [&str; 3] = ["FREESTYLE", "DEFENSIVE TRAINING", "VS CPU TRAINING"];
-    pub const DUMMIES: [&str; 5] = ["STAND", "GUARD ALL", "CROUCH", "LOW GUARD", "CPU"];
-    pub fn adjust(&mut self, delta: isize) {
-        match self.cursor {
-            0 => self.mode = crate::cycle(self.mode, delta, 3),
-            3 => self.dummy = crate::cycle(self.dummy, delta, Self::DUMMIES.len()),
-            4 => self.respond = !self.respond,
-            5 => self.inputs = !self.inputs,
-            6 => self.stats = crate::cycle(self.stats, delta, 3),
-            7 => self.analysis = !self.analysis,
-            _ => {}
-        }
-    }
-}
 pub struct Fight {
     pub training: Training,
-    pub history: [u16; 12],
+    pub drill: Drill,
+    pub totals: [u32; 2],
     pub difficulty: u8,
     pub goal: u8,
     pub pair: Option<Pair>,
@@ -417,7 +454,7 @@ pub struct Fight {
     pub data: Rc<Combat>,
     pub arena: usize,
     pub list: Option<usize>,
-    selected: usize,
+    selected: [usize; 2],
     pub playback: Option<(usize, usize, u8)>,
     // Park the paused session while the recording runs in isolation.
     saved: Option<Box<Fight>>,
@@ -465,7 +502,8 @@ impl Fight {
             difficulty: 1,
             goal: 2,
             training: Training::default(),
-            history: [0; 12],
+            drill: if mode == Mode::Practice { Drill::new(&data.fighters[ids[1]].commands) } else { Drill::default() },
+            totals: [0; 2],
             phase: if mode == Mode::Practice { Phase::Play } else { Phase::Ready(READY) },
             wins: [0; 2],
             time: CLOCK,
@@ -483,7 +521,7 @@ impl Fight {
             data,
             arena,
             list: None,
-            selected: 0,
+            selected: [0; 2],
             playback: None,
             saved: None,
             finish_delay: 0,
@@ -603,7 +641,8 @@ impl Fight {
             if a.connected
                 || m.first == 0
                 || !(m.first..=m.last).contains(&a.frame)
-                || matches!(b.action, Action::Stun(_, _, true))
+                || matches!(b.action, Action::Stun(_, _, true) | Action::Roll(_))
+                || (m.level == 1 && b.airborne())
                 || b.action == Action::Rise && b.frame < 12
             {
                 continue;
@@ -615,12 +654,22 @@ impl Fight {
                 continue;
             }
             let blocked = match b.action {
-                Action::Idle if self.mode != Mode::Practice || j == 0 => !low,
+                Action::Idle => {
+                    !low && (self.mode != Mode::Practice
+                        || j == 0
+                        || self.training.mode == PracticeMode::Cpu
+                        || (self.training.mode == PracticeMode::Freestyle && self.training.dummy == 5))
+                }
                 Action::Block(crouch) | Action::Guard(_, _, crouch) => crouch == low || m.level == 4,
                 Action::Step(false) => !low,
                 _ => false,
             };
-            let counter = matches!(b.action, Action::Attack(_)) && !b.connected;
+            let blocked = self.dummy_guard(j, b.action).unwrap_or(blocked);
+            let counter = (matches!(b.action, Action::Attack(_)) && !b.connected)
+                || (self.mode == Mode::Practice
+                    && self.training.mode != PracticeMode::Cpu
+                    && self.training.counter
+                    && !b.action.vulnerable());
             let r = if blocked {
                 m.guard
             } else if counter && m.counter.motion != 0 {
@@ -649,11 +698,13 @@ impl Fight {
             }
             let damage = if counter { m.damage.saturating_add(m.damage / 5) } else { m.damage };
             let target = &mut self.players[j];
+            self.totals[j] = self.totals[j].saturating_add(u32::from(damage));
             target.hp = target.hp.saturating_sub(damage).max(u8::from(self.mode == Mode::Practice));
             let attacker = &mut self.players[i];
             if !b.action.vulnerable() {
                 attacker.combo = 0;
                 attacker.damage = 0;
+                attacker.counter = false;
             }
             attacker.combo = attacker.combo.saturating_add(1);
             attacker.damage = attacker.damage.saturating_add(u16::from(damage));
@@ -663,7 +714,7 @@ impl Fight {
                 self.marks[3] = Some((impact, m.level));
             }
             attacker.chain = 66;
-            attacker.counter = counter;
+            attacker.counter |= counter;
             sound = Event::Hit;
         }
         sound
@@ -680,9 +731,11 @@ impl Fight {
                 || delta.length() > 1.37
                 || delta.dot(a.locked) <= 0.
                 || delta.perp_dot(a.locked).abs() > 0.45
+                || b.airborne()
+                || b.action.low()
                 || matches!(
                     b.action,
-                    Action::Block(true) | Action::Rise | Action::Stun(..) | Action::Guard(..) | Action::Side(_)
+                    Action::Roll(_) | Action::Rise | Action::Stun(..) | Action::Guard(..) | Action::Side(_)
                 )
             {
                 continue;
@@ -697,6 +750,7 @@ impl Fight {
                 p.pending = None;
                 p.combo = 0;
                 p.counter = false;
+                p.vertical_tap = None;
                 p.action = Action::Idle;
                 p.frame = 0;
             }
@@ -759,6 +813,7 @@ impl Fight {
                 continue;
             }
             let target = &mut self.players[j];
+            self.totals[j] = self.totals[j].saturating_add(u32::from(damage));
             target.hp = target.hp.saturating_sub(damage).max(u8::from(self.mode == Mode::Practice));
             target.hurt = 12;
             self.impact = Some(Impact { point: target.pos, height: 0.82, blocked: false, age: 0 });
@@ -784,19 +839,6 @@ impl Fight {
     pub fn preview(&self) -> Option<usize> {
         self.saved.as_ref().and_then(|old| old.list)
     }
-    fn demo_pad(&mut self, pad: u16) -> u16 {
-        let Some((row, index, n)) = self.playback else { return pad };
-        if pad & (UP | DOWN | LEFT | RIGHT | 15) != 0 {
-            self.playback = None;
-            return pad;
-        }
-        let Some(&(current, len)) = self.book(0).commands[row].pads.get(index) else {
-            self.playback = None;
-            return pad;
-        };
-        self.playback = Some(if n + 1 >= len { (row, index + 1, 0) } else { (row, index, n + 1) });
-        current
-    }
     pub fn tick(&mut self, input: &Input) -> Event {
         let key = |k| input.keys.iter().any(|v| v.1 == k);
         if self.saved.is_some() {
@@ -815,32 +857,10 @@ impl Fight {
             }
         }
         if let Some(row) = self.list {
-            if key(Key::Back) || key(Key::Button(0)) || key(Key::Button(1)) || input.blurred {
-                self.list = None
-            } else if key(Key::Start) || key(Key::Button(2)) || key(Key::Button(3)) {
-                let d = (f32::from(self.book(0).commands[row].distance) * 0.0005).clamp(0.45, 2.);
-                let mut preview = self.fresh();
-                preview.players[0].pos = -d * Vec2::X;
-                preview.players[1].pos = d * Vec2::X;
-                preview.playback = Some((row, 0, 0));
-                self.selected = row;
-                let paused = std::mem::replace(self, preview);
-                self.saved = Some(Box::new(paused));
-            } else {
-                let delta = if key(Key::Up) {
-                    -1
-                } else if key(Key::Down) {
-                    1
-                } else if key(Key::Left) {
-                    -6
-                } else if key(Key::Right) {
-                    6
-                } else {
-                    0
-                };
-                self.list = Some(crate::cycle(row, delta, self.book(0).commands.len()));
-            }
-            return Event::None;
+            return self.command_list(input, row);
+        }
+        if self.paused && self.mode == Mode::Practice && self.training.confirm.is_some() {
+            return self.practice_menu(input);
         }
         if key(Key::Back) {
             if self.paused && self.mode == Mode::Practice {
@@ -870,33 +890,12 @@ impl Fight {
             }
             if !matches!(self.phase, Phase::Result(_)) || self.paused {
                 self.paused = !self.paused;
-                self.training.cursor = 0;
             }
             return Event::None;
         }
         if self.paused {
             if self.mode == Mode::Practice {
-                let t = &mut self.training;
-                if key(Key::Up) || key(Key::Down) {
-                    t.cursor = crate::cycle(t.cursor, if key(Key::Up) { -1 } else { 1 }, 10);
-                } else if key(Key::Left) || key(Key::Right) {
-                    t.adjust(if key(Key::Left) { -1 } else { 1 });
-                } else if key(Key::Button(0)) || key(Key::Button(1)) {
-                    self.paused = false;
-                } else if key(Key::Button(2)) || key(Key::Button(3)) {
-                    match t.cursor {
-                        0 if key(Key::Button(2)) => *self = self.fresh(),
-                        1 => self.paused = false,
-                        0 | 2 => {
-                            if !self.book(0).commands.is_empty() {
-                                self.list = Some(self.selected);
-                            }
-                        }
-                        8 => return Event::Select,
-                        9 => return Event::Leave,
-                        _ => t.adjust(1),
-                    }
-                }
+                return self.practice_menu(input);
             } else if key(Key::Button(2)) {
                 *self = self.fresh();
             }
@@ -955,50 +954,13 @@ impl Fight {
             pads[0] = self.ai(0);
         }
         match self.mode {
-            Mode::Practice => {
-                if self.saved.is_none() && self.playback.is_none() {
-                    let t = self.training;
-                    pads[1] = match (t.mode, t.dummy) {
-                        (2, _) | (_, 4) => self.ai(1),
-                        (1, _) => {
-                            if self.ticks % 60 == 1 {
-                                1
-                            } else if self.players[0].pos.distance(self.players[1].pos) > 1.19 {
-                                LEFT
-                            } else {
-                                0
-                            }
-                        }
-                        (_, 1) => TARGET,
-                        (_, 2) => DOWN,
-                        (_, 3) => DOWN | TARGET,
-                        _ if t.respond
-                            && matches!(self.players[1].action,Action::Stun(_,frames,_) if self.players[1].frame==frames) =>
-                        {
-                            1
-                        }
-                        _ => 0,
-                    };
-                } else {
-                    pads[1] = 0;
-                }
-
-                if self.freeze == 0 {
-                    pads[0] = self.demo_pad(if self.saved.is_some() { 0 } else { pads[0] });
-                } else if self.playback.is_some() {
-                    pads[0] = self.previous[0];
-                }
-            }
+            Mode::Practice => pads = self.practice_pads(pads[0]),
             Mode::Versus => {}
             _ => pads[1] = self.ai(1),
         }
         let press = [pads[0] & !self.previous[0], pads[1] & !self.previous[1]];
         for i in 0..2 {
             self.players[i].queue(pads[i], press[i], i, self.freeze > 0);
-        }
-        if self.mode == Mode::Practice && press[0] & (UP | DOWN | LEFT | RIGHT | 15) != 0 {
-            self.history.rotate_left(1);
-            self.history[11] = pads[0] & 255;
         }
         self.previous = pads;
         if self.freeze > 0 {
@@ -1010,6 +972,7 @@ impl Fight {
         } else {
             for i in 0..2 {
                 let opponent = &self.data.fighters[self.players[1 - i].fighter];
+                let roll = self.quick_roll(i, pads[i]);
                 let p = &mut self.players[i];
                 p.advance(
                     &self.data.fighters[p.fighter],
@@ -1019,6 +982,12 @@ impl Fight {
                     if i == 0 { axis } else { -axis },
                     i,
                 );
+                if p.action == Action::Rise
+                    && p.frame == 0
+                    && let Some(left) = roll
+                {
+                    p.set(Action::Roll(left));
+                }
             }
             self.space();
             let event = self.contact();

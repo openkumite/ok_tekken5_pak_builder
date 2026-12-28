@@ -94,6 +94,9 @@ impl Screen {
         }
         self.image(HUD + 11, [x, 49., 560., 69.], uv, WHITE);
         for (value, tex) in [(p.trail, 12), (p.hp, 13)] {
+            if tex == 12 && p.hp == p.trail {
+                continue;
+            }
             let fill = f32::from(value) / f32::from(crate::fight::LIFE);
             let width = 516. * fill;
             let left = if flip { x + 12. } else { x + 548. - width };
@@ -126,9 +129,6 @@ impl Screen {
             HUD + 22 + n as u32,
             [if flip { 1241. - w } else { 44. }, if tall { 103. } else { 111. }, w, if tall { 51. } else { 34. }],
         );
-        if f.mode == Mode::Practice && i == 0 {
-            self.stats(f);
-        }
     }
     fn announce(&mut self, id: u32, w: f32, h: f32, t: f32) {
         let z = 1. + (1. - (t / 7.).min(1.)).powi(2) * 0.7;
@@ -138,6 +138,10 @@ impl Screen {
     }
     fn battle(&mut self, data: &Catalog, g: &Session) {
         let Some(f) = &g.game else { return };
+        if f.arena == 5 && f.preview().is_none() {
+            // The original night scene has a blue haze in front of the actors.
+            self.bar([0., 0., 1280., 960.], [53, 65, 106, 43]);
+        }
         if let Some((side, frame)) = f.entrance()
             && !f.paused
         {
@@ -178,11 +182,17 @@ impl Screen {
             }
             return;
         }
-        for i in 0..2 {
-            self.gauge(f, i);
+        let numeric = f.mode == Mode::Practice && f.training.stats == 2;
+        if !numeric {
+            for i in 0..2 {
+                self.gauge(f, i);
+            }
         }
         if f.mode == Mode::Practice {
-            self.pic(HUD + 10, [584., 47., 112., 69.]);
+            if !numeric {
+                self.pic(HUD + 10, [584., 47., 112., 69.]);
+            }
+            self.stats(f);
         } else {
             let n = f.time.div_ceil(60);
             for (x, d) in [(578., n / 10), (637., n % 10)] {

@@ -1,6 +1,6 @@
-# Local combat in version 0.4
+# Local combat in version 0.5
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 2 uses pak data version 3. Rebuild any earlier pak from the disc so it includes the receiving animations, slide data and follow-up records.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 2 uses pak data version 3. Version 0.4 already contains these data. Rebuild paks from 0.3 and earlier from the disc so it includes the receiving animations, slide data and follow-up records.
 
 ## What the builder reads
 
@@ -30,6 +30,10 @@ To repeat the comparison, select Practice. From Raven move Down, Right, Right an
 | --- | --- |
 | Punch with 1 then 2 from the starting gap | No damage |
 | Walk toward Kazuya for about half a second, release the direction, then press 1 and 2 in sequence | 7 damage, then 12, two hits for 19 |
+| Repeat the two punches at close range with Counter Attack on and Attack Data at Type 2 | 8 then 12, two hits for 20 and 20 damage received by Kazuya |
+| Hold Up, hold Down, then try short taps from neutral | Jump, crouch and sidestep respectively |
+| Switch from Freestyle one step right, then one more | VS CPU Training with CPU Level, followed by Defensive Training with Interval |
+| Open the list in Defensive Training | 61 Kazuya commands from Flash Punch Combo to Gates of Hell. Multiple entries can be selected. |
 | Start, command list, first entry | Left Right Combo against a jointed target, followed by a return to the list |
 
 These additional command demonstrations were checked against the same PCSX2 session. The table uses the displayed damage counters. Button numbers refer to the [fight controls](../README.md#fight-controls).
@@ -45,11 +49,19 @@ The second punch in the axe kick string deals 11. It deals 12 in the other two s
 
 The automated test for the opening punches uses 32 movement ticks and six ticks between punch inputs. These are local test timings. Emulator inputs were sent in real time. The two runs are not frame synchronized. The opening distance, stride, lateral sway and how much hip motion to carry into a follow-up after a missed jab are estimates. The demonstration uses a locally drawn practice floor and segmented target animated on the opponent's skeleton.
 
+## Movement and practice
+
+A vertical tap released within five simulation ticks steps around the opponent. Holding Up plays common motion 0x13f, with a 46-tick cycle. Holding Down and forward plays 0x34. Common sidesteps 0x2c and 0x2e supply the sampled travel used to approximate movement in the fight plane. The jump height comes from the skeleton. The tap threshold, horizontal jump speed, low evasion window, roll travel and camera follow are estimates.
+
+In Defensive Training, the second fighter mirrors the horizontal directions in recorded commands. In the PS2 Kazuya list the standing drill omits Oni Stomp, Steel Pedal Drop, Skull Smash and Reverse Neck Throw. The local filter recognizes the three positional grabs by the long vertical approach before the grab input. Other fighters can have different restrictions. The CPU cycles picks in selection order and waits 15, 45 or 90 simulation ticks between recordings. The order and delays are local choices.
+
+Live capture stores one pad mask per tick, including hit stop, with a 30-second limit. A command demonstration uses the disc recording on a separate floor. The paused match, recorded inputs and settings are restored when the demo ends.
+
 ## Local checks
 
 The SLUS-21059 conversion used for testing produced 3,686 attack and preparation records, 236 automatic transitions, 573 fighter-specific receiver clips and 184 paired throw entries. Several commands can lead to one strike. A combination can also use several strikes. Throw entries include different ways of starting the same throw.
 
-The practice test ran all 2,971 recordings against a standing dummy. The input checker classified 1,895 as mapped button sequences, 293 as front throw inputs, 15 as directional inputs only and 768 as partially supported. In the simulation, 2,338 recordings produced at least one damaging contact. A single hit can be part of an incomplete string, and some recordings demonstrate movement or defensive actions. These counts cannot establish a percentage match to the original game.
+The practice test ran all 2,971 recordings against a standing dummy. The input checker classified 1,895 as mapped button sequences, 293 as front throw inputs, 15 as directional inputs only and 768 as partially supported. In the simulation, 2,340 recordings produced at least one damaging contact. A single hit can be part of an incomplete string, and some recordings demonstrate movement or defensive actions. These counts cannot establish a percentage match to the original game.
 
 Run the checks on an existing local pak from the repository root.
 

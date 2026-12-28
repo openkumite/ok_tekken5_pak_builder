@@ -1,6 +1,6 @@
 use super::*;
 use crate::book::{Book, Combat, Command, Link, Strike, Wall};
-use crate::fight::{Action, LIFE, Phase};
+use crate::fight::{Action, LIFE, Phase, PracticeMode};
 use sdk::Call;
 use std::{fs::File, io::BufReader};
 
@@ -109,18 +109,209 @@ fn dummy_options_and_pause_navigation() {
         f.tick(&pads(1, 0));
     }
     assert_eq!(f.players[1].hp, LIFE);
-    for k in [Key::Start, Key::Button(2)] {
-        f.tick(&key(k));
+    f.tick(&key(Key::Start));
+    assert_eq!(f.training.cursor, 3);
+    for _ in 0..3 {
+        f.tick(&key(Key::Up));
     }
+    f.tick(&key(Key::Button(2)));
     assert_eq!(f.training.dummy, 1);
     assert!(!f.paused);
     for k in [Key::Start, Key::Up, Key::Up] {
         f.tick(&key(k));
     }
-    assert_eq!(f.tick(&key(Key::Button(3))), Event::Select);
-    f.tick(&key(Key::Down));
-    assert_eq!(f.tick(&key(Key::Button(3))), Event::Leave);
+    for event in [Event::Select, Event::Leave] {
+        assert_eq!(f.tick(&key(Key::Button(3))), Event::None);
+        assert_eq!(f.training.confirm, Some(false));
+        assert_eq!(f.tick(&key(Key::Button(3))), Event::None);
+        assert_eq!(f.training.confirm, None);
+        for k in [Key::Button(2), Key::Right] {
+            f.tick(&key(k));
+        }
+        assert_eq!(f.tick(&key(Key::Button(3))), event);
+        f.tick(&key(Key::Down));
+    }
 }
+
+#[test]
+fn practice_modes_skip_inactive_settings() {
+    let mut f = close(Mode::Practice);
+    for k in [Key::Start, Key::Right, Key::Down, Key::Down, Key::Down, Key::Right, Key::Down] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.training.mode, PracticeMode::Cpu);
+    assert_eq!(f.difficulty, 2);
+    assert_eq!(f.training.cursor, 6);
+    for _ in 0..4 {
+        f.tick(&key(Key::Up));
+    }
+    for k in [Key::Right, Key::Down, Key::Down, Key::Down, Key::Left, Key::Down, Key::Down] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.training.mode, PracticeMode::Defensive);
+    assert_eq!((f.training.interval, f.training.cursor), (2, 6));
+    f.tick(&key(Key::Up));
+    assert_eq!(f.training.cursor, 4);
+}
+
+#[test]
+fn jumps_crouches_and_vertical_taps() {
+    use button::*;
+    for dir in [UP, DOWN] {
+        let mut f = close(Mode::Versus);
+        for _ in 0..3 {
+            f.tick(&pads(dir, 0));
+        }
+        for _ in 0..10 {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[0].action, Action::Side(dir == UP));
+        assert!(f.players[0].pos.y.abs() > 0.65);
+        for _ in 0..20 {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[0].action, Action::Idle);
+    }
+    let mut f = close(Mode::Versus);
+    for _ in 0..20 {
+        f.tick(&pads(UP, DOWN | 4));
+    }
+    assert_eq!(f.players[0].hp, LIFE);
+    assert_eq!(f.players[0].action, Action::Jump(0));
+    for _ in 0..27 {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.players[0].action, Action::Idle);
+    let mut f = close(Mode::Versus);
+    for _ in 0..16 {
+        f.tick(&pads(DOWN, DOWN | LEFT));
+    }
+    assert_eq!(f.players[0].action, Action::Block(true));
+    assert_eq!(f.players[1].action, Action::CrouchWalk);
+    assert!(f.players[1].pos.x < 0.35);
+    f.tick(&Input::default());
+    assert_eq!(f.players[0].action, Action::Idle);
+    for _ in 0..4 {
+        f.tick(&pads(UP, 0));
+    }
+    f.tick(&pads(UP | 8, 0));
+    assert_eq!(f.players[0].action, Action::Attack(5));
+}
+
+#[test]
+fn freestyle_guard_levels_and_quick_rolls() {
+    for (dummy, attack, expect) in [
+        (1, 4 | button::DOWN, 13),
+        (2, 4 | button::DOWN, 13),
+        (2, 1, 0),
+        (3, 4 | button::DOWN, 0),
+        (3, 4, 15),
+        (4, 4 | button::DOWN, 0),
+        (4, 4, 0),
+        (5, 1, 0),
+    ] {
+        let mut f = close(Mode::Practice);
+        f.training.dummy = dummy;
+        for _ in 0..35 {
+            f.tick(&pads(attack, 0));
+        }
+        assert_eq!(f.totals, [0, expect], "dummy {dummy}, input {attack}");
+    }
+    for dummy in [6, 7] {
+        let mut f = close(Mode::Practice);
+        f.training.dummy = dummy;
+        let hit = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
+        hit.knockdown = true;
+        hit.frames = 12;
+        for _ in 0..40 {
+            f.tick(&pads(1, 0));
+        }
+        assert_eq!(f.players[1].action, Action::Roll(dummy == 6));
+        assert_eq!(f.players[1].pos.y > 0., dummy == 6);
+        for _ in 0..40 {
+            f.tick(&Input::default());
+        }
+        assert_eq!(f.players[1].action, Action::Idle);
+    }
+}
+
+#[test]
+fn capture_replays_hit_stop_and_ignores_menu_controls() {
+    use button::*;
+    let mut f = close(Mode::Practice);
+    f.training.capture = true;
+    f.training.analysis = true;
+    for pad in [TAG, TAG | 8, TAG | 8, 8, 0] {
+        f.tick(&pads(pad, 0));
+    }
+    assert!(f.drill.recording);
+    assert_eq!(f.players[0].action, Action::Idle);
+    for t in 0..48 {
+        if f.tick(&pads(
+            match t {
+                0 => 1,
+                4 => 2,
+                _ => 0,
+            },
+            0,
+        )) == Event::Hit
+        {
+            assert_ne!(f.analysis_tint(0), f.analysis_tint(1));
+        }
+    }
+    for k in [Key::Start, Key::Start] {
+        f.tick(&key(k));
+    }
+    f.tick(&pads(TAG | 8, 0));
+    f.tick(&Input::default());
+    assert_eq!(f.drill.tape.len(), 48);
+    assert!(!f.drill.recording);
+    assert_eq!(f.analysis_tint(0), None);
+    assert_eq!(f.totals, [0, 20]);
+    f.tick(&pads(TAG, 0));
+    for _ in 0..180 {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.drill.playing, None);
+    assert_eq!(f.totals, [0, 40]);
+    assert_eq!(f.players[1].hp, LIFE);
+    f.tick(&pads(TAG, 0));
+    f.tick(&Input::default());
+    f.tick(&pads(LEFT, 0));
+    assert!(f.drill.playing.is_none());
+}
+
+#[test]
+fn defensive_drill_waits_for_select_and_mirrors_input() {
+    use button::*;
+    let mut f = close(Mode::Practice);
+    let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+    b.commands.push(Command { name: "Step".into(), distance: 1600, pads: vec![(RIGHT, 4), (0, 6)] });
+    f.drill.rows.push(1);
+    for k in [Key::Start, Key::Left, Key::Button(3), Key::Down, Key::Button(2), Key::Up, Key::Button(3)] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.list, Some(0));
+    assert_eq!(f.drill.choices, [1, 0]);
+    for k in [Key::Button(2), Key::Button(2), Key::Button(0), Key::Start] {
+        f.tick(&key(k));
+    }
+    assert_eq!(f.drill.choices, [1, 0]);
+    for _ in 0..120 {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.players[1].pos.x, 0.52);
+    f.tick(&pads(TAG, 0));
+    assert_eq!(f.players[1].action, Action::Step(true));
+    assert!(f.players[1].pos.x < 0.52);
+    for _ in 0..100 {
+        f.tick(&pads(button::LEFT, 0));
+    }
+    assert!(f.drill.running);
+    f.tick(&pads(TAG, 0));
+    assert!(!f.drill.running);
+}
+
 #[test]
 fn knockout_and_timeout() {
     let mut f = close(Mode::Versus);
@@ -505,8 +696,9 @@ fn disc_roster_and_commands() -> Result<()> {
     assert!(grab.pair.is_none());
     assert_eq!(grab.players[1].hp, LIFE);
     // The opening jab misses. About half a second of walking puts both punches in range.
-    for steps in [0, 32] {
+    for (steps, counter) in [(0, false), (32, false), (32, true)] {
         let mut practice = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+        practice.training.counter = counter;
         for _ in 0..steps {
             practice.tick(&pads(button::RIGHT, 0));
         }
@@ -521,8 +713,33 @@ fn disc_roster_and_commands() -> Result<()> {
                 hits.push(practice.players[0].last_damage);
             }
         }
-        assert_eq!(hits, if steps == 0 { vec![] } else { vec![7, 12] }, "after {steps} steps");
+        let expected = if steps == 0 {
+            vec![]
+        } else if counter {
+            vec![8, 12]
+        } else {
+            vec![7, 12]
+        };
+        assert_eq!(hits, expected, "after {steps} steps");
+        assert_eq!(practice.players[0].counter, counter);
+        assert_eq!(practice.totals, [0, hits.iter().map(|&d| u32::from(d)).sum()]);
     }
+    let mut drill = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
+    for k in [Key::Start, Key::Left, Key::Button(3), Key::Button(2), Key::Button(0), Key::Start] {
+        drill.tick(&key(k));
+    }
+    assert_eq!(drill.book(drill.list_side()).commands[0].name, "Flash Punch Combo");
+    assert_eq!(drill.list_len(), 61);
+    assert_eq!(drill.book(1).commands[drill.command_id(52)].name, "10 Hit Combo 1");
+    assert_eq!(drill.book(1).commands[drill.command_id(57)].name, "Stonehead");
+    assert_eq!(drill.book(1).commands[drill.command_id(60)].name, "Gates of Hell");
+    drill.tick(&pads(button::TAG, 0));
+    let mut guarded = 0;
+    for _ in 0..400 {
+        guarded += usize::from(drill.tick(&pads(button::TARGET, 0)) == Event::Guard);
+    }
+    assert!(guarded >= 3, "only {guarded} blocked hits");
+    assert_eq!(drill.totals, [0, 0]);
     let mut f = Fight::new(Mode::Practice, [10, 16], data, 0);
     assert_eq!(f.book(0).commands[0].name, "Left Right Combo");
     for k in [Key::Start, Key::Button(3), Key::Start] {
@@ -614,6 +831,17 @@ fn load_every_stage_and_costume() -> Result<()> {
         _ => Some(vec![]),
     });
     let mut app = Player::open()?;
+    assert_eq!(app.session.page, Page::Options);
+    app.session.tick(&app.data, &key(Key::Down));
+    app.session.tick(&app.data, &key(Key::Start));
+    assert_eq!(app.session.page, Page::Menu);
+    assert_eq!(app.session.difficulty, 2);
+    let mut g = Session::default();
+    g.tick(&app.data, &key(Key::Button(3)));
+    assert_eq!(g.page, Page::Select(0));
+    let mut quick = Session::default();
+    quick.tick(&app.data, &Input { pads: [button::TAG | 8, 0, 0, 0], ..key(Key::Button(3)) });
+    assert_eq!(quick.game.unwrap().mode, Mode::Solo);
     modes(&app.data);
     let size = [1280., 720.];
     app.draw(size)?;
@@ -664,6 +892,10 @@ fn load_every_stage_and_costume() -> Result<()> {
                 Action::Dash(false),
                 Action::Side(true),
                 Action::Side(false),
+                Action::Jump(0),
+                Action::Roll(true),
+                Action::Roll(false),
+                Action::CrouchWalk,
                 Action::Win,
                 Action::Rise,
                 Action::Down,

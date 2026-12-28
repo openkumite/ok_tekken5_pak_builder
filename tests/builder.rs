@@ -159,17 +159,26 @@ fn render_in_openkumite() -> Result<()> {
     // second outfits, then move four stages left from Acid Rain.
     let practice = "32,0,32,0,32,0,32,0,32,0,32,256,32,128,0,128,4,64,0,64,4,0,0,64,0,64,0,64,0,64,256,0,0";
     for (screen, ticks, pads) in [
+        // Exercise first run and confirmation before loading the saved level.
+        ("setup", "6", "0"),
+        ("apply", "31", "256"),
         ("menu", "5", "0"),
         ("select", "10", "256"),
-        ("battle", "137", "8,0,1"),
-        ("pause", "202", "8,0,1,256"),
+        ("battle", "137", "520,0,1"),
+        ("pause", "202", "520,0,1,256"),
         ("gallery", "320", "16,0,16,256,0,256"),
         ("intro", "297", "256,0,256,0,0,0,0"),
-        ("difficulty", "84", "16,256"),
+        ("difficulty", "145", "16,256,32"),
         ("practice_stage", "1751", practice),
         ("practice_vs", "1836", practice),
         ("practice", "1942", practice),
         ("practice_pause", "2010", &format!("{practice},256")),
+        ("jump", "2002", &format!("{practice},16")),
+        ("crouch", "2002", &format!("{practice},32")),
+        ("cpu_training", "2060", &format!("{practice},256,128")),
+        ("defensive_list", "2180", &format!("{practice},256,64,8,4")),
+        ("defensive_drill", "2360", &format!("{practice},256,64,8,4,1,256,512,0")),
+        ("numerical", "2790", &format!("{practice},256,32,0,32,0,32,0,32,128,32,128,32,128,256")),
         ("list", "2067", &format!("{practice},256,8")),
         ("practice_combo", "2132", &format!("{practice},256,8,256")),
         ("practice_four", "2110", &format!("{practice},128,3,0")),
@@ -177,6 +186,10 @@ fn render_in_openkumite() -> Result<()> {
         ("practice_rise", "2291", &format!("{practice},256,8,32,256,0,0")),
         ("throw", "2068", &format!("{practice},128,10")),
     ] {
+        if screen == "menu" {
+            // The engine deliberately disables writes during screenshot runs.
+            fs::write(tmp.path().join("openkumite_pak_t5-difficulty"), "01")?;
+        }
         let file = tmp.path().join(format!("{screen}.png"));
         let result = std::process::Command::new(&engine)
             .arg(&pak)

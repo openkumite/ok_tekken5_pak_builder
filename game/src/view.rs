@@ -266,16 +266,17 @@ impl Model {
             let mat = looks.get(texture).copied().flatten().context("missing material")?;
             let extras = &mat["extras"];
             let scroll = Vec2::from_array([0, 1].map(|k| extras["scroll"][k].as_f64().unwrap_or_default() as f32));
+            let moonlit = file.ends_with("arenas/05.glb");
+            let plant = moonlit && m.nodes[node].name.contains("MATRIX");
             let surface = if actor {
                 Surface::Actor
             } else if extras["blend"] == "additive" {
                 Surface::Additive
-            } else if mat["alphaMode"] == "BLEND" {
+            } else if plant || mat["alphaMode"] == "BLEND" {
                 Surface::Translucent
             } else {
                 Surface::Scenery
             };
-            let plant = file.ends_with("arenas/05.glb") && m.nodes[node].name.contains("MATRIX");
             let dynamic = plant || actor || skin.is_some() || scroll != Vec2::ZERO || (moves && !film);
             // The SDK loader applies rest transforms to unskinned vertices.
             let local = if !actor && skin.is_some() {
@@ -297,8 +298,15 @@ impl Model {
                     for x in &mut color[..3] {
                         *x = x.max(0.).powf(1. / 2.2);
                     }
-                    if file.ends_with("arenas/05.glb") && !m.nodes[node].name.contains("moon") {
-                        for (c, k) in color.iter_mut().zip([0.76, 0.82, 0.98]) {
+                    if moonlit {
+                        let light = if m.nodes[node].name.contains("moon") {
+                            [1.35, 1.33, 1.06]
+                        } else if plant {
+                            [0.96, 1., 1.1]
+                        } else {
+                            [0.8, 0.86, 0.95]
+                        };
+                        for (c, k) in color.iter_mut().zip(light) {
                             *c *= k;
                         }
                     }
@@ -417,14 +425,27 @@ impl Model {
         }
         Ok(bones)
     }
-    fn animate(&mut self, s: &mut Scene, bones: &[Mat4], hidden: &[String]) -> Result<()> {
+    fn animate(&mut self, s: &mut Scene, bones: &[Mat4], hidden: &[String], tint: Option<[f32; 3]>) -> Result<()> {
         let m = &self.data;
         for p in &mut self.parts {
             if hidden.contains(&m.nodes[p.node].name) {
                 continue;
             }
             skin(&mut p.vertices, &p.source, m, bones)?;
+            if let Some(tint) = tint {
+                for v in &mut p.vertices {
+                    v.color[..3].copy_from_slice(&tint);
+                }
+            }
             ensure!(scene::mesh_move(p.id, &p.vertices), "Cannot move fighter");
+            if tint.is_some() {
+                for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
+                    v.color[..3].copy_from_slice(&m.vertices[i].color[..3]);
+                    for c in &mut v.color[..3] {
+                        *c = c.max(0.).powf(1. / 2.2);
+                    }
+                }
+            }
             s.meshes.push(p.id);
         }
         Ok(())
@@ -480,7 +501,7 @@ impl Model {
                         let [x, _, z] = v.pos;
                         let opacity = plane.map_or(1., |(mid, toward)| {
                             let depth = (Vec2::new(x, z) - mid).dot(toward);
-                            (0.72 - depth * 1.4).clamp(0.075, 1.)
+                            (0.61 - depth * 1.55).clamp(0.012, 1.)
                         });
                         v.color[3] = m.vertices[i].color[3] * opacity;
                     }
@@ -539,7 +560,8 @@ impl View {
             let distance = a.distance(b);
             let mut d = ((distance + 1.77) / (aspect * 0.606)).max(4.47 + 0.10 * distance);
             if g.arena == 5 && !preview {
-                s.ambient = [0.51, 0.57, 0.85];
+                s.ambient = [0.63, 0.67, 1.04];
+                s.lights[2] = Light { toward: [-0.98, 0.18, 0.], color: [0.22, 0.22, 0.45] };
                 s.lights[0].color = [0.39, 0.56, 0.91];
                 s.lights[1].color = [0.18, 0.35, 0.64];
             }
@@ -568,16 +590,26 @@ impl View {
                 .impact
                 .filter(|h| !h.blocked && h.age < 7)
                 .map_or(0., |h| 0.035 * (h.age as f32 * 2.1).sin() * (1. - h.age as f32 / 7.));
+            let lift = f
+                .players
+                .iter()
+                .filter(|p| matches!(p.action, Action::Jump(_)))
+                .map(|p| {
+                    let t = (f32::from(p.frame) - 22.5) / 15.;
+                    0.175 * (1. - t * t).max(0.)
+                })
+                .fold(0.0, f32::max);
             let eye = mid + Vec2::from_angle(yaw).rotate(axis.perp()) * d;
-            s.eye = [eye.x, 1.066 + 0.11 * (d - 4.7) + shake, eye.y];
-            s.target = [mid.x, height + shake, mid.y];
+            let eye_height = if g.arena == 5 && !preview && entrance.is_none() { 0.968 } else { 1.066 };
+            s.eye = [eye.x, eye_height + 0.11 * (d - 4.7) + shake + lift, eye.y];
+            s.target = [mid.x, height + shake + lift, mid.y];
             for (i, p) in f.players.iter().enumerate() {
                 if entrance.is_some_and(|(side, _)| side != i) {
                     continue;
                 }
                 let c = data.model(g.picks[i]);
                 let book = f.book(i);
-                let looped = matches!(p.action, Action::Idle | Action::Step(_) | Action::Block(_));
+                let looped = matches!(p.action, Action::Idle | Action::Step(_) | Action::Block(_) | Action::CrouchWalk);
                 let mut facing = p.facing(if i == 0 { axis } else { -axis });
                 let (mut slot, frame) = entrance.map_or((p.slot(book), p.frame), |(_, frame)| (book.intro, frame));
                 let mut victim = if matches!(p.action, Action::Guard(..) | Action::Stun(..)) && slot & 0xc000 == 0x4000
@@ -615,7 +647,8 @@ impl View {
                         facing,
                     )?;
                 } else {
-                    fighter.animate(&mut s, &bones, &[])?;
+                    let tint = f.analysis_tint(i);
+                    fighter.animate(&mut s, &bones, &[], tint)?;
                 }
                 points[i] = [p.pos.x, 0., p.pos.y];
             }
@@ -632,9 +665,9 @@ impl View {
             let item = data.worn(g);
             let fighter = self.model(1, &c.file)?;
             let bones = fighter.pose(name, g.time, true, Vec2::ZERO, Vec2::Y)?;
-            fighter.animate(&mut s, &bones, item.map_or(&[][..], |i| &i.hides))?;
+            fighter.animate(&mut s, &bones, item.map_or(&[][..], |i| &i.hides), None)?;
             if let Some(item) = item {
-                self.model(3, &item.file)?.animate(&mut s, &bones, &[])?;
+                self.model(3, &item.file)?.animate(&mut s, &bones, &[], None)?;
             }
         } else {
             let yaw = g.time as f32 * 0.003;
