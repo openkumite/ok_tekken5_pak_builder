@@ -14,6 +14,7 @@ mod ending;
 mod glb;
 mod guests;
 mod lists;
+mod third;
 // The pads of the engine. The builder does without its SDK.
 mod button {
     pub const ATTACKS: [u16; 4] = [1, 2, 4, 8];

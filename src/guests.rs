@@ -373,6 +373,23 @@ impl<'a> Tag<'a> {
             motions: Default::default(),
         })
     }
+    /// Those of one fighter of the Tekken 3 disc, and its shortcuts.
+    pub fn third(files: &'a dyn Vfs, moveset: usize) -> Result<(Self, Vec<Option<usize>>)> {
+        let t = crate::third::tables(files, moveset)?;
+        let mut moves = serde_json::from_value::<Moves>(t.moves).context("Tekken 3 moves")?.moves;
+        for m in moves.iter_mut().filter(|m| m.active[0] >= m.frames) {
+            m.active = [0; 2];
+        }
+        let tag = Self {
+            files,
+            moves,
+            cancels: serde_json::from_value(t.cancels).context("Tekken 3 cancels")?,
+            hits: serde_json::from_value::<Hits>(t.hits).context("Tekken 3 hits")?.records,
+            reactions: serde_json::from_value(t.reactions).context("Tekken 3 reactions")?,
+            motions: Default::default(),
+        };
+        Ok((tag, t.aliases))
+    }
     fn motion(&self, id: u16) -> Result<Rc<Vec<Frame>>> {
         if let Some(m) = self.motions.borrow().get(&id) {
             return Ok(m.clone());
@@ -1656,6 +1673,30 @@ fn alex(from: &dyn Vfs, to: &dyn Vfs, m: &Model, index: &Value) -> Result<Value>
 mod tests {
     use super::*;
 
+    #[test]
+    fn doctor_and_gon_read_like_the_guests() -> Result<()> {
+        let Some(path) = std::env::var_os("OK_T3") else { return Ok(()) };
+        let files = ok_converter_common::io::StdFs(path.into());
+        // The moveset, and the shortcuts of standing and crouching.
+        for (name, moveset, stand, crouch) in [("Gon", 19, 3, 40), ("Dr. Bosconovitch", 18, 40, 3583)] {
+            let (tag, aliases) = Tag::third(&files, moveset)?;
+            let known = aliases.iter().flatten().count();
+            let f = Fighter { tag: &tag, body: moveset, moveset, aliases, bones: &[], scale: 1. };
+            for (id, posture) in [(stand, 0x1952), (crouch, 0x3129)] {
+                assert_eq!(f.named(id)?.posture.raw & 0xffff, posture, "{name} {id}");
+            }
+            let blows = (0..f.aliases.len() as u16).filter(|&a| f.get(a).is_some_and(|m| f.strikes(m))).count();
+            let from = f.cancels(f.named(stand)?)?.len();
+            eprintln!("{name}: {known} shortcuts, {blows} blows, {from} ways out of the stance");
+            assert!(blows > 50 && from > 20);
+            for a in 0..f.aliases.len() as u16 {
+                if let Some(m) = f.get(a) {
+                    f.cancels(m).with_context(|| format!("{name} {a}"))?;
+                }
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn a_turn_survives_its_track() {
         for (x, y, z) in [(0.3, -1.1, 2.), (0., 0., 0.), (3.1, 0.2, -0.4), (0., 1.57, 0.)] {
