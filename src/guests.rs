@@ -103,13 +103,15 @@ pub struct Guest {
     moveset: usize,
     models: &'static [u16],
 }
-pub const GUESTS: [Guest; 6] = [
+pub const GUESTS: [Guest; 7] = [
     Guest { name: "Jun Kazama", plate: "JUN", tag: "JUN", body: 30, moveset: 28, models: &[726, 672, 675, 678] },
     Guest { name: "Kunimitsu", plate: "KUNIMITSU", tag: "KUN", body: 28, moveset: 26, models: &[654, 657, 660] },
     Guest { name: "Michelle Chang", plate: "MICHELLE", tag: "MIC", body: 23, moveset: 21, models: &[615, 618, 621] },
     Guest { name: "Ogre", plate: "OGRE", tag: "OGR", body: 14, moveset: 14, models: &[534, 537, 528, 531] },
     Guest { name: "True Ogre", plate: "TRUE OGRE", tag: "TOG", body: 20, moveset: 14, models: &[597, 600, 591, 594] },
     Guest { name: "Unknown", plate: "UNKNOWN", tag: "UNK", body: 33, moveset: 28, models: &[693, 696] },
+    // The last costume is Angel.
+    Guest { name: "Devil", plate: "DEVIL", tag: "DEV", body: 29, moveset: 27, models: &[663, 669, 666] },
 ];
 // Another costume of Roger Jr.
 pub const ALEX: u16 = 570;

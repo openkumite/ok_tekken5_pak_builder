@@ -118,7 +118,7 @@ pub enum Font {
 // shape can hold two letters that touch. Then cut it along a slanted line
 // through this place of the middle row and keep the left or the right side.
 type Glyph = (char, u32, usize, Option<(f32, bool)>);
-const NAMES: [Glyph; 18] = [
+const NAMES: [Glyph; 19] = [
     ('J', 19, 0, None),
     ('U', 19, 1, None),
     ('L', 19, 2, None),
@@ -137,8 +137,9 @@ const NAMES: [Glyph; 18] = [
     ('W', 16, 1, None),
     ('D', 44, 0, None),
     ('B', 13, 0, None),
+    ('V', 44, 2, None),
 ];
-const WINNERS: [Glyph; 18] = [
+const WINNERS: [Glyph; 19] = [
     ('J', 40, 0, None),
     ('U', 40, 1, None),
     ('L', 40, 2, None),
@@ -157,6 +158,7 @@ const WINNERS: [Glyph; 18] = [
     ('W', 44, 1, None),
     ('D', 31, 1, None),
     ('B', 36, 0, None),
+    ('V', 38, 2, None),
 ];
 
 struct Letter {

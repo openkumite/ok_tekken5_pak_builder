@@ -83,7 +83,7 @@ pub const GAME: Game = Game {
         Input {
             id: FIGHTERS,
             name: "Tekken Tag Tournament",
-            about: "PlayStation 2, USA v2.00 (SLUS-20001). Adds Jun Kazama, Unknown, Ogre, True Ogre, Kunimitsu and Michelle Chang, and Alex as a costume of Roger Jr. Tekken 5 is complete without it.",
+            about: "PlayStation 2, USA v2.00 (SLUS-20001). Adds Jun Kazama, Unknown, Ogre, True Ogre, Kunimitsu, Michelle Chang and Devil with Angel as a costume, and Alex as a costume of Roger Jr. Tekken 5 is complete without it.",
             choose: "Choose the disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
             required: false,
             kind: InputKind::Image,

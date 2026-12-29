@@ -66,11 +66,11 @@ const FIRST_STAGE: usize = 9; // Acid Rain
 // in columns of their own on either side of the others.
 const FIGHTERS: usize = GRID.len();
 const COSTUMES: usize = 80;
-// Outer columns first. A column of one fighter has its face in the middle.
-const LEFT: [[&str; 3]; 2] = [["GON"; 3], ["JUN", "MIC", "KUN"]];
-const RIGHT: [[&str; 3]; 2] = [["UNK", "OGR", "TOG"], ["DRB"; 3]];
+// From left to right. A fighter alone in a column stands in its middle row.
+const LEFT: [[&str; 3]; 2] = [["DEV", "GON", ""], ["JUN", "MIC", "KUN"]];
+const RIGHT: [[&str; 3]; 2] = [["UNK", "OGR", "TOG"], ["", "DRB", ""]];
 // The most guests a pak can have.
-const GUESTS: usize = 8;
+const GUESTS: usize = 9;
 const JINPACHI: usize = 32;
 const ROGER: usize = 22;
 
@@ -294,16 +294,17 @@ impl Catalog {
         Some(FIGHTERS + self.guests.as_ref()?.tags.iter().position(|t| t == tag)?)
     }
     // The columns of the discs that this pak has.
-    fn side(&self, of: &'static [[&'static str; 3]; 2]) -> impl Iterator<Item = [usize; 3]> {
+    fn side(&self, of: &'static [[&'static str; 3]; 2]) -> impl Iterator<Item = [Option<usize>; 3]> {
         of.iter().filter_map(|c| {
-            let [a, b, c] = c.map(|tag| self.guest(tag));
-            Some([a?, b?, c?])
+            let ids = c.map(|tag| self.guest(tag));
+            let mut there = ids.into_iter().flatten();
+            let first = there.next()?;
+            Some(if there.next().is_some() { ids } else { [None, Some(first), None] })
         })
     }
-    // A fighter alone in a column stands in its middle row.
+    // Some places at the sides are empty.
     fn shown(&self, slot: usize) -> bool {
-        let (row, columns) = (slot / self.columns(), self.columns());
-        row == 1 || self.fighter_at(slot) != self.fighter_at(columns + slot % columns)
+        self.column(slot % self.columns())[slot / self.columns()].is_some()
     }
     fn columns(&self) -> usize {
         COLUMNS + self.side(&LEFT).count() + self.side(&RIGHT).count()
@@ -311,15 +312,19 @@ impl Catalog {
     fn slots(&self) -> usize {
         self.columns() * (GRID.len() / COLUMNS)
     }
-    fn fighter_at(&self, slot: usize) -> usize {
-        let (row, column) = (slot / self.columns(), slot % self.columns());
+    fn column(&self, n: usize) -> [Option<usize>; 3] {
         let left = self.side(&LEFT).count();
-        match column.checked_sub(left) {
-            None => self.side(&LEFT).nth(column),
+        match n.checked_sub(left) {
+            None => self.side(&LEFT).nth(n),
             Some(c) if c >= COLUMNS => self.side(&RIGHT).nth(c - COLUMNS),
-            Some(c) => return GRID[row * COLUMNS + c],
+            Some(c) => return std::array::from_fn(|row| Some(GRID[row * COLUMNS + c])),
         }
-        .map_or(0, |c| c[row])
+        .unwrap_or_default()
+    }
+    // An empty place leads to the fighter next to it.
+    fn fighter_at(&self, slot: usize) -> usize {
+        let column = self.column(slot % self.columns());
+        column[slot / self.columns()].or(column[1]).or(column[0]).unwrap_or(0)
     }
     fn slot_of(&self, id: usize) -> usize {
         (0..self.slots()).find(|&n| self.fighter_at(n) == id && self.shown(n)).unwrap_or(0)
@@ -335,7 +340,7 @@ impl Catalog {
                 // Team Battle advances through the whole roster in reading order.
                 _ => cycle(slot, 1, self.slots()),
             };
-            // Any row leads to a fighter alone in a column.
+            // From the side, every row leads to someone.
             let there = self.shown(slot) || matches!(key, Key::Left | Key::Right);
             if there && self.selectable(slot) {
                 return self.fighter_at(slot);
