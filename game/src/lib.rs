@@ -1060,6 +1060,8 @@ impl Game for App {
 sdk::game!(App);
 
 #[cfg(test)]
+mod raid_bot;
+#[cfg(test)]
 mod raid_tests;
 #[cfg(test)]
 mod tests;
