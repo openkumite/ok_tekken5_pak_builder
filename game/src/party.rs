@@ -115,7 +115,7 @@ impl Party {
 }
 
 // Both players must simulate the same moves.
-fn build(data: &Catalog) -> u64 {
+pub fn build(data: &Catalog) -> u64 {
     let size = |file: &str| sdk::file_size(&format!("assets/{file}")).unwrap_or(0);
     let force = data.force.as_ref().map_or(0, |f| size(&f.file));
     let combat = size("t5/combat.t5").wrapping_add(force << 24);

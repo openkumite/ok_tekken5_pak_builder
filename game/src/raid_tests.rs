@@ -240,3 +240,54 @@ fn devices_stay_together_in_tekken_force() {
         }
     }
 }
+
+// A guest for the real game on the same device, which hosts Tekken Force.
+#[test]
+#[ignore = "needs the game as host"]
+fn join_the_game() {
+    let data = catalog().unwrap();
+    let build = crate::party::build(&data);
+    let land = data.land.clone().unwrap();
+    wire(47_650, 0);
+    let mine = crate::Pick { id: 16, costume: 0 };
+    let mut net = Net::join("host", mine, setup(Kind::Force), build).unwrap();
+    let mut raid: Option<Raid> = None;
+    let mut path = None;
+    let seconds: u64 = std::env::var("SECONDS_TO_PLAY").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+    let began = std::time::Instant::now();
+    let mut n = 0u32;
+    while began.elapsed().as_secs() < seconds {
+        std::thread::sleep(Duration::from_micros(16_600));
+        net.poll().unwrap();
+        if net.state != State::Playing {
+            continue;
+        }
+        let r = raid.get_or_insert_with(|| {
+            let s = &net.setup;
+            let heroes: Vec<_> = (0..HEROES).filter(|&i| s.human[i]).map(|i| s.picks[i].id).collect();
+            println!("starts with {heroes:?}, delay {}", s.delay);
+            let bosses = crate::mission::bosses(&data, s.seed);
+            let mut r = Raid::new(&heroes, bosses, data.combat.clone(), land.clone(), s.seed);
+            r.online = true;
+            r.f.difficulty = 1;
+            r.enter(0);
+            r
+        });
+        net.press(if r.scene == Scene::Play { walker(r, 1, r.clock, &mut path) } else { 0 });
+        for _ in 0..if net.behind() { 2 } else { 1 } {
+            let Some(pads) = net.next(|| r.hash()) else { break };
+            r.tick(&Input { pads, ..Input::default() });
+            n += 1;
+            if n.is_multiple_of(600) {
+                println!(
+                    "tick {n}: {:?}, {} felled, lives {} {}",
+                    r.scene,
+                    r.rules.kills,
+                    r.seats[0].life(),
+                    r.seats[1].life()
+                );
+            }
+        }
+    }
+    assert!(n > 0, "the match never began");
+}
