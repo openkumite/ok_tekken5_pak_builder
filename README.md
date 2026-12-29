@@ -5,6 +5,7 @@ Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your ow
 **Rebuild your pak from the disc for version 0.8.0.** The builder now uses pak data version 6, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 14, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
 
 - An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects and music, and [Tekken Force](#tekken-force) with all four stages. See [the Tekken 4 disc](#tekken-4-disc).
+- An optional **Tekken Tag Tournament** disc adds six fighters and a costume. See [the Tekken Tag disc](#tekken-tag-tournament-disc).
 - Devil Within has a playable opening encounter for one to four players and a free camera for all five stages. See [controls and room list](#tekken-devil-within).
 - VS Battle plays disc camera, face, hand, speech and subtitle tracks for both entrances. The camera follows launches and lateral movement, fighters track their opponent, and loose clothing moves during fights, Story scenes and gallery playback.
 - Combat format 11 adds Hwoarang’s right stance and follow-ups. Press both kicks together to switch stances. Hold back through a forward right kick to stay in left stance.
@@ -32,6 +33,16 @@ cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso"
 ```
 
 Add `--without t4/music` to leave out its music. For a network match, build the pak on both devices from the same discs. The [combat notes](docs/combat.md#arenas-from-tekken-4) list what differs from the original.
+
+### Tekken Tag Tournament disc
+
+A third disc is optional too. **Tekken Tag Tournament** for PlayStation 2, USA v2.00 (SLUS-20001), adds six fighters: Jun Kazama, Unknown, Ogre, True Ogre, Kunimitsu and Michelle Chang. They stand in a column on each side of the selection screen, with their own moves, voices and command lists. Alex becomes the last costume of Roger Jr. Tekken 5 is complete without this disc.
+
+```sh
+cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso" --ttt "/path/to/Tekken Tag Tournament (USA) (v2.00).cue"
+```
+
+Add `--t4` as well to use all three discs. The added fighters have no story: Story Battle takes them through the arcade matches, without prologue or ending. For a network match, build the pak on both devices from the same discs.
 
 **All 33 fighters and 18 arenas are unlocked by default.** For the starting selection from a fresh USA save, turn off **Unlock all characters and arenas** in the builder or add `--without t5/unlocks` to the conversion command. This leaves 20 fighters and 13 arenas selectable. The restriction applies to both players, Team Battle and the gallery. Arcade opponents and stage assignments stay intact. The selection is fixed when you build the pak. Arcade rank changes leave these unlock settings alone.
 
