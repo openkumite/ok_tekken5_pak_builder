@@ -11,6 +11,8 @@ use std::rc::Rc;
 pub mod melee;
 #[path = "practice.rs"]
 mod practice;
+#[path = "raid.rs"]
+pub mod raid;
 #[path = "ranked.rs"]
 pub mod ranked;
 #[path = "walls.rs"]
@@ -24,6 +26,8 @@ pub const FIGHT_FOV: f32 = 50.;
 const TRAIL_TICKS: u8 = 30;
 const READY: u16 = 114;
 const GAP: f32 = 0.77;
+const RUN_STEP: u16 = 16;
+const RUN: f32 = 0.105;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -48,6 +52,8 @@ pub enum Action {
     Approach(u16),
     Step(bool),
     Dash(bool),
+    // Only in Tekken Force, where the ways are long.
+    Run,
     Side(bool),
     SideWalk(bool),
     Jump(i8),
@@ -113,6 +119,7 @@ pub struct Player {
     tap: (u16, u8),
     vertical_tap: Option<u16>,
     steps: moves::Footwork,
+    runner: bool,
 }
 impl Player {
     fn new(fighter: usize, pos: Vec2) -> Self {
@@ -155,6 +162,7 @@ impl Player {
             tap: (0, 0),
             vertical_tap: None,
             steps: moves::Footwork::default(),
+            runner: false,
         }
     }
     pub fn slot(&self, b: &Book) -> u16 {
@@ -166,6 +174,8 @@ impl Player {
                 self.steps.stance(b).map_or(b.walk[i], |s| s.walk[i].1)
             }
             Action::Dash(f) => b.dash[usize::from(!f)],
+            // One clip for each foot.
+            Action::Run => 0x814d + self.frame / RUN_STEP % 2,
             Action::Side(left) => {
                 if left {
                     0x802c
@@ -224,6 +234,7 @@ impl Player {
                 }
             }
             Action::Rise if self.auto_rise && self.frame < 10 => (0x8173, self.frame, true),
+            Action::Run => (self.slot(book), self.frame % RUN_STEP, false),
             _ => (self.slot(book), self.frame, matches!(self.action, Action::Ground(_))),
         }
     }
@@ -632,6 +643,16 @@ impl Player {
             self.pos += axis * if f { 0.083 } else { -0.069 };
             return;
         }
+        if self.runner
+            && matches!(self.action, Action::Dash(true) | Action::Run)
+            && matches!(dir, 8 | 64 | 512)
+            && !guarding
+            && gap > 1.
+        {
+            self.set(Action::Run);
+            self.pos += axis * RUN;
+            return;
+        }
         // A second vertical press during a sidestep continues around
         // the opponent. Rotate the separation vector to keep the radius.
         if let Action::Side(left) | Action::SideWalk(left) = self.action
@@ -731,7 +752,7 @@ impl Player {
             (false, true) => 0x82bb,
             _ => 0x8292,
         };
-        let slot = if r.motion & 0xc000 != 0 {
+        let slot = if r.motion & (0xc000 | crate::book::CLIP) != 0 {
             r.motion
         } else if fall {
             0x81eb
@@ -849,6 +870,8 @@ pub struct Fight {
     melee: bool,
     // The target faces somebody else and cannot guard.
     exposed: bool,
+    // The wall beside the body in a place that is not a ring.
+    beside: Option<(Vec2, Vec2)>,
 }
 #[derive(PartialEq, Eq, Debug)]
 pub enum Event {
@@ -968,6 +991,7 @@ impl Fight {
             finish_delay: 0,
             melee: false,
             exposed: false,
+            beside: None,
             pair: None,
             swapped: false,
             settle: None,

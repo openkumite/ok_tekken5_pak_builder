@@ -1907,6 +1907,8 @@ fn load_every_stage_and_costume() -> Result<()> {
 fn menu_catalog(locked: bool) -> Catalog {
     Catalog {
         within: None,
+        force: None,
+        land: None,
         arcade: Default::default(),
         pack: "t5".into(),
         format: 1,

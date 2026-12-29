@@ -185,7 +185,7 @@ impl Fight {
         let Action::Stun(slot, ..) = p.action else { return };
         let book = self.source(i);
         let Some(exits) = book.exits.get(&p.reaction.wall).filter(|_| p.reaction.wall != 0) else { return };
-        let Some((point, normal)) = touching(p.pos, &data.arenas[self.arena]) else { return };
+        let Some((point, normal)) = self.beside.or_else(|| touching(p.pos, &data.arenas[self.arena])) else { return };
         if data.solid.get(self.arena).is_some_and(|s| !at_wall(point, s)) {
             return;
         }

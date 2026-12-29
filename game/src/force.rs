@@ -129,6 +129,10 @@ pub struct Item {
     pub age: u16,
 }
 impl Item {
+    pub fn stop(&mut self, at: Vec3) {
+        (self.at.x, self.at.z) = (at.x, at.z);
+        (self.speed.x, self.speed.z) = (0., 0.);
+    }
     pub fn half(&self) -> f32 {
         [150., 200., 300., 250., 150.].get(usize::from(self.kind)).copied().unwrap_or(0.)
     }
@@ -175,7 +179,7 @@ pub struct Rules {
     active: Vec<usize>,
     pub items: Vec<Item>,
     pub doors: Vec<Door>,
-    closing: Vec<(i16, u16)>,
+    closing: Vec<(i16, u16, Vec3)>,
     locked: BTreeSet<i16>,
     // Broken once. The script can put a barrier back up behind the players,
     // where it stays for good.
@@ -199,6 +203,8 @@ pub struct Rules {
     boss_down: u16,
     pub fog: bool,
     pub over: Option<bool>,
+    /// The walls of every door while it is shut.
+    pub gates: Vec<Vec<[Vec2; 2]>>,
     dice: u32,
 }
 
@@ -210,6 +216,11 @@ fn compare(op: u16, v: u32, w: u32) -> bool {
         5 => v != w,
         _ => false,
     }
+}
+
+pub fn crosses(a: Vec2, b: Vec2, [c, d]: [Vec2; 2]) -> bool {
+    let side = |p: Vec2, q: Vec2, r: Vec2| (q - p).perp_dot(r - p);
+    side(a, b, c) * side(a, b, d) < 0. && side(c, d, a) * side(c, d, b) < 0.
 }
 
 impl Rules {
@@ -249,6 +260,7 @@ impl Rules {
             boss_down: 0,
             fog: true,
             over: None,
+            gates: vec![],
             dice,
             stage,
         };
@@ -273,6 +285,9 @@ impl Rules {
     // A barrier breaks after the script has unlocked it.
     pub fn breakable(&self, id: i16) -> bool {
         !self.locked.contains(&id) && !self.broken.contains(&id)
+    }
+    pub fn lock(&mut self, ids: impl Iterator<Item = i16>) {
+        self.locked.extend(ids);
     }
     pub fn broke(&mut self, id: i16) {
         self.broken.insert(id);
@@ -309,7 +324,7 @@ impl Rules {
         }
         self.boss_age = self.boss_age.saturating_add(1);
         self.pick_up(field, acts);
-        self.swing(acts);
+        self.swing(field, acts);
         if self.over.is_none() && self.hold == 0 {
             self.timer = self.timer.saturating_sub(1);
         }
@@ -317,7 +332,8 @@ impl Rules {
         self.cpu_hold -= i32::from(self.cpu_hold > 0);
         self.frames += 1;
         self.since_kill += 1;
-        if self.boss && field.boss.hp <= 0 {
+        // The body comes one tick after the event.
+        if self.boss && self.boss_age > 1 && field.boss.hp <= 0 {
             self.boss_down = self.boss_down.saturating_add(1);
         }
         if self.over.is_some() {
@@ -500,9 +516,17 @@ impl Rules {
             }
             4 => self.drop(e, point, field, acts),
             5 | 6 => match (e.kind, e.w[1]) {
-                (6, n @ 1..) if self.closing.len() < 4 => self.closing.push((id, n + 1)),
-                (6, 1..) => {}
-                (kind, _) => self.push(id, kind == 5, acts),
+                (6, n) => {
+                    let lead = field.players.get(Self::lead(field)).map_or(Vec3::ZERO, |p| p.at);
+                    let close = (id, n + 1, lead);
+                    if self.closing.iter().any(|c| c.0 == id) {
+                    } else if n > 0 || self.parts(&close, field) {
+                        self.closing.push(close);
+                    } else {
+                        self.push(id, false, acts);
+                    }
+                }
+                _ => self.push(id, true, acts),
             },
             9 => acts.extend(point.map(Act::Start)),
             10 => {
@@ -619,10 +643,21 @@ impl Rules {
         }
     }
 
-    fn swing(&mut self, acts: &mut Vec<Act>) {
-        self.closing.iter_mut().for_each(|c| c.1 -= 1);
-        let due: Vec<_> = self.closing.iter().filter(|c| c.1 <= 1).map(|c| c.0).collect();
-        self.closing.retain(|c| c.1 > 1);
+    // On the disc a door locks out a player who turned back. Here it waits
+    // until everybody is on the side of the one who set it off.
+    fn parts(&self, &(id, _, from): &(i16, u16, Vec3), field: &Field) -> bool {
+        let Some(gate) = self.stage.objects.iter().position(|o| o.id == id).and_then(|k| self.gates.get(k)) else {
+            return false;
+        };
+        let flat = |v: Vec3| Vec2::new(v.x, v.z);
+        let up = || field.players.iter().filter(|p| p.hp > 0);
+        gate.iter().any(|w| up().any(|p| crosses(flat(from), flat(p.at), *w)))
+    }
+
+    fn swing(&mut self, field: &Field, acts: &mut Vec<Act>) {
+        self.closing.iter_mut().for_each(|c| c.1 = c.1.saturating_sub(1).max(1));
+        let due: Vec<_> = self.closing.iter().filter(|c| c.1 <= 1 && !self.parts(c, field)).map(|c| c.0).collect();
+        self.closing.retain(|c| !due.contains(&c.0));
         for id in due {
             self.push(id, false, acts);
         }

@@ -5,16 +5,15 @@ mod book;
 mod drape;
 mod ending;
 mod fight;
-mod glb;
-// Not in the game yet: only its test runs it.
-#[cfg(test)]
 mod force;
+mod glb;
 mod lineup;
 mod moves;
 mod online;
 mod party;
 mod script;
 mod story;
+mod terrain;
 mod ui;
 mod view;
 mod within;
@@ -74,6 +73,8 @@ struct Catalog {
     #[serde(default)]
     arcade: arcade::Labels,
     within: Option<within::Assets>,
+    // Tekken Force needs the Tekken 4 disc too.
+    force: Option<ForceIndex>,
     fighters: Vec<Costume>,
     stages: Vec<Stage>,
     items: Vec<Item>,
@@ -84,6 +85,31 @@ struct Catalog {
     roster: Vec<Person>,
     #[serde(skip)]
     combat: Rc<book::Combat>,
+    #[serde(skip)]
+    land: Option<Rc<fight::raid::Land>>,
+}
+#[derive(Deserialize)]
+struct ForceIndex {
+    file: String,
+    soldiers: Vec<String>,
+    stages: Vec<ForceStage>,
+    hud: Vec<String>,
+    digits: String,
+    sounds: Vec<String>,
+    boss_music: Option<Tune>,
+}
+#[derive(Deserialize)]
+struct ForceStage {
+    file: String,
+    script: String,
+    card: String,
+    air: Air,
+    music: Option<Tune>,
+}
+#[derive(Deserialize)]
+struct Tune {
+    file: String,
+    loop_start: Option<f64>,
 }
 struct Person {
     name: String,
@@ -141,6 +167,29 @@ struct Song {
     loop_start: Option<f64>,
 }
 
+impl ForceIndex {
+    // The soldiers follow the fighters. An arena without walls of its own
+    // stands for the stages, whose walls are in the script.
+    fn load(&self, combat: &mut book::Combat) -> Result<fight::raid::Land> {
+        let read = |file: &str| sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"));
+        let mut force: book::Force = postcard::from_bytes(&read(&self.file)?)?;
+        ensure!(
+            force.soldiers.len() == self.soldiers.len()
+                && [force.stages.len(), self.stages.len()] == [fight::raid::STAGES; 2]
+                && self.hud.len() == 18
+                && self.sounds.len() == 6,
+            "Incomplete Tekken Force data"
+        );
+        let scripts = self.stages.iter().map(|s| Ok(Rc::new(serde_json::from_slice(&read(&s.script)?)?)));
+        let scripts = scripts.collect::<Result<_>>()?;
+        combat.fighters.append(&mut force.soldiers);
+        combat.arenas.push(vec![]);
+        combat.solid.push(vec![]);
+        combat.props.push(vec![]);
+        Ok(fight::raid::Land { force, scripts })
+    }
+}
+
 impl Catalog {
     fn load() -> Result<Self> {
         let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
@@ -176,13 +225,16 @@ impl Catalog {
         );
         let bytes = sdk::file("assets/t5/combat.t5")
             .context("Rebuild the pak with builder v0.6 or later for disc fight data")?;
-        let combat: book::Combat = postcard::from_bytes(&bytes)?;
+        let mut combat: book::Combat = postcard::from_bytes(&bytes)?;
         ensure!(
             data.roster.len() == 33
                 && combat.fighters.len() == 33
                 && [combat.arenas.len(), combat.solid.len(), combat.props.len()] == [data.stages.len(); 3],
             "Incomplete combat data"
         );
+        if let Some(index) = &data.force {
+            data.land = Some(Rc::new(index.load(&mut combat)?));
+        }
         data.combat = Rc::new(combat);
         Ok(data)
     }
@@ -927,5 +979,7 @@ impl Game for App {
 }
 sdk::game!(App);
 
+#[cfg(test)]
+mod raid_tests;
 #[cfg(test)]
 mod tests;
