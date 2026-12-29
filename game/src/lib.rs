@@ -6,6 +6,9 @@ mod drape;
 mod ending;
 mod fight;
 mod glb;
+// Not in the game yet: only its test runs it.
+#[cfg(test)]
+mod force;
 mod lineup;
 mod moves;
 mod online;

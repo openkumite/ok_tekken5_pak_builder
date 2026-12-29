@@ -15,6 +15,7 @@ mod props;
 mod ring;
 #[path = "../game/src/script.rs"]
 mod script;
+mod soldiers;
 mod story;
 mod within;
 use anyhow::{Context, Result, ensure};

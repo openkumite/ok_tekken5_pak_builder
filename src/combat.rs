@@ -756,6 +756,157 @@ fn body(world: &[[f32; 16]], root: [f32; 3]) -> Result<Body> {
     }))
 }
 
+// What a strike does to the bodies, baked from its animation.
+pub(crate) struct Baked {
+    pub travel: Vec<[i16; 2]>,
+    pub lean: Vec<[i16; 2]>,
+    pub contacts: Vec<[i16; 3]>,
+    pub body: Vec<Body>,
+}
+
+fn turn(rig: &mut [skeleton::Bone], root: [f32; 3], turns: Vec<(usize, ok_tekken5_converter::math::M3)>) {
+    rig[0].t = root;
+    for (i, r) in turns {
+        if let Some(b) = rig.get_mut(i) {
+            b.turn = Some(r)
+        }
+    }
+}
+
+pub(crate) fn stance(bones: &[skeleton::Bone], scale: f32, frames: &[motion::Frame]) -> Result<Vec<Body>> {
+    let mut rig = bones[..21].to_vec();
+    frames
+        .iter()
+        .map(|frame| {
+            let (p, rot) = motion::pose(frame, scale);
+            turn(&mut rig, p, rot);
+            body(&skeleton::world(&rig), p)
+        })
+        .collect()
+}
+
+// Preserve root travel. Bake the furthest striking joint for each
+// active frame relative to the hips, in the fighter's coordinates.
+pub(crate) fn bake(
+    bones: &[skeleton::Bone],
+    scale: f32,
+    frames: &[motion::Frame],
+    poses: &[u16],
+    (first, last): (u16, u16),
+    limbs: [u8; 4],
+) -> Result<Baked> {
+    let mut out = Baked { travel: vec![[0, 0]], lean: vec![[0, 0]], contacts: vec![], body: vec![] };
+    let mut previous = None;
+    let mut rig = bones[..21].to_vec();
+    // Combat ticks start at one. The first tick displays pose zero.
+    let duration = if poses.is_empty() { frames.len() } else { poses.len() - 1 };
+    for t in 1..=duration {
+        let frame = poses.get(t).copied().map(usize::from).unwrap_or(t).saturating_sub(1);
+        let (p, rot) = motion::pose(&frames[frame], scale);
+        let offset = frames[frame][1];
+        out.lean.push([(offset[0] * scale).round() as i16, (-offset[2] * scale).round() as i16]);
+        let origin = if p[0].hypot(p[2]) < 250. { [0.; 3] } else { p };
+        let prev = previous.replace(p).unwrap_or(origin);
+        out.travel.push([(p[0] - prev[0]).round() as i16, (p[2] - prev[2]).round() as i16]);
+        if t > usize::from(last) + 4 && first != 0 {
+            continue;
+        }
+        turn(&mut rig, p, rot);
+        let world = skeleton::world(&rig);
+        out.body.push(body(&world, p)?);
+        if first == 0 || !(first.saturating_sub(1)..=last).contains(&(t as u16)) {
+            continue;
+        }
+        let mut best = [0.; 3];
+        for bone in limbs.into_iter().filter(|&b| b != 0) {
+            let b = match bone {
+                5..=12 => bone + 2,
+                13..=16 => bone + 1,
+                _ => bone,
+            };
+            if let Some(w) = world.get(b as usize) {
+                let xyz = [w[12] - p[0], w[13], w[14] - p[2]];
+                if xyz[2] > best[2] {
+                    best = xyz
+                }
+            }
+        }
+        let point = best.map(|x| x.round() as i16);
+        if first == 1 && t == 1 {
+            out.contacts.push(point);
+        }
+        out.contacts.push(point);
+    }
+    Ok(out)
+}
+
+// The neutral face-up wake-up switches clips without restarting
+// the frame counter. Keep the displacement across the seam.
+pub(crate) fn rise(common: &Bank, scale: f32) -> Result<Vec<[i16; 2]>> {
+    let mut rise = Vec::new();
+    let mut previous = [0.; 3];
+    for (slot, range) in [(0x173, 0..10), (0x174, 10..30)] {
+        let clip = common.decode(common.offsets[slot])?;
+        for f in clip.get(range).context("short get-up clip")? {
+            let (pos, _) = motion::pose(f, scale);
+            rise.push([(pos[0] - previous[0]).round() as i16, (pos[2] - previous[2]).round() as i16]);
+            previous = pos;
+        }
+    }
+    Ok(rise)
+}
+
+// WALL is set for a clip that starts at a wall, and tells if it falls.
+pub(crate) fn receive(
+    bones: &[skeleton::Bone],
+    scale: f32,
+    frames: &[motion::Frame],
+    wall: Option<bool>,
+) -> Result<crate::book::Receiver> {
+    let start = motion::pose(frames.first().context("empty reaction")?, scale).0;
+    // Model::place strips horizontal root travel. Preserve it
+    // for the simulation even when the shared bank draws the pose.
+    let end = motion::pose(frames.last().context("empty reaction")?, scale).0;
+    let mut previous = None;
+    let mut travel = Vec::with_capacity(frames.len());
+    let mut shapes = vec![];
+    let mut heights = Vec::with_capacity(frames.len());
+    let mut rig = bones[..21].to_vec();
+    let mut peak = 0_f32;
+    let mut lift = None;
+    for (tick, frame) in frames.iter().enumerate() {
+        let (pos, turns) = motion::pose(frame, scale);
+        heights.push(pos[1].round() as i16);
+        if tick < 4 {
+            turn(&mut rig, pos, turns);
+            shapes.push(body(&skeleton::world(&rig), pos)?);
+        }
+        // The first pose of a flinch is displaced relative to
+        // the impact origin. Apply it on the same tick as the
+        // first impulse. Large lateral steps keep their own base.
+        // A wall clip starts with the body already in contact.
+        let origin = if wall.is_some() {
+            start
+        } else {
+            [
+                if end[0].abs() < start[0].abs() { 0. } else { start[0] },
+                0.,
+                if end[2].abs() < start[2].abs() { 0. } else { start[2].max(0.) },
+            ]
+        };
+        let prev = previous.replace(pos).unwrap_or(origin);
+        travel.push([(pos[0] - prev[0]).round() as i16, (pos[2] - prev[2]).round() as i16]);
+        // Root heights above a standing hip signal a launcher.
+        // Ignore the small rebound already on the floor.
+        let height = pos[1] / scale;
+        peak = peak.max(height);
+        if (peak > 1250. || wall == Some(true)) && height >= 500. {
+            lift = Some(tick as u16);
+        }
+    }
+    Ok(crate::book::Receiver { body: shapes, frames: vec![], travel, lift, heights })
+}
+
 impl Source<'_> {
     fn motion(&self, m: &[u8]) -> Result<u16> {
         let id = h(m, 8)?;
@@ -770,21 +921,7 @@ impl Source<'_> {
         let slot = self.motion(m)?;
         let bank = if slot & 0x8000 != 0 { self.common } else { &self.own };
         let frames = bank.decode(bank.offsets[(slot & 0x7fff) as usize])?;
-        let mut rig = self.bones.clone();
-        rig.truncate(21);
-        frames
-            .iter()
-            .map(|frame| {
-                let (p, rot) = motion::pose(frame, self.scale);
-                rig[0].t = p;
-                for (i, r) in rot {
-                    if let Some(b) = rig.get_mut(i) {
-                        b.turn = Some(r);
-                    }
-                }
-                body(&skeleton::world(&rig), p)
-            })
-            .collect()
+        stance(&self.bones, self.scale, &frames)
     }
     // 0x8092 changes the animation clock in units of 1/4096 of a frame.
     // Bake the clock once so pad windows, movement and drawing agree.
@@ -857,59 +994,8 @@ impl Source<'_> {
             }
         };
         let (first, last, end) = (tick(first), tick(last), tick(end));
-        let mut travel = vec![[0, 0]];
-        let mut lean = vec![[0, 0]];
-        let mut contacts = vec![];
-        let mut body_frames = vec![];
-        let mut previous = None;
-        // Preserve root travel. Bake the furthest striking joint for each
-        // active frame relative to the hips, in the fighter's coordinates.
-        let mut rig = self.bones.clone();
-        rig.truncate(21);
-        // Combat ticks start at one. The first tick displays pose zero.
-        let duration = if poses.is_empty() { frames.len() } else { poses.len() - 1 };
-        for t in 1..=duration {
-            let frame = poses.get(t).copied().map(usize::from).unwrap_or(t).saturating_sub(1);
-            let (p, rot) = motion::pose(&frames[frame], self.scale);
-            let offset = frames[frame][1];
-            lean.push([(offset[0] * self.scale).round() as i16, (-offset[2] * self.scale).round() as i16]);
-            let origin = if p[0].hypot(p[2]) < 250. { [0.; 3] } else { p };
-            let prev = previous.replace(p).unwrap_or(origin);
-            travel.push([(p[0] - prev[0]).round() as i16, (p[2] - prev[2]).round() as i16]);
-            if t > usize::from(last) + 4 && first != 0 {
-                continue;
-            }
-            rig[0].t = p;
-            for (i, r) in rot {
-                if let Some(b) = rig.get_mut(i) {
-                    b.turn = Some(r)
-                }
-            }
-            let world = skeleton::world(&rig);
-            body_frames.push(body(&world, p)?);
-            if first == 0 || !(first.saturating_sub(1)..=last).contains(&(t as u16)) {
-                continue;
-            }
-            let mut best = [0.; 3];
-            for bone in m[64..68].iter().copied().filter(|&b| b != 0) {
-                let b = match bone {
-                    5..=12 => bone + 2,
-                    13..=16 => bone + 1,
-                    _ => bone,
-                };
-                if let Some(w) = world.get(b as usize) {
-                    let xyz = [w[12] - p[0], w[13], w[14] - p[2]];
-                    if xyz[2] > best[2] {
-                        best = xyz
-                    }
-                }
-            }
-            let point = best.map(|x| x.round() as i16);
-            if first == 1 && t == 1 {
-                contacts.push(point);
-            }
-            contacts.push(point);
-        }
+        let Baked { travel, lean, contacts, body: body_frames } =
+            bake(&self.bones, self.scale, &frames, &poses, (first, last), m[64..68].try_into()?)?;
         // Requirement 32 gives the clean-hit range in millimetres.
         // Only use a standalone distance test and its own damage record.
         let conditional = l.row(2, index(m, 32)?)?;
@@ -1469,69 +1555,14 @@ impl Source<'_> {
                         .map(|i| frames[i])
                         .collect();
                 }
-                let start = motion::pose(frames.first().context("empty reaction")?, self.scale).0;
-                // Model::place strips horizontal root travel. Preserve it
-                // for the simulation even when the shared bank draws the pose.
-                let end = motion::pose(frames.last().context("empty reaction")?, self.scale).0;
-                let mut previous = None;
-                let mut travel = Vec::with_capacity(frames.len());
-                let mut shapes = vec![];
-                let mut heights = Vec::with_capacity(frames.len());
-                let mut rig = self.bones.clone();
-                rig.truncate(21);
-                let mut peak = 0_f32;
-                let mut lift = None;
-                for (tick, frame) in frames.iter().enumerate() {
-                    let (pos, turns) = motion::pose(frame, self.scale);
-                    heights.push(pos[1].round() as i16);
-                    if tick < 4 {
-                        rig[0].t = pos;
-                        for (i, r) in turns {
-                            if let Some(b) = rig.get_mut(i) {
-                                b.turn = Some(r)
-                            }
-                        }
-                        shapes.push(body(&skeleton::world(&rig), pos)?);
-                    }
-                    // The first pose of a flinch is displaced relative to
-                    // the impact origin. Apply it on the same tick as the
-                    // first impulse. Large lateral steps keep their own base.
-                    // A wall clip starts with the body already in contact.
-                    let origin = if wall.is_some() {
-                        start
-                    } else {
-                        [
-                            if end[0].abs() < start[0].abs() { 0. } else { start[0] },
-                            0.,
-                            if end[2].abs() < start[2].abs() { 0. } else { start[2].max(0.) },
-                        ]
-                    };
-                    let prev = previous.replace(pos).unwrap_or(origin);
-                    travel.push([(pos[0] - prev[0]).round() as i16, (pos[2] - prev[2]).round() as i16]);
-                    // Root heights above a standing hip signal a launcher.
-                    // Ignore the small rebound already on the floor.
-                    let height = pos[1] / self.scale;
-                    peak = peak.max(height);
-                    if (peak > 1250. || wall.is_some_and(|s| s.fall)) && height >= 500. {
-                        lift = Some(tick as u16);
-                    }
+                let mut clip = receive(&self.bones, self.scale, &frames, wall.map(|s| s.fall))?;
+                if !shared {
+                    clip.frames = frames;
                 }
-                let frames = if shared { Vec::new() } else { frames };
-                reactions.insert(id, crate::book::Receiver { body: shapes, frames, travel, lift, heights });
+                reactions.insert(id, clip);
             }
         }
-        // The neutral face-up wake-up switches clips without restarting
-        // the frame counter. Keep the displacement across the seam.
-        let mut rise = Vec::new();
-        let mut previous = [0.; 3];
-        for (slot, range) in [(0x173, 0..10), (0x174, 10..30)] {
-            let clip = self.common.decode(self.common.offsets[slot])?;
-            for f in clip.get(range).context("short get-up clip")? {
-                let (pos, _) = motion::pose(f, self.scale);
-                rise.push([(pos[0] - previous[0]).round() as i16, (pos[2] - previous[2]).round() as i16]);
-                previous = pos;
-            }
-        }
+        let rise = rise(self.common, self.scale)?;
         Ok(Book {
             rise,
             skeleton: model[3].to_vec(),

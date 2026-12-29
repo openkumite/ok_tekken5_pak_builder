@@ -113,7 +113,14 @@ impl Writer {
         self.accessors.len() - 1
     }
     pub fn floats(&mut self, v: &[f32], width: usize) -> Result<usize> {
-        let shape = ["SCALAR", "VEC2", "VEC3", "VEC4"].get(width.wrapping_sub(1)).context("bad accessor width")?;
+        let shape = match width {
+            1 => "SCALAR",
+            2 => "VEC2",
+            3 => "VEC3",
+            4 => "VEC4",
+            16 => "MAT4",
+            _ => anyhow::bail!("bad accessor width"),
+        };
         ensure!(!v.is_empty() && v.len().is_multiple_of(width), "bad accessor length");
         ensure!(v.iter().all(|v| v.is_finite()), "bad number in an arena");
         let bytes: Vec<u8> = v.iter().flat_map(|v| v.to_le_bytes()).collect();

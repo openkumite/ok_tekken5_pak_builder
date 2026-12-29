@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 13;
+pub const VERSION: u32 = 14;
 
 // Fighter samples and shared effects use separate banks on the disc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -40,6 +40,17 @@ pub struct Prop {
     // Fragments that fly off. They can also be a part of the intact object.
     pub pieces: Vec<u16>,
 }
+
+// The soldiers of Tekken Force from the Tekken 4 disc. Their books join the
+// list of fighters behind the last one of Tekken 5.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Force {
+    pub soldiers: Vec<Book>,
+    // Motions the types share. A clip holds the 23 tracks of each pose.
+    pub clips: Vec<Vec<[[i16; 3]; 23]>>,
+}
+// Motion slots of a book that name such a clip.
+pub const CLIP: u16 = 0x2000;
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct Wall {
