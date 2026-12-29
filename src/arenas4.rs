@@ -28,6 +28,16 @@ pub fn wanted(path: &str) -> Option<String> {
     }
     let path = path.strip_prefix("assets/")?;
     let arena = ["t4/stage_", "stages/stage_", "t4/music/stage_"].iter().any(|p| path.starts_with(p));
+    // Tekken Force has stages, soldiers, pictures and songs of its own.
+    let force = [
+        "t4/force/",
+        "t4/ui/force_",
+        "t4/ui/hud_00.",
+        "t4/front/force_card_",
+        "t4/front/front.json",
+        "t4/music/force_",
+    ];
+    let arena = arena || force.iter().any(|p| path.starts_with(p));
     let card = path.strip_prefix("pictures/t4/select_").is_some_and(|p| p.starts_with(|c: char| c.is_ascii_digit()));
     (arena || card).then(|| path.into())
 }
@@ -69,15 +79,15 @@ fn level(stage: &Value, from: &dyn Vfs, to: &dyn Vfs) -> Result<Level> {
     Ok(Level { entry, ring: ground.walls, solid: ground.solid, props })
 }
 
-fn vec3(v: &Value) -> Vec3 {
+pub(crate) fn vec3(v: &Value) -> Vec3 {
     Vec3::from_array([0, 1, 2].map(|k| number(&v[k])))
 }
-fn number(v: &Value) -> f32 {
+pub(crate) fn number(v: &Value) -> f32 {
     v.as_f64().unwrap_or_default() as f32
 }
 
 // 128 is full strength on the PS2.
-fn air(scene: &Value) -> Value {
+pub(crate) fn air(scene: &Value) -> Value {
     let l = &scene["fighter_light"];
     let part = |v: &Value| (vec3(v) / 128.).to_array();
     let mut out = json!({
@@ -182,7 +192,7 @@ struct Part {
     mesh: Mesh,
 }
 
-struct Scenery<'a> {
+pub(crate) struct Scenery<'a> {
     source: &'a Source<'a>,
     out: Writer,
     looks: BTreeMap<String, usize>,
@@ -196,8 +206,10 @@ struct Scenery<'a> {
     // Nodes of the source that move, by their number there.
     kept: BTreeMap<usize, usize>,
     lift: f32,
-    hidden: BTreeSet<u16>,
+    pub(crate) hidden: BTreeSet<u16>,
     props: Vec<Prop>,
+    // The fight wanders through the whole scene instead of a ring.
+    pub(crate) long: bool,
 }
 
 fn matrix(node: &Value) -> Mat4 {
@@ -213,7 +225,7 @@ fn matrix(node: &Value) -> Mat4 {
 }
 
 impl<'a> Scenery<'a> {
-    fn new(source: &'a Source<'a>, lift: f32) -> Result<Self> {
+    pub(crate) fn new(source: &'a Source<'a>, lift: f32) -> Result<Self> {
         let nodes = source.list("nodes");
         let mut parents = vec![None; nodes.len()];
         for (i, n) in nodes.iter().enumerate() {
@@ -257,6 +269,7 @@ impl<'a> Scenery<'a> {
             lift,
             hidden: BTreeSet::new(),
             props: vec![],
+            long: false,
         };
         this.breakable();
         Ok(this)
@@ -314,7 +327,7 @@ impl<'a> Scenery<'a> {
         }
     }
 
-    fn read(&mut self) -> Result<()> {
+    pub(crate) fn read(&mut self) -> Result<()> {
         // The PS2 draws the world, then the objects in turn.
         let nodes = self.source.list("nodes");
         let world = |i: &usize| !nodes[*i]["name"].as_str().is_some_and(|n| n.contains("_world"));
@@ -420,7 +433,7 @@ impl<'a> Scenery<'a> {
                 Layer::Solid
             } else if z0 {
                 Layer::Back(prim["extras"]["ps2_order"].as_u64().unwrap_or_default() as u32)
-            } else if level && kept.is_none() && mesh.bounds().1.y < 0.3 {
+            } else if level && kept.is_none() && (self.long || mesh.bounds().1.y < 0.3) {
                 Layer::Ground
             } else {
                 Layer::Air
@@ -578,9 +591,15 @@ impl<'a> Scenery<'a> {
         for &t in &mesh.tris {
             let p = t.map(|i| mesh.pos[i as usize]);
             let c = (p[0] + p[1] + p[2]) / 3.;
-            let near = c.xz().length() < 18.;
-            let size = if near { 4. } else { 60. };
-            let low = p.iter().all(|p| p.y <= 0.04);
+            let near = !self.long && c.xz().length() < 18.;
+            let size = if self.long {
+                12.
+            } else if near {
+                4.
+            } else {
+                60.
+            };
+            let low = !self.long && p.iter().all(|p| p.y <= 0.04);
             let cell = [(c.x / size).floor() as i32, (c.z / size).floor() as i32, i32::from(near) * 2 + i32::from(low)];
             cells.entry(if low { [0, 0, cell[2]] } else { cell }).or_default().push(t);
         }
@@ -641,7 +660,7 @@ impl<'a> Scenery<'a> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<Vec<u8>> {
+    pub(crate) fn finish(mut self) -> Result<Vec<u8>> {
         let mut parts = std::mem::take(&mut self.parts);
         parts.sort_by_key(|p| p.layer);
         for mut p in parts {
@@ -825,6 +844,8 @@ mod tests {
             "assets/stages/stage_200_p1.glb",
             "assets/t4/music/stage_03.flac",
             "assets/pictures/t4/select_03_0.png",
+            "assets/t4/force/stage_12.json",
+            "assets/t4/ui/force_04.png",
         ] {
             assert_eq!(wanted(path).as_deref(), path.strip_prefix("assets/"));
         }

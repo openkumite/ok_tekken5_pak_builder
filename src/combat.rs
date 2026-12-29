@@ -1649,6 +1649,11 @@ fn walls(data: &[u8]) -> Result<Vec<Wall>> {
     Ok(out)
 }
 
+/// The motions all fighters share.
+pub fn common(disc: &Disc) -> Result<Vec<u8>> {
+    file(disc, 18)
+}
+
 pub fn add(
     disc: &Disc,
     files: &dyn Vfs,
@@ -1656,8 +1661,9 @@ pub fn add(
     mut arcade: serde_json::Value,
     within: serde_json::Value,
     levels: Vec<crate::arenas4::Level>,
+    force: serde_json::Value,
 ) -> Result<()> {
-    let bytes = file(disc, 18)?;
+    let bytes = common(disc)?;
     let common = Bank::parse(&bytes)?;
     let mut fighters = vec![];
     let mut scenes = vec![];
@@ -1692,6 +1698,7 @@ pub fn add(
     arcade["scenes"] = serde_json::json!(scenes);
     index["arcade"] = arcade;
     index["within"] = within;
+    index["force"] = force;
     index["locked"] = locked.into();
     index["combat"] = serde_json::json!({"file":"t5/combat.t5","version":crate::book::VERSION});
     files.write("manifest.json", &serde_json::to_vec(&index)?)

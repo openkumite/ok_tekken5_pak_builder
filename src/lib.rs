@@ -1,6 +1,7 @@
 //! The CLI and OpenKumite's installable module share one disc-to-pak pipeline.
 mod arcade;
 mod arenas4;
+mod assault;
 #[path = "../game/src/book.rs"]
 mod book;
 mod cloth;
@@ -67,6 +68,9 @@ pub const GAME: Game = Game {
 
 pub struct Tekken5;
 
+// The arenas and the manifest entry of Tekken Force.
+type Levels = (Vec<arenas4::Level>, serde_json::Value);
+
 // Pak::take adds assets/ itself. Keep the converter's manifest separate from
 // the engine manifest that Pak::new writes at the root.
 fn destination(path: &str) -> Option<String> {
@@ -79,7 +83,7 @@ fn destination(path: &str) -> Option<String> {
 impl Tekken5 {
     // The converter of the second disc has no switch for the arenas alone.
     // Let it run, but keep nothing else of what it writes.
-    fn arenas(&self, from: &Sources, job: &Job, to: &dyn Vfs) -> Result<Vec<arenas4::Level>> {
+    fn arenas(&self, from: &Sources, job: &Job, to: &dyn Vfs, common: &[u8]) -> Result<Levels> {
         let source = from.get(ARENAS).context("the t4 disc is missing")?;
         let mut skip: Vec<_> = source.skip.iter().map(String::as_str).collect();
         skip.push("movies");
@@ -90,8 +94,10 @@ impl Tekken5 {
         ok_tekken4_converter::pack::convert(&job.ctx(&dest), disc.data()?, &skip)?;
         (job.log)("[t4] Preparing the arenas for Tekken 5");
         let levels = arenas4::add(&files, to, || job.go())?;
+        (job.log)("[t4] Preparing Tekken Force");
+        let force = assault::add(&files, to, common, || job.go())?;
         files.remove_all("")?;
-        Ok(levels)
+        Ok((levels, force))
     }
 }
 
@@ -133,8 +139,12 @@ impl PakBuilder for Tekken5 {
         job.go()?;
         (job.log)("[t5] Converting all five Devil Within stages");
         let within = within::add(&disc, &files, || job.go())?;
-        let levels = if from.contains_key(ARENAS) { self.arenas(from, job, &files)? } else { vec![] };
-        combat::add(&disc, &files, locked, labels, within, levels)?;
+        let (levels, force) = if from.contains_key(ARENAS) {
+            self.arenas(from, job, &files, &combat::common(&disc)?)?
+        } else {
+            Default::default()
+        };
+        combat::add(&disc, &files, locked, labels, within, levels, force)?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;

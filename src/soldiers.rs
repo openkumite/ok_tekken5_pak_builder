@@ -16,7 +16,6 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub const FILE: &str = "t4/force.t5";
 pub const TYPES: usize = 6;
 const TRACKS: usize = 23;
 
@@ -418,8 +417,8 @@ impl Pool {
     }
 }
 
-/// Converts the six types. Returns the paths of their models.
-pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &[u8]) -> Result<Vec<String>> {
+/// Converts the six types. Returns their data and the paths of their models.
+pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &[u8]) -> Result<(Force, Vec<String>)> {
     let common = Bank::parse(common)?;
     let mut pool = Pool::default();
     let mut soldiers = vec![];
@@ -467,8 +466,7 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &[u8]) -> Result<Vec<String>> {
         files.push(file);
         soldiers.push(book);
     }
-    to.write(FILE, &postcard::to_allocvec(&Force { soldiers, clips: pool.clips })?)?;
-    Ok(files)
+    Ok((Force { soldiers, clips: pool.clips, stages: vec![] }, files))
 }
 
 #[cfg(test)]

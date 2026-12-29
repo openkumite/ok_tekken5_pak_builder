@@ -48,6 +48,29 @@ pub struct Force {
     pub soldiers: Vec<Book>,
     // Motions the types share. A clip holds the 23 tracks of each pose.
     pub clips: Vec<Vec<[[i16; 3]; 23]>>,
+    pub stages: Vec<Ground>,
+}
+
+// What the fighters of a Tekken Force stage stand on and run into, in
+// metres. Doors name their walls by number.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Ground {
+    pub walls: Vec<Wall>,
+    pub floor: Vec<[[f32; 3]; 3]>,
+    pub barriers: Vec<Barrier>,
+}
+
+// An object that breaks. A locked one stands until the script frees it.
+#[derive(Default, Serialize, Deserialize)]
+pub struct Barrier {
+    pub id: i16,
+    pub locked: bool,
+    pub health: u16,
+    pub walls: Vec<u16>,
+    // Nodes of the scene that go and those that appear.
+    pub intact: Vec<u16>,
+    pub broken: Vec<u16>,
+    pub pieces: Vec<u16>,
 }
 // Motion slots of a book that name such a clip.
 pub const CLIP: u16 = 0x2000;
