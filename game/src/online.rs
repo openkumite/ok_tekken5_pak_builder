@@ -321,6 +321,12 @@ impl Link {
                 };
                 let g = &mut self.guests[k];
                 g.heard = self.clock;
+                // The match began before this guest learned its seat. It takes
+                // the start of the match only after that.
+                if self.state == State::Playing && !g.playing {
+                    let seat = g.seat as u8;
+                    send(peer, &Message::Lobby { seat, setup: self.setup, clock: self.clock });
+                }
                 if self.state == State::Lobby {
                     self.setup.picks[g.seat] = pick;
                     if echo > 0 && echo <= self.clock {

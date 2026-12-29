@@ -3773,4 +3773,4 @@ fn disc_wall_hits_work_for_every_fighter_and_arena() -> Result<()> {
 }
 
 #[path = "group_tests.rs"]
-mod group;
+pub mod group;

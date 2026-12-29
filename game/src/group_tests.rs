@@ -111,14 +111,14 @@ fn a_guard_covers_the_front_only() {
     assert_eq!(hit(2), LIFE - 8);
 }
 
-fn setup(kind: Kind) -> Setup {
+pub fn setup(kind: Kind) -> Setup {
     let picks = [0; 4].map(|id| Pick { id, costume: 0 });
     Setup { kind, picks, human: [true, false, false, false], arena: 0, seed: 0, delay: 0 }
 }
 
 // Serve the network calls of this thread with a socket of its own. Every
 // LOST-th packet disappears on the way out.
-fn wire(port: u16, lost: u32) {
+pub fn wire(port: u16, lost: u32) {
     let mut socket: Option<UdpSocket> = None;
     let mut peers = vec![];
     let mut count = 0;

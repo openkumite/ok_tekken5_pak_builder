@@ -5,11 +5,13 @@ use crate::{
         Event,
         raid::{BOSS, HEROES, Raid, Scene},
     },
+    online::{Kind, Link as Net, State},
     raid_bot::walker,
+    tests::group::{setup, wire},
 };
 
 use kumite_sdk::{self as sdk, Call, Input};
-use std::{fs::File, io::BufReader};
+use std::{fs::File, io::BufReader, time::Duration};
 
 fn catalog() -> Option<Catalog> {
     let path = std::env::var_os("OK_T5_PAK")?;
@@ -159,4 +161,82 @@ fn how_hard_the_stages_are() {
             });
         }
     });
+}
+
+// One device of an online game: the bot of its seat plays a real stage.
+fn device(stage: usize, port: u16, seat: usize, guests: usize, lost: u32, ready: &std::sync::Barrier) -> Vec<u32> {
+    let ticks = 3000u32;
+    let data = catalog().unwrap();
+    let land = data.land.clone().unwrap();
+    wire(port, lost);
+    ready.wait();
+    let setup = setup(Kind::Force);
+    let mut net = if seat == 0 {
+        Net::host(setup, 7).unwrap()
+    } else {
+        std::thread::sleep(Duration::from_millis(40 * seat as u64));
+        Net::join("host", setup.picks[0], setup, 7).unwrap()
+    };
+    let mut raid: Option<Raid> = None;
+    let mut path = None;
+    let mut hashes = vec![];
+    for t in 0..ticks * 6 {
+        std::thread::sleep(Duration::from_micros(1500));
+        net.poll().unwrap();
+        if net.state == State::Lobby && net.setup.human.iter().filter(|h| **h).count() == guests + 1 && t > 80 {
+            net.start(99);
+        }
+        if net.state != State::Playing {
+            continue;
+        }
+        let r = raid.get_or_insert_with(|| {
+            let mut r = Raid::new(
+                &[10, 16, 26, 30][..=guests],
+                [3, 26, 14, 8],
+                data.combat.clone(),
+                land.clone(),
+                net.setup.seed,
+            );
+            r.enter(stage);
+            r
+        });
+        // Players stand in the order of their seats here.
+        let play = r.scene == Scene::Play;
+        net.press(if play { walker(r, net.seat, r.clock, &mut path) } else { u16::from(t.is_multiple_of(8)) * 4 });
+        for _ in 0..if net.behind() { 2 } else { 1 } {
+            let Some(pads) = net.next(|| r.hash()) else { break };
+            r.tick(&Input { pads, ..Input::default() });
+            hashes.push(r.hash());
+        }
+        if hashes.len() as u32 >= ticks {
+            for _ in 0..150 {
+                std::thread::sleep(Duration::from_millis(2));
+                if net.poll().is_err() {
+                    break;
+                }
+            }
+            println!("seat {seat}: {} felled, score {}", r.rules.kills, r.rules.score);
+            return hashes;
+        }
+    }
+    panic!("seat {seat} stopped at {} in state {:?}", hashes.len(), net.state)
+}
+
+#[test]
+fn devices_stay_together_in_tekken_force() {
+    if catalog().is_none() {
+        return;
+    }
+    for (stage, port, guests, lost) in [(0, 47_721, 1, 0), (1, 47_722, 3, 7), (3, 47_723, 2, 5)] {
+        let ready = std::sync::Barrier::new(guests + 1);
+        let runs: Vec<_> = std::thread::scope(|s| {
+            let ready = &ready;
+            let seats = (0..=guests).map(|seat| s.spawn(move || device(stage, port, seat, guests, lost, ready)));
+            seats.collect::<Vec<_>>().into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        for run in &runs {
+            let same = run.iter().zip(&runs[0]).position(|(a, b)| a != b);
+            assert_eq!(same, None, "stage {} with {guests} guests drifts apart", stage + 1);
+        }
+    }
 }
