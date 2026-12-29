@@ -71,7 +71,7 @@ impl Screen {
                 let shift = if turned { -0.095 } else { 0.095 } * w;
                 let uv = if turned { [1., 0., -1., 1.] } else { FULL };
                 let at = [x + shift - w / 2., 17., w, w * 1.06];
-                self.image(pick.id as u32, at, uv, [238, 238, 238, 255]);
+                self.image(data.look(pick) as u32, at, uv, [238, 238, 238, 255]);
             } else {
                 self.pic(front::face(pick.id), [x - 130., 150., 260., 278.]);
             }
@@ -86,7 +86,7 @@ impl Screen {
             }
             let x = edge + 160. + 320. * column as f32;
             let y = if versus { 821. } else { 420. };
-            let id = p.picks[seat].id;
+            let id = data.look(p.picks[seat]);
             self.nameplate(id, x, y, 0.72);
             let who = if p.cpu[seat] && !p.force { "CPU".to_owned() } else { format!("{}P", seat + 1) };
             self.body(x, y + 80., 26., Align::Center, tint(teams, seat), &who);
@@ -388,6 +388,7 @@ impl Screen {
                 lamps: lamps.then_some(m.f.goal),
                 wins: if lamps { m.wins[usize::from(m.seats[i].team)] } else { 0 },
                 name: true,
+                other: false,
                 tint,
             },
         );

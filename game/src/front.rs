@@ -385,7 +385,7 @@ impl Screen {
             let small = !versus && p.id >= FACES.len();
             if data.model(p).portrait.is_some() {
                 self.image(
-                    p.id as u32,
+                    data.look(p) as u32,
                     if small {
                         // The close pictures of the guests end above the faces.
                         [x + shift * 0.55 - 265., 0., 530., 562.]
@@ -398,7 +398,7 @@ impl Screen {
             } else {
                 self.pic(face(p.id), [x - 184., 72., 368., 394.]);
             }
-            let (plate, width) = self.plate(p.id);
+            let (plate, width) = self.plate(data.look(p));
             let w = width * 2.;
             if (!g.ranked() && (!versus || (g.story.is_none() && vs_time >= 24))) || (g.ranked() && !versus && i == 1) {
                 self.pic(plate, [x - w / 2., if versus { 821. } else { 405. }, w, 69.]);
@@ -520,7 +520,7 @@ impl Screen {
             for (i, p) in g.picks.iter().enumerate() {
                 if data.model(*p).portrait.is_some() {
                     let (x, uv) = if i == 0 { (-160., FULL) } else { (480., [1., 0., -1., 1.]) };
-                    self.image(p.id as u32, [x, 40., 960., 1017.], uv, WHITE);
+                    self.image(data.look(*p) as u32, [x, 40., 960., 1017.], uv, WHITE);
                 } else {
                     self.pic(face(p.id), [i as f32 * 640. + 100., 180., 440., 470.]);
                 }

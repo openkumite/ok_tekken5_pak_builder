@@ -60,6 +60,8 @@ pub const FORCE: u32 = 850;
 pub const GUEST: u32 = 910;
 
 struct Screen {
+    // Whether a side wears a costume with a name of its own.
+    other: [bool; 2],
     out: Vec<Draw>,
     scale: f32,
     sy: f32,
@@ -81,6 +83,8 @@ struct Gauge {
     lamps: Option<u8>,
     wins: u8,
     name: bool,
+    // The costume has a name of its own.
+    other: bool,
     tint: Color,
 }
 impl Screen {
@@ -226,6 +230,7 @@ impl Screen {
                 lamps: (f.mode != Mode::Practice).then_some(f.goal),
                 wins: f.wins[i],
                 name: f.ranked.as_ref().is_none_or(|s| s.story),
+                other: self.other[i],
                 tint: HUD_TINT,
             },
         );
@@ -284,7 +289,7 @@ impl Screen {
         }
         if p.fighter >= crate::FIGHTERS {
             // The letters of the select screen at half their size.
-            let (plate, w) = self.guest(p.fighter, 0);
+            let (plate, w) = self.guest(if g.other { crate::OTHER } else { p.fighter }, 0);
             self.image(plate, below([if flip { 1239. - w } else { 45. }, 112.5, w, 36.]), FULL, g.tint);
             return;
         }
@@ -366,7 +371,7 @@ impl Screen {
             (41, 128),
             (71, 232),
         ];
-        let id = f.players[side].fighter;
+        let id = if self.other[side] { crate::OTHER } else { f.players[side].fighter };
         let (plate, width) =
             NAMES.get(id).map_or_else(|| self.guest(id, 1), |&(n, width)| (ROUND + n, f32::from(width)));
         let w = width * 2.55;
@@ -503,7 +508,12 @@ impl Screen {
 pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
     let touch = g.touch;
     let plates = |g: &crate::Guests| g.names.iter().zip(&g.wins).map(|(n, w)| [n.width, w.width]).collect();
-    let guests = data.guests.as_ref().map(plates).unwrap_or_default();
+    let other = g.picks.map(|p| data.look(p) == crate::OTHER);
+    let mut guests: Vec<[f32; 2]> = data.guests.as_ref().map(plates).unwrap_or_default();
+    if let Some(o) = data.guests.as_ref().and_then(|g| g.other.as_ref()) {
+        guests.resize(crate::GUESTS, [0.; 2]);
+        guests.push([o.name.width, o.win.width]);
+    }
     let scale = (w / 1280.).min(h / 720.);
     // The pause menus and the command list keep their shape over the fight. The
     // meters span the screen.
@@ -513,6 +523,7 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
     let action = g.raid().is_some_and(crate::view::raid_shows);
     let mut s = if g.page == Page::Gallery || g.page == Page::Clear {
         Screen {
+            other,
             out: vec![],
             scale,
             sy: scale,
@@ -524,10 +535,11 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
     } else if !menu
         && (action || matches!(g.page, Page::Battle | Page::Melee | Page::Continue | Page::GameOver | Page::Rankings))
     {
-        Screen { out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0., touch, guests }
+        Screen { other, out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0., touch, guests }
     } else {
         let scale = (w / 1280.).min(h / 960.);
         Screen {
+            other,
             out: vec![],
             scale,
             sy: scale,

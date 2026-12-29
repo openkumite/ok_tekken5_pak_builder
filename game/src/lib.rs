@@ -71,6 +71,8 @@ const LEFT: [[&str; 3]; 2] = [["DEV", "GON", ""], ["JUN", "MIC", "KUN"]];
 const RIGHT: [[&str; 3]; 2] = [["UNK", "OGR", "TOG"], ["", "DRB", ""]];
 // The most guests a pak can have.
 const GUESTS: usize = 9;
+// The number of a costume that shows as another fighter.
+const OTHER: usize = FIGHTERS + GUESTS;
 const JINPACHI: usize = 32;
 const ROGER: usize = 22;
 
@@ -136,6 +138,14 @@ struct Guests {
     wins: Vec<Plate>,
     // One more costume for Roger Jr.
     alex: Option<Costume>,
+    // A costume with a name and a portrait of its own.
+    other: Option<Other>,
+}
+#[derive(Deserialize)]
+struct Other {
+    costume: usize,
+    name: Plate,
+    win: Plate,
 }
 #[derive(Deserialize)]
 struct Plate {
@@ -363,6 +373,12 @@ impl Catalog {
     }
     fn worn(&self, g: &Session) -> Option<&Item> {
         self.items(g.picks[0]).nth(g.item.checked_sub(1)?)
+    }
+    // Whose name and portrait to show.
+    fn look(&self, p: Pick) -> usize {
+        let other = self.guests.as_ref().and_then(|g| g.other.as_ref());
+        let own = other.is_some_and(|o| self.roster[p.id].first + p.costume == o.costume);
+        if own { OTHER } else { p.id }
     }
     fn model(&self, p: Pick) -> &Costume {
         let person = &self.roster[p.id];
@@ -907,7 +923,8 @@ impl Session {
                         self.go(if side == 0 { Page::Menu } else { Page::Select(0) })
                     }
                     _ if confirm => {
-                        if key == Key::Button(2) && data.roster[p.id].count > 1 {
+                        // Cross stands for the second costume, unless another is chosen.
+                        if key == Key::Button(2) && p.costume == 0 && data.roster[p.id].count > 1 {
                             p.costume = 1;
                         }
                         if self.cursor == 9 {

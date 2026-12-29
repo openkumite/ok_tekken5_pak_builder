@@ -113,6 +113,9 @@ pub const GUESTS: [Guest; 7] = [
     // The last costume is Angel.
     Guest { name: "Devil", plate: "DEVIL", tag: "DEV", body: 29, moveset: 27, models: &[663, 669, 666] },
 ];
+// A costume of Devil with a name and a portrait of its own.
+const ANGEL: u16 = 666;
+const ANGEL_BODY: usize = 38;
 // Another costume of Roger Jr.
 pub const ALEX: u16 = 570;
 
@@ -891,7 +894,7 @@ impl Fighter<'_> {
     fn book(&self, common: &Bank) -> Result<Book> {
         let states = self.footwork()?;
         let openers = self.links(self.named(self.basics.stand)?)?;
-        let mut sequences: Vec<Sequence> = vec![];
+        let mut sequences: Vec<(Sequence, bool)> = vec![];
         let mut known = HashMap::new();
         let base = std::iter::once(self.basics.stand);
         for state in base.chain(states.keys().copied().filter(|&k| k != self.basics.stand)) {
@@ -904,21 +907,22 @@ impl Fighter<'_> {
                 }
                 let Some(command) = self.sequence(c) else { continue };
                 let k = *known.entry((c.cmd, c.dest)).or_insert_with(|| {
-                    sequences.push(command);
+                    // One step alone is still no plain command.
+                    sequences.push((command, c.cmd >= 0x8000));
                     sequences.len() - 1
                 });
-                sequences[k].states.push(state);
+                sequences[k].0.states.push(state);
             }
         }
         let (mut techniques, mut throws) = (vec![], vec![]);
-        for mut s in sequences {
+        for (mut s, listed) in sequences {
             if s.states.first() == Some(&self.basics.stand) {
                 s.states.clear();
             }
             let Some(m) = self.get(s.input.to) else { continue };
             if self.grabs(m) {
                 throws.extend(self.throw(&s, 2)?);
-            } else if !s.prefix.is_empty() && self.playable(s.input.to)? {
+            } else if listed && self.playable(s.input.to)? {
                 techniques.push(s);
             }
         }
@@ -1708,6 +1712,17 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
             }
             let file = format!("ttt/characters/{id}.glb");
             to.write(&file, &body.out.finish()?)?;
+            let mut portrait = portrait.clone();
+            if id == ANGEL {
+                let bust = art(front.portraits.get(ANGEL_BODY).context("no portrait of Angel")?)?;
+                portrait = save("portrait_angel", &plates::portrait(&bust))?;
+                let [name, win] = [("name_angel", Font::Name), ("win_angel", Font::Winner)].map(|(kind, font)| {
+                    let p = font.plate(to, "ANGEL")?;
+                    anyhow::Ok(json!({"file": save(kind, &p)?, "width": p.w}))
+                });
+                index["guests"]["other"] = json!({"costume": index["fighters"].as_array().map_or(0, Vec::len),
+                    "name": name?, "win": win?});
+            }
             let list = index["fighters"].as_array_mut().context("no fighters")?;
             list.push(json!({
                 "costume": list.len(), "name": format!("{} {}", g.name, n + 1), "file": file, "portrait": portrait,
@@ -1947,6 +1962,10 @@ mod tests {
                 scale,
             };
             let b = f.book(&bank).with_context(|| g.name)?;
+            for t in &b.techniques {
+                let i = &t.input;
+                println!("  technique {:?} buttons {:04b} dir {} to {}", t.prefix, i.buttons, i.directions, i.to);
+            }
             let reach = |s: &Strike| s.contacts.iter().map(|c| c[2]).max().unwrap_or(0);
             println!(
                 "{}: bones {} openers {} states {} strikes {} ({} hit) techniques {} throws {} {:?} reactions {} clips {}",

@@ -336,8 +336,15 @@ pub fn portraits(data: &Catalog) -> Result<()> {
             }
         }
     }
-    for (i, person) in data.roster.iter().enumerate() {
-        if let Some(file) = &data.fighters[person.first].portrait {
+    let other = data.guests.as_ref().and_then(|g| g.other.as_ref());
+    if let Some(o) = other {
+        for (kind, p) in [&o.name, &o.win].into_iter().enumerate() {
+            picture(crate::ui::GUEST + 10 + 10 * kind as u32 + crate::GUESTS as u32, &p.file)?;
+        }
+    }
+    let first = data.roster.iter().map(|p| p.first).enumerate();
+    for (i, costume) in first.chain(other.map(|o| (crate::OTHER, o.costume))) {
+        if let Some(file) = &data.fighters[costume].portrait {
             let img = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
             ensure!(sdk::texture(i as u32, [img.width(), img.height()], true, &img), "Cannot load {file}");
         }
