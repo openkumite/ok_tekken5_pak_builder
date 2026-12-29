@@ -759,9 +759,14 @@ impl Fighter<'_> {
                 State { step: None, attacks: self.links(m)?, next: vec![], end: self.length(m)?.max(1), rest };
             todo.push_back(rest);
             for c in self.cancels(m)? {
-                let code = if matches!(c.cmd, 0x8001 | 0x8002) { c.cmd } else { directions(c.cmd) };
+                let dash = matches!(c.cmd, 0x8001 | 0x8002);
+                let code = if dash { c.cmd } else { directions(c.cmd) };
+                // One input may stand for a side and its diagonals. Those with
+                // up alone are jumps.
+                let code = if !dash && code & 0x7e != 0 { code & 0x7e } else { code };
                 let plain = c.cmd >= 0x8000 || c.cmd & 0x401f == 0x10;
-                if !plain || code == 0 || (128..0x8000).contains(&code) || c.cond != 0 || c.kind == "end" {
+                let always = c.cond == 0 || dash && c.cond == 37;
+                if !plain || code == 0 || (128..0x8000).contains(&code) || !always || c.kind == "end" {
                     continue;
                 }
                 if c.win_start > c.win_end || !self.get(c.dest).is_some_and(|m| m.active[0] == 0) {
@@ -1769,6 +1774,7 @@ mod tests {
             let common = Bank::parse(&bytes)?;
             let f = Fighter { bones: &body.bones, ..f };
             let b = f.book(&common).with_context(|| format!("book of {name}"))?;
+            assert!(b.states.len() > 30 && b.strikes.len() > 90, "{name} lacks moves");
             eprintln!(
                 "  {} openers, {} states, {} strikes, {} techniques, {} throws, {} reactions",
                 b.openers.len(),
