@@ -237,7 +237,7 @@ impl Arcade {
         self.count = count;
         if let Some(bytes) = sdk::saved(SAVE)
             && let Ok((1, gold, records)) = serde_json::from_slice::<(u8, u32, Vec<Record>)>(&bytes)
-            && matches!(records.len(), FIGHTERS | SEATS)
+            && (FIGHTERS..=SEATS).contains(&records.len())
             && records.iter().all(|r| r.rank < 26 && (-2..=2).contains(&r.points))
         {
             self.records[..records.len()].copy_from_slice(&records);

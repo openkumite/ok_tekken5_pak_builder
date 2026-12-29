@@ -207,7 +207,7 @@ impl Session {
         let mut slot = data.slot_of(pick.id);
         for _ in 0..data.slots() {
             slot = cycle(slot, delta, data.slots());
-            if data.selectable(slot) {
+            if data.selectable(slot) && data.shown(slot) {
                 break;
             }
         }

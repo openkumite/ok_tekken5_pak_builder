@@ -62,12 +62,15 @@ const VS_TICKS: u32 = 105;
 const LEVEL_SAVE: &str = "difficulty";
 const JIN: usize = 10;
 const FIRST_STAGE: usize = 9; // Acid Rain
-// Fighters of this game. The guests of another disc follow them, and stand
-// in a column of their own on either side of the others.
+// Fighters of this game. The guests of other discs follow them, and stand
+// in columns of their own on either side of the others.
 const FIGHTERS: usize = GRID.len();
 const COSTUMES: usize = 80;
-const SIDES: [[usize; 3]; 2] = [[33, 35, 34], [38, 36, 37]];
-const GUESTS: usize = 6;
+// Outer columns first. A column of one fighter has its face in the middle.
+const LEFT: [[&str; 3]; 2] = [["GON"; 3], ["JUN", "MIC", "KUN"]];
+const RIGHT: [[&str; 3]; 2] = [["UNK", "OGR", "TOG"], ["DRB"; 3]];
+// The most guests a pak can have.
+const GUESTS: usize = 8;
 const JINPACHI: usize = 32;
 const ROGER: usize = 22;
 
@@ -86,7 +89,7 @@ struct Catalog {
     within: Option<within::Assets>,
     // Tekken Force needs the Tekken 4 disc too.
     force: Option<ForceIndex>,
-    // Fighters of Tekken Tag Tournament need that disc.
+    // Fighters of Tekken Tag Tournament and Tekken 3 need those discs.
     guests: Option<Guests>,
     fighters: Vec<Costume>,
     stages: Vec<Stage>,
@@ -126,11 +129,13 @@ struct Tune {
 }
 #[derive(Deserialize)]
 struct Guests {
+    // Three letters for each.
+    tags: Vec<String>,
     faces: Vec<String>,
     names: Vec<Plate>,
     wins: Vec<Plate>,
     // One more costume for Roger Jr.
-    alex: Costume,
+    alex: Option<Costume>,
 }
 #[derive(Deserialize)]
 struct Plate {
@@ -260,14 +265,18 @@ impl Catalog {
             .context("Rebuild the pak with builder v0.6 or later for disc fight data")?;
         let mut combat: book::Combat = postcard::from_bytes(&bytes)?;
         ensure!(
-            data.roster.len() == FIGHTERS + if data.guests.is_some() { GUESTS } else { 0 }
+            data.roster.len() == FIGHTERS + data.guests.as_ref().map_or(0, |g| g.tags.len())
                 && combat.fighters.len() == data.roster.len()
                 && [combat.arenas.len(), combat.solid.len(), combat.props.len()] == [data.stages.len(); 3],
             "Incomplete combat data"
         );
         if let Some(g) = &data.guests {
-            ensure!([g.faces.len(), g.names.len(), g.wins.len()] == [GUESTS; 3], "Incomplete guest fighters");
-            data.roster[ROGER].count += 1;
+            let count = g.tags.len();
+            ensure!(
+                count <= GUESTS && [g.faces.len(), g.names.len(), g.wins.len()] == [count; 3],
+                "Incomplete guest fighters"
+            );
+            data.roster[ROGER].count += usize::from(g.alex.is_some());
         }
         if let Some(index) = &data.force {
             data.land = Some(Rc::new(index.load(&mut combat)?));
@@ -281,23 +290,39 @@ impl Catalog {
         let own = GRID.iter().position(|&id| id == self.fighter_at(slot));
         !self.locked || own.is_none_or(|slot| slot >= COLUMNS && !matches!(slot, 16 | 27))
     }
+    fn guest(&self, tag: &str) -> Option<usize> {
+        Some(FIGHTERS + self.guests.as_ref()?.tags.iter().position(|t| t == tag)?)
+    }
+    // The columns of the discs that this pak has.
+    fn side(&self, of: &'static [[&'static str; 3]; 2]) -> impl Iterator<Item = [usize; 3]> {
+        of.iter().filter_map(|c| {
+            let [a, b, c] = c.map(|tag| self.guest(tag));
+            Some([a?, b?, c?])
+        })
+    }
+    // A fighter alone in a column stands in its middle row.
+    fn shown(&self, slot: usize) -> bool {
+        let (row, columns) = (slot / self.columns(), self.columns());
+        row == 1 || self.fighter_at(slot) != self.fighter_at(columns + slot % columns)
+    }
     fn columns(&self) -> usize {
-        COLUMNS + if self.guests.is_some() { 2 } else { 0 }
+        COLUMNS + self.side(&LEFT).count() + self.side(&RIGHT).count()
     }
     fn slots(&self) -> usize {
         self.columns() * (GRID.len() / COLUMNS)
     }
     fn fighter_at(&self, slot: usize) -> usize {
         let (row, column) = (slot / self.columns(), slot % self.columns());
-        match (&self.guests, column) {
-            (None, _) => GRID[slot],
-            (_, 0) => SIDES[0][row],
-            (_, c) if c > COLUMNS => SIDES[1][row],
-            _ => GRID[row * COLUMNS + column - 1],
+        let left = self.side(&LEFT).count();
+        match column.checked_sub(left) {
+            None => self.side(&LEFT).nth(column),
+            Some(c) if c >= COLUMNS => self.side(&RIGHT).nth(c - COLUMNS),
+            Some(c) => return GRID[row * COLUMNS + c],
         }
+        .map_or(0, |c| c[row])
     }
     fn slot_of(&self, id: usize) -> usize {
-        (0..self.slots()).find(|&n| self.fighter_at(n) == id).unwrap_or(0)
+        (0..self.slots()).find(|&n| self.fighter_at(n) == id && self.shown(n)).unwrap_or(0)
     }
     fn next_fighter(&self, id: usize, key: Key, delta: isize) -> usize {
         let mut slot = self.slot_of(id);
@@ -310,7 +335,9 @@ impl Catalog {
                 // Team Battle advances through the whole roster in reading order.
                 _ => cycle(slot, 1, self.slots()),
             };
-            if self.selectable(slot) {
+            // Any row leads to a fighter alone in a column.
+            let there = self.shown(slot) || matches!(key, Key::Left | Key::Right);
+            if there && self.selectable(slot) {
                 return self.fighter_at(slot);
             }
         }
@@ -334,8 +361,8 @@ impl Catalog {
     }
     fn model(&self, p: Pick) -> &Costume {
         let person = &self.roster[p.id];
-        match &self.guests {
-            Some(g) if p.id == ROGER && p.costume + 1 == person.count => &g.alex,
+        match self.guests.as_ref().and_then(|g| g.alex.as_ref()) {
+            Some(alex) if p.id == ROGER && p.costume + 1 == person.count => alex,
             _ => &self.fighters[person.first + p.costume],
         }
     }

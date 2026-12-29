@@ -67,8 +67,13 @@ pub(super) fn face(id: usize) -> u32 {
 }
 // The corner of a face on the page.
 pub(super) fn place(data: &Catalog, n: usize) -> [f32; 2] {
-    let columns = data.columns();
-    [632. - 48. * columns as f32 + (n % columns) as f32 * 96., 529. + (n / columns) as f32 * 114.]
+    let (columns, size) = (data.columns(), face_size(data));
+    let x = 632. + (-48. * columns as f32 + (n % columns) as f32 * 96.) * size;
+    [x, 529. + (n / columns) as f32 * 114. * size]
+}
+// More than thirteen columns only fit on the page in a smaller size.
+pub(super) fn face_size(data: &Catalog) -> f32 {
+    (13. / data.columns() as f32).min(1.)
 }
 fn glyph(c: char) -> Option<(u16, u16, u16, u16)> {
     // Ink bounds within texture 12/2, excluding the outline.
@@ -307,22 +312,29 @@ impl Screen {
         }
     }
     pub(super) fn faces(&mut self, data: &Catalog, chosen: &[usize]) {
+        let size = face_size(data);
         for n in 0..data.slots() {
             let id = data.fighter_at(n);
-            if !data.selectable(n) && matches!(id, 9 | 13) {
+            if !data.shown(n) || !data.selectable(n) && matches!(id, 9 | 13) {
                 continue;
             }
             let [x, y] = place(data, n);
             let hidden = !data.selectable(n);
             let tint = if chosen.contains(&n) { WHITE } else { [231, 231, 231, 255] };
-            self.image(if hidden { SELECT + 127 } else { face(id) }, [x, y, 112., 120.], [0., 0., 1., 1.], tint);
+            self.image(
+                if hidden { SELECT + 127 } else { face(id) },
+                [x, y, 112. * size, 120. * size],
+                [0., 0., 1., 1.],
+                tint,
+            );
         }
     }
     // The frame around a face: red, blue or the computer's.
     pub(super) fn cursor(&mut self, data: &Catalog, n: usize, kind: usize, time: u32) {
         let (frame, glow) = [(33, 36), (34, 37), (91, 92)][kind];
         let [x, y] = place(data, n);
-        let r = [x, y - 34., 112., 154.];
+        let size = face_size(data);
+        let r = [x, y - 34. * size, 112. * size, 154. * size];
         self.pic(SELECT + frame, r);
         self.image(
             SELECT + glow,

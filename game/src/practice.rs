@@ -165,7 +165,7 @@ impl Fight {
                 } else {
                     self.drill.choices.push(row);
                 }
-            } else {
+            } else if row < self.book(0).commands.len() {
                 let d = (f32::from(self.book(0).commands[row].demo().distance) * 0.0005).clamp(0.45, 2.);
                 let mut preview = self.fresh();
                 preview.training = Training::default();

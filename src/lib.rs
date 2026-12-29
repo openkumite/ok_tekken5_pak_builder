@@ -45,6 +45,7 @@ const MUSIC_BYTES: u64 = 524_000_000;
 
 const ARENAS: &str = "t4";
 const FIGHTERS: &str = "ttt";
+const VISITORS: &str = "t3";
 
 pub const GAME: Game = Game {
     id: pack::KIND,
@@ -91,6 +92,17 @@ pub const GAME: Game = Game {
             bytes: 400_000_000,
             optional: &[],
         },
+        Input {
+            id: VISITORS,
+            name: "Tekken 3",
+            about: "PlayStation, USA (SLUS-00402). Adds Gon and Dr. Bosconovitch. Tekken 5 is complete without it.",
+            choose: "Choose the disc image (.cue with .bin, .chd, .iso), or a .zip or .7z containing it.",
+            required: false,
+            kind: InputKind::Image,
+            types: &[],
+            bytes: 120_000_000,
+            optional: &[],
+        },
     ],
 };
 
@@ -135,6 +147,17 @@ impl Tekken5 {
         (job.log)("[ttt] Converting the Tekken Tag Tournament disc for its fighters. This takes a few minutes");
         let skip = ["endings", "opening", "movies", "music"];
         ok_tekken_tag_converter::pack::convert(&job.ctx(&dest), disc.data()?, false, &skip)?;
+        job.go()
+    }
+}
+
+impl Tekken5 {
+    fn visitors(&self, from: &Sources, job: &Job, files: &dyn Vfs) -> Result<()> {
+        let disc = job.disc(from, VISITORS)?;
+        let dest = Renamed { to: files, name: &third::wanted };
+        (job.log)("[t3] Converting the Tekken 3 disc for its fighters. This takes a few minutes");
+        let skip = ["endings", "opening", "movies", "music"];
+        ok_tekken3_converter::convert_all::convert_resumable(&job.ctx(&dest), disc.data()?, None, &skip, "")?;
         job.go()
     }
 }
@@ -189,8 +212,16 @@ impl PakBuilder for Tekken5 {
             (job.log)("[ttt] Preparing the fighters for Tekken 5");
         }
         let guests = guests.then_some(&others as &dyn Vfs);
+        let third = job.folder(VISITORS);
+        let visitors = from.contains_key(VISITORS);
+        if visitors {
+            self.visitors(from, job, &third)?;
+            (job.log)("[t3] Preparing the fighters for Tekken 5");
+        }
+        let guests = (guests, visitors.then_some(&third as &dyn Vfs));
         combat::add(&disc, &files, locked, labels, within, (levels, force), guests)?;
         others.remove_all("")?;
+        third.remove_all("")?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;

@@ -1663,7 +1663,7 @@ pub fn add(
     mut arcade: serde_json::Value,
     within: serde_json::Value,
     (levels, force): (Vec<crate::arenas4::Level>, serde_json::Value),
-    guests: Option<&dyn Vfs>,
+    guests: (Option<&dyn Vfs>, Option<&dyn Vfs>),
 ) -> Result<()> {
     let bytes = common(disc)?;
     let common = Bank::parse(&bytes)?;
@@ -1695,9 +1695,14 @@ pub fn add(
         props.push(level.props);
     }
     crate::cloth::add(disc, &mut index)?;
-    if let Some(from) = guests {
+    if let Some(from) = guests.0 {
         let like = fighters.first().context("no fighters")?;
         let mut books = crate::guests::add(from, files, &common, like, &mut index)?;
+        fighters.append(&mut books);
+    }
+    if let Some(from) = guests.1 {
+        let like = fighters.first().context("no fighters")?;
+        let mut books = crate::guests::visitors(from, files, &common, like, &mut index)?;
         fighters.append(&mut books);
     }
     let combat = Combat { fighters, arenas, solid, props, common: bytes };

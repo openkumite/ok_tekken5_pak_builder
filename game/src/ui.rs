@@ -620,7 +620,7 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
         }
         Page::Battle => s.battle(data, g),
         Page::Continue | Page::GameOver => s.game_end(g),
-        Page::Rankings => s.rankings(g),
+        Page::Rankings => s.rankings(data, g),
         Page::Ending => {}
         Page::Clear => {
             s.image(BACK, [0., 0., 1280., 720.], [0., 0., 1., 1.], WHITE);

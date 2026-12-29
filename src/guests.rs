@@ -97,17 +97,19 @@ pub struct Guest {
     pub name: &'static str,
     // The short name in capitals.
     pub plate: &'static str,
+    // Three letters for the tables of records.
+    tag: &'static str,
     body: usize,
     moveset: usize,
     models: &'static [u16],
 }
 pub const GUESTS: [Guest; 6] = [
-    Guest { name: "Jun Kazama", plate: "JUN", body: 30, moveset: 28, models: &[726, 672, 675, 678] },
-    Guest { name: "Kunimitsu", plate: "KUNIMITSU", body: 28, moveset: 26, models: &[654, 657, 660] },
-    Guest { name: "Michelle Chang", plate: "MICHELLE", body: 23, moveset: 21, models: &[615, 618, 621] },
-    Guest { name: "Ogre", plate: "OGRE", body: 14, moveset: 14, models: &[534, 537, 528, 531] },
-    Guest { name: "True Ogre", plate: "TRUE OGRE", body: 20, moveset: 14, models: &[597, 600, 591, 594] },
-    Guest { name: "Unknown", plate: "UNKNOWN", body: 33, moveset: 28, models: &[693, 696] },
+    Guest { name: "Jun Kazama", plate: "JUN", tag: "JUN", body: 30, moveset: 28, models: &[726, 672, 675, 678] },
+    Guest { name: "Kunimitsu", plate: "KUNIMITSU", tag: "KUN", body: 28, moveset: 26, models: &[654, 657, 660] },
+    Guest { name: "Michelle Chang", plate: "MICHELLE", tag: "MIC", body: 23, moveset: 21, models: &[615, 618, 621] },
+    Guest { name: "Ogre", plate: "OGRE", tag: "OGR", body: 14, moveset: 14, models: &[534, 537, 528, 531] },
+    Guest { name: "True Ogre", plate: "TRUE OGRE", tag: "TOG", body: 20, moveset: 14, models: &[597, 600, 591, 594] },
+    Guest { name: "Unknown", plate: "UNKNOWN", tag: "UNK", body: 33, moveset: 28, models: &[693, 696] },
 ];
 // Another costume of Roger Jr.
 pub const ALEX: u16 = 570;
@@ -1476,12 +1478,12 @@ struct Rows {
     rows: Vec<Voices>,
 }
 #[derive(Clone, Deserialize)]
-struct Voices {
-    row: u16,
-    counts: Vec<u16>,
-    codes: Vec<u16>,
-    attack: Vec<u16>,
-    hurt: Vec<Vec<u16>>,
+pub struct Voices {
+    pub row: u16,
+    pub counts: Vec<u16>,
+    pub codes: Vec<u16>,
+    pub attack: Vec<u16>,
+    pub hurt: Vec<Vec<u16>>,
 }
 #[derive(Deserialize)]
 struct Group {
@@ -1534,10 +1536,100 @@ fn speak(book: &mut Book, tag: &Tag, f: &Fighter, voices: &Voices) {
     }
 }
 
+/// How many fighters of other discs the pak has already.
+fn joined(index: &Value) -> usize {
+    index["guests"]["tags"].as_array().map_or(0, Vec::len)
+}
+fn join(index: &mut Value, tag: &str, face: String, name: Value, win: Value) {
+    if index["guests"].is_null() {
+        index["guests"] = json!({"tags": [], "faces": [], "names": [], "wins": []});
+    }
+    for (list, v) in [("tags", json!(tag)), ("faces", json!(face)), ("names", name), ("wins", win)] {
+        if let Some(l) = index["guests"][list].as_array_mut() {
+            l.push(v);
+        }
+    }
+}
+
+/// Gon and Dr. Bosconovitch, behind all others.
+pub fn visitors(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut Value) -> Result<Vec<Book>> {
+    let frame = Picture::read(&to.read("t5/textures/0081_120.png")?)?;
+    let sounds: Value = read(from, "gamedata/sound.json")?;
+    let samples: Value = read(from, "audio/index.json")?;
+    let mut books = vec![];
+    for v in &crate::third::VISITORS {
+        let bank = BANK + joined(index);
+        let save = |kind: &str, p: &Picture| -> Result<String> {
+            let file = format!("t3/{kind}_{}.png", v.character);
+            to.write(&file, &p.write()?)?;
+            Ok(file)
+        };
+        let art = Picture::read(&from.read(&format!("pictures/portraits/{:02}.png", v.character))?)?;
+        let portrait = save("portrait", &plates::portrait(&art))?;
+        let face = save("face", &plates::face(&frame, &art))?;
+        let [name, win] = [("name", Font::Name), ("win", Font::Winner)].map(|(kind, font)| -> Result<Value> {
+            let p = font.plate(to, v.plate)?;
+            Ok(json!({"file": save(kind, &p)?, "width": p.w}))
+        });
+        join(index, v.tag, face, name?, win?);
+        let voices = crate::third::voices(&sounds, v.character)?;
+        let mut book: Option<Book> = None;
+        for (n, &id) in v.models.iter().enumerate() {
+            let (tag, aliases) = Tag::third(from, v.moveset)?;
+            tag.learn(&from.read(&format!("characters/model_{id}.glb"))?)?;
+            let mut body = model(from, &Model { model: id, motion_scale: 4096., hands: None, face: None })?;
+            let book = match &mut book {
+                Some(b) => b,
+                None => {
+                    let basics = if v.lies { DOCTOR } else { THIRD };
+                    let f = Fighter {
+                        basics,
+                        tag: &tag,
+                        body: v.character,
+                        moveset: v.moveset,
+                        aliases,
+                        bones: &body.bones,
+                        scale: 1.,
+                    };
+                    let mut b = f.book(common).with_context(|| format!("reading {}", v.name))?;
+                    let say = |slot: usize, code: u16| -> Result<()> {
+                        let bytes = from.read(&crate::third::sample(&samples, id, code)?)?;
+                        to.write(&format!("t5/effects/{bank:02}_{slot:02}.flac"), &wav(&bytes)?)
+                    };
+                    for (k, &code) in voices.codes.iter().enumerate() {
+                        say(FIRST_VOICE + k, code)?;
+                    }
+                    let cry = voices.hurt.last().and_then(|h| h.first()).and_then(|&e| voices.code(e));
+                    say(CRY, voices.codes[cry.context("no cry")?])?;
+                    speak(&mut b, &tag, &f, &voices);
+                    walls(&mut b, like);
+                    book.insert(b)
+                }
+            };
+            let mut clips = vec![];
+            for slot in drawn(book) {
+                let frames = tag.motion(slot)?;
+                clips.push(json!([format!("a_{slot:04}"), frames.len()]));
+                record(&mut body, slot, &frames, 1.)?;
+            }
+            let file = format!("t3/characters/{id}.glb");
+            to.write(&file, &body.out.finish()?)?;
+            let list = index["fighters"].as_array_mut().context("no fighters")?;
+            list.push(json!({
+                "costume": list.len(), "name": format!("{} {}", v.name, n + 1), "file": file, "portrait": portrait,
+                "stance": format!("a_{:04}", book.stand), "clips": clips, "loose": body.loose,
+            }));
+        }
+        books.extend(book);
+    }
+    Ok(books)
+}
+
 /// Convert the guests. Their books go behind the fighters of this game and
 /// their costumes behind its own. LIKE lends the tumbles into a wall, which
 /// Tekken Tag does not know.
 pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut Value) -> Result<Vec<Book>> {
+    let start = joined(index);
     let tag = Tag::open(from)?;
     let models: Models = read(from, "gamedata/movesets/index.json")?;
     let Front { select: front, command_list } = read::<Roster>(from, "gamedata/roster.json")?.front_end;
@@ -1545,7 +1637,7 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
     let find = |id: u16| models.models.iter().find(|m| m.model == id).with_context(|| format!("no fighter model {id}"));
     let art = |file: &String| Picture::read(&from.read(&format!("pictures/{file}"))?);
     let frame = Picture::read(&to.read("t5/textures/0081_120.png")?)?;
-    let (mut books, mut faces, mut names, mut wins) = (vec![], vec![], vec![], vec![]);
+    let mut books = vec![];
     for (k, g) in GUESTS.iter().enumerate() {
         let picture = |list: &[String]| art(list.get(g.body).context("fighter without a picture")?);
         let save = |kind: &str, p: &Picture| -> Result<String> {
@@ -1554,11 +1646,12 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
             Ok(file)
         };
         let portrait = save("portrait", &plates::portrait(&picture(&front.portraits)?))?;
-        faces.push(save("face", &plates::face(&frame, &picture(&front.faces)?))?);
-        for (list, kind, font) in [(&mut names, "name", Font::Name), (&mut wins, "win", Font::Winner)] {
+        let face = save("face", &plates::face(&frame, &picture(&front.faces)?))?;
+        let [name, win] = [("name", Font::Name), ("win", Font::Winner)].map(|(kind, font)| -> Result<Value> {
             let p = font.plate(to, g.plate)?;
-            list.push(json!({"file": save(kind, &p)?, "width": p.w}));
-        }
+            Ok(json!({"file": save(kind, &p)?, "width": p.w}))
+        });
+        join(index, g.tag, face, name?, win?);
         let file = format!("gamedata/movesets/moveset_{:02}.json", g.moveset);
         let aliases = read::<Shortcuts>(from, &file)?.aliases;
         let mut book = None;
@@ -1589,7 +1682,7 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
                     let say = |slot: usize, code: usize| -> Result<()> {
                         let sample = row.codes.get(code).and_then(|c| c.checked_sub(first)).context("no such voice")?;
                         let bytes = from.read(&format!("audio/sfx/{:03}/{sample:03}.wav", bank.bank))?;
-                        to.write(&format!("t5/effects/{:02}_{slot:02}.flac", BANK + k), &wav(&bytes)?)
+                        to.write(&format!("t5/effects/{:02}_{slot:02}.flac", BANK + start + k), &wav(&bytes)?)
                     };
                     for code in 0..row.codes.len() {
                         say(FIRST_VOICE + code, code)?;
@@ -1621,7 +1714,6 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
         }
         books.extend(book);
     }
-    index["guests"] = json!({"faces": faces, "names": names, "wins": wins});
     let extra = alex(from, to, find(ALEX)?, index).context("adding Alex")?;
     index["guests"]["alex"] = extra;
     Ok(books)
@@ -1909,7 +2001,8 @@ mod tests {
         let mut index: Value = serde_json::from_slice(&to.read("manifest.json")?)?;
         combat.fighters.truncate(33);
         index["fighters"].as_array_mut().context("no fighters")?.truncate(80);
-        let books = add(&from, &to, &Bank::parse(&common)?, &combat.fighters[0], &mut index)?;
+        index["guests"] = Value::Null;
+        let mut books = add(&from, &to, &Bank::parse(&common)?, &combat.fighters[0], &mut index)?;
         assert_eq!(books.len(), GUESTS.len());
         for (g, b) in GUESTS.iter().zip(&books) {
             let lost = |c: &&crate::book::Command| crate::moves::status(b, c) == "Partial input support";
@@ -1919,6 +2012,12 @@ mod tests {
         }
         let costumes: usize = GUESTS.iter().map(|g| g.models.len()).sum();
         assert_eq!(index["fighters"].as_array().map(Vec::len), Some(80 + costumes));
+        if let Some(third) = std::env::var_os("OK_T3") {
+            let third = ok_converter_common::io::StdFs(third.into());
+            books.extend(visitors(&third, &to, &Bank::parse(&common)?, &combat.fighters[0], &mut index)?);
+            assert_eq!(index["fighters"].as_array().map(Vec::len), Some(84 + costumes));
+            assert_eq!(joined(&index), books.len());
+        }
         combat.fighters.extend(books);
         to.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
         to.write("manifest.json", &serde_json::to_vec(&index)?)

@@ -117,3 +117,60 @@ pub fn tables(files: &dyn Vfs, moveset: usize) -> Result<Tables> {
         aliases,
     })
 }
+
+pub struct Visitor {
+    pub name: &'static str,
+    pub plate: &'static str,
+    pub tag: &'static str,
+    pub character: usize,
+    pub moveset: usize,
+    pub models: [u16; 2],
+    // His usual stance is to lie on the floor.
+    pub lies: bool,
+}
+pub const VISITORS: [Visitor; 2] = [
+    Visitor { name: "Gon", plate: "GON", tag: "GON", character: 17, moveset: 19, models: [239, 243], lies: false },
+    Visitor {
+        name: "Dr. Bosconovitch",
+        plate: "DOCTOR B",
+        tag: "DRB",
+        character: 19,
+        moveset: 18,
+        models: [247, 251],
+        lies: true,
+    },
+];
+
+/// Of all that the converter writes, keep the two fighters.
+pub fn wanted(path: &str) -> Option<String> {
+    let data = ["movesets/moveset_18.", "movesets/moveset_19.", "movesets/common.", "shared.", "reactions.", "sound."];
+    let data = path.strip_prefix("gamedata/").is_some_and(|p| data.iter().any(|d| p.starts_with(d)));
+    let own = VISITORS.iter().any(|v| {
+        path == format!("pictures/portraits/{:02}.png", v.character)
+            || path.starts_with(&format!("audio/sfx/m{}/", v.models[0]))
+            || v.models.iter().any(|m| path == format!("characters/model_{m}.glb"))
+    });
+    (data || own || matches!(path, "audio/index.json" | "manifest.json")).then(|| path.into())
+}
+
+pub fn voices(sounds: &Value, character: usize) -> Result<crate::guests::Voices> {
+    let rows = list(&sounds["voice_rows"]["rows"], "voices")?;
+    let row = rows.iter().find(|r| r["character"] == character).context("fighter without voices")?;
+    let voices = json!({"row": character, "counts": row["counts"], "codes": row["codes"],
+        "attack": row["attack"]["entries"], "hurt": [row["hurt"]["light"], row["hurt"]["heavy"]]});
+    serde_json::from_value(voices).context("unexpected voices")
+}
+
+/// The file of a voice: its code names a program and a key.
+pub fn sample(index: &Value, model: u16, code: u16) -> Result<String> {
+    let dir = format!("m{model}/");
+    let (program, key) = (u64::from(code >> 4 & 3), u64::from(code & 15) + 60);
+    let banks = list(&index["sfx"], "sounds")?;
+    let all = banks.iter().flat_map(|b| b["samples"].as_array().into_iter().flatten());
+    let file = all.filter(|s| s["file"].as_str().is_some_and(|f| f.starts_with(&dir))).find(|s| {
+        let tones = s["tones"].as_array().into_iter().flatten();
+        tones.into_iter().any(|t| number(&t[0]) == program && (number(&t[1])..=number(&t[2])).contains(&key))
+    });
+    let file = file.and_then(|s| s["file"].as_str()).with_context(|| format!("no voice {code} of model {model}"))?;
+    Ok(format!("audio/sfx/{file}"))
+}

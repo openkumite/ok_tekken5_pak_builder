@@ -187,7 +187,7 @@ impl Screen {
 
     pub(super) fn preview_commands(&mut self, f: &Fight, row: usize) {
         let commands = &f.book(0).commands;
-        let current = &commands[row];
+        let Some(current) = commands.get(row) else { return };
         // Each marked pad run lights the next indicated number of icons.
         // Advance them with the replay clock, including its hit-stop pauses.
         let mut cues = f.playback.map_or(usize::MAX, |(_, run, held)| {

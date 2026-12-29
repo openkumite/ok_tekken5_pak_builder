@@ -2,15 +2,17 @@
 use super::*;
 use crate::arcade::{RANKING_TICKS, TABLE_TICKS, Table};
 
-const TAGS: [&str; crate::arcade::SEATS] = [
+const TAGS: [&str; crate::FIGHTERS] = [
     "PAU", "LAW", "LEI", "KIN", "YOS", "NIN", "HWO", "XIA", "CHR", "EDD", "JIN", "JUL", "KUM", "PAN", "BRY", "HEI",
     "KAZ", "LEE", "STE", "MAR", "MOK", "JAC", "ROG", "ANN", "WAN", "GAN", "ASK", "BRU", "BAE", "DVJ", "RAV", "FEN",
-    "JNP", "JUN", "KUN", "MIC", "OGR", "TOG", "UNK",
+    "JNP",
 ];
 
 impl Screen {
-    pub(super) fn rankings(&mut self, g: &Session) {
+    pub(super) fn rankings(&mut self, data: &Catalog, g: &Session) {
         let table = Table::at(g.time);
+        let guest = |id: usize| data.guests.as_ref()?.tags.get(id - TAGS.len()).map(String::as_str);
+        let tag = |id: usize| TAGS.get(id).copied().or_else(|| guest(id)).unwrap_or_default();
         self.credits(g.time);
         self.letters(42., 29., if g.time % 170 < 85 { "PRESS P1 START" } else { "FREE PLAY" }, WHITE, Align::Left);
         self.slash([-99., 54., 1215., 118.], 99., [4, 4, 6, 235]);
@@ -51,7 +53,7 @@ impl Screen {
             self.image(BOARD + ordinal as u32, [x + 74., y - 51., 133., 102.], FULL, tint);
             let pic = x + if table == Table::Usage { 240. } else { 808. };
             self.image(front::face(id), [pic, y - 51., 92., 101.], [0.09, 0.09, 0.82, 0.82], tint);
-            self.body(pic + 76., y + 36., 23., Align::Center, tint, TAGS[id]);
+            self.body(pic + 76., y + 36., 23., Align::Center, tint, tag(id));
             if table == Table::Usage {
                 self.body(x + 586., y, 41., Align::Right, tint, &format!("{}.{}%", value / 10, value % 10));
                 let width = (value as f32 * 0.606).max(4.);
@@ -62,7 +64,7 @@ impl Screen {
                     [255, 255, 255, (opacity * 205.) as u8],
                 );
             } else {
-                self.body(x + 220., y, 44., Align::Left, tint, TAGS[id]);
+                self.body(x + 220., y, 44., Align::Left, tint, tag(id));
                 if table == Table::Time {
                     let time = format!("{:02}'{:02}''{:02}", value / 3600, value / 60 % 60, value % 60 * 100 / 60);
                     self.body(x + 1058., y, 42., Align::Center, tint, &time);

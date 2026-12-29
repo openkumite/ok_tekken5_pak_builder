@@ -118,7 +118,7 @@ pub enum Font {
 // shape can hold two letters that touch. Then cut it along a slanted line
 // through this place of the middle row and keep the left or the right side.
 type Glyph = (char, u32, usize, Option<(f32, bool)>);
-const NAMES: [Glyph; 16] = [
+const NAMES: [Glyph; 18] = [
     ('J', 19, 0, None),
     ('U', 19, 1, None),
     ('L', 19, 2, None),
@@ -135,8 +135,10 @@ const NAMES: [Glyph; 16] = [
     ('R', 14, 2, None),
     ('O', 30, 1, None),
     ('W', 16, 1, None),
+    ('D', 44, 0, None),
+    ('B', 13, 0, None),
 ];
-const WINNERS: [Glyph; 16] = [
+const WINNERS: [Glyph; 18] = [
     ('J', 40, 0, None),
     ('U', 40, 1, None),
     ('L', 40, 2, None),
@@ -153,6 +155,8 @@ const WINNERS: [Glyph; 16] = [
     ('R', 32, 2, None),
     ('O', 29, 1, None),
     ('W', 44, 1, None),
+    ('D', 31, 1, None),
+    ('B', 36, 0, None),
 ];
 
 struct Letter {
@@ -297,9 +301,10 @@ mod tests {
             return Ok(());
         };
         let [from, to] = [from, to].map(|p| ok_converter_common::io::StdFs(p.into()));
-        for (k, g) in crate::guests::GUESTS.iter().enumerate() {
+        let words = crate::guests::GUESTS.iter().map(|g| g.plate).chain(crate::third::VISITORS.iter().map(|v| v.plate));
+        for (k, word) in words.enumerate() {
             for (kind, font) in [("name", Font::Name), ("win", Font::Winner)] {
-                let p = font.plate(&from, g.plate)?;
+                let p = font.plate(&from, word)?;
                 assert!(p.w < 512);
                 to.write(&format!("{kind}_{k}.png"), &p.write()?)?;
             }
