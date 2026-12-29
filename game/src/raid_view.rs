@@ -195,7 +195,7 @@ impl View {
                 model.drape(data.model(g.raid_pick(r, i)), &mut bones, sample, Playback::Live)?;
             }
             // Charged fists glow.
-            let glow = seat.charge > 0 && (seat.charge > 120 || seat.charge / 6 % 2 == 0);
+            let glow = seat.charge > 0 && (seat.charge > 120 || (seat.charge / 6).is_multiple_of(2));
             let pulse = 1. + 0.35 * (f32::from(seat.charge) * 0.2).sin();
             model.animate(s, &bones, &[], glow.then_some([1.5 * pulse, 1.15 * pulse, 0.6]))?;
         }

@@ -126,11 +126,13 @@ impl Screen {
         let n = (r.rules.timer.div_ceil(60)).min(99);
         for (i, d) in [n / 10, n % 10].into_iter().enumerate() {
             let at = [(289. + 27. * i as f32) * X, 393. * Y, 30. * X, 32. * Y];
-            let flash = n <= 10 && r.f.ticks / 8 % 2 == 0;
+            let flash = n <= 10 && (r.f.ticks / 8).is_multiple_of(2);
             let tint = if flash { [255, 90, 70, 255] } else { WHITE };
             self.image(DIGITS, at, [d as f32 / 12., 0., 1. / 12., 1.], tint);
         }
         // A large gold figure for ten soldiers and a small one for each more.
+        // Alone, they stand above the opponent's name.
+        let lift = if coop { lift } else { 15. };
         let mut x = 598.3;
         for (k, count, [w, h], step) in
             [(2, r.rules.kills / 10, [24., 48.], 16.), (3, r.rules.kills % 10, [16., 32.], 12.)]

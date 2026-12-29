@@ -28,7 +28,7 @@ pub fn walker(r: &Raid, i: usize, t: u32, paths: &mut Option<Path>) -> u16 {
         matches!(e.player.action, Action::Attack(_)) && e.alive() && e.player.pos.distance(s.player.pos) < 1.8
     };
     let busy = matches!(s.player.action, Action::Attack(_));
-    if !busy && t / 64 % 3 != 0 && (HEROES..=BOSS).any(threat) {
+    if !busy && !(t / 64).is_multiple_of(3) && (HEROES..=BOSS).any(threat) {
         return GUARD;
     }
     if s.foe <= BOSS && gap < 1.5 {
@@ -42,7 +42,7 @@ pub fn walker(r: &Raid, i: usize, t: u32, paths: &mut Option<Path>) -> u16 {
     // Along the way around the walls. What can break is beaten.
     let to = Vec2::new(r.rules.look.x, r.rules.look.z) * 0.001;
     let way = paths.get_or_insert_with(|| Path::new(r, to));
-    if way.to != to || t % 120 == 0 {
+    if way.to != to || t.is_multiple_of(120) {
         *way = Path::new(r, to);
     }
     let dir = way.next(s.player.pos) - s.player.pos;

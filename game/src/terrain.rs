@@ -48,7 +48,7 @@ fn over([a, b, c]: &[Vec3; 3], p: Vec2) -> Option<f32> {
         return None;
     }
     let (s, t) = (w.perp_dot(v) / d, u.perp_dot(w) / d);
-    (s >= -1e-3 && t >= -1e-3 && s + t <= 1.002).then(|| a.y + (b.y - a.y) * s + (c.y - a.y) * t)
+    (s >= -1e-3 && t >= -1e-3 && s + t <= 1.002).then_some(a.y + (b.y - a.y) * s + (c.y - a.y) * t)
 }
 
 impl Terrain {

@@ -108,6 +108,8 @@ pub struct Seat {
     course: Vec2,
     paced: u8,
     astray: u16,
+    // This soldier has had a free way to a player.
+    met: bool,
     // A soldier that comes over the walls lands here.
     entry: Option<Vec2>,
     brain: Brain,
@@ -137,6 +139,7 @@ impl Seat {
             course: Vec2::ZERO,
             paced: 0,
             astray: 0,
+            met: false,
             entry: None,
             brain: Brain { level: 0, plan: Plan::Wait, left: 0, next: None },
         }
@@ -249,7 +252,7 @@ pub struct Raid {
     /// Barriers that broke, with the tick and the place, for the pieces.
     pub burst: Option<(usize, u32, Vec2, Vec2)>,
     damage: Vec<u16>,
-    field: Field,
+    pub field: Field,
     reach: Vec<Vec<(u16, f32)>>,
     pub online: bool,
 }
@@ -438,7 +441,7 @@ impl Raid {
                         s.locked = face;
                     }
                 }
-                Act::Place { slot, at, hp, model, level, .. } => {
+                Act::Place { slot, at, hp, model, level } => {
                     let fighter = SOLDIERS + usize::from(model).min(self.reach.len().saturating_sub(1));
                     let mut s = Seat::new(fighter, place(&at));
                     s.player.locked = turn(&at);
@@ -883,6 +886,23 @@ impl Raid {
                 return 0;
             }
         }
+        // A door has shut between them. The script may wait for this soldier to
+        // fall, so it comes back to the players.
+        if s.foe != PHANTOM && self.terrain.blocked(s.player.pos, self.seats[foe].player.pos) {
+            let cut = self.terrain.lead(s.player.pos).is_none();
+            let s = &mut self.seats[k];
+            s.met |= !cut;
+            s.astray = if cut && s.met { s.astray + 1 } else { 0 };
+            if s.astray > 120
+                && let Some(to) = self.terrain.inside(s.player.pos)
+            {
+                (s.astray, s.player.pos) = (0, to);
+                s.floor = self.terrain.height(to).unwrap_or(s.floor);
+            }
+        } else {
+            (self.seats[k].met, self.seats[k].astray) = (true, 0);
+        }
+        let s = self.seats[k];
         // A wall in between: go around it.
         self.seats[k].course = Vec2::ZERO;
         if foe != PHANTOM
@@ -1213,10 +1233,24 @@ impl Raid {
         let base = angle(c.line);
         let off = wrap(c.yaw - base);
         let (low, high) = (-40_f32.to_radians(), -35_f32.to_radians());
-        let yaw = base + if c.fresh { high } else { off.clamp(low, high) };
         let target = mid - c.line * 1.2;
         let at = Vec3::new(target.x, floor + 1., target.y);
         let length = 5.25 + 1.1 * spread;
+        // Where a wall is in the way the lens swings to the freer side.
+        let room = |yaw: f32| {
+            let ray = Vec2::from_angle(yaw);
+            let ends = [-0.6, 0., 0.6].map(|side| ray * length + ray.perp() * side);
+            ends.map(|e| self.terrain.exit(target, e.normalize_or(ray))).into_iter().fold(length + 0.3, f32::min)
+        };
+        let usual = base + if c.fresh { high } else { off.clamp(low, high) };
+        let yaw = if room(usual) >= length {
+            usual
+        } else {
+            let swings = (-3..=3).map(|k| base + k as f32 * 12_f32.to_radians()).chain([usual]);
+            // Stay near the present side unless another is clearly better.
+            let score = |yaw: f32| room(yaw) - 0.8 * wrap(yaw - if c.fresh { usual } else { c.yaw }).abs();
+            swings.max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(usual)
+        };
         if c.fresh {
             (c.at, c.yaw, c.length, c.rise) = (at, yaw, length, 0.62 + 0.25 * spread);
         } else {

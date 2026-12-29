@@ -13,6 +13,10 @@ const CROWD: f32 = 800.;
 const TIME_CAP: u32 = 5999;
 const PICKUP: f32 = 476_100.;
 const FREED: u16 = 180;
+const ARRIVED: f32 = 1500.;
+const STALLED: u32 = 480;
+// Longer than any door needs to shut.
+const WATCHED: u16 = 150;
 // Stage two opens with soldiers that leap from a helicopter. They leave
 // with the scene.
 const LANDING: (usize, u32) = (13, 241);
@@ -67,11 +71,11 @@ pub struct Event {
     pub kind: u16,
     pub point: u16,
     pub w: [u16; 12],
-    pub name: String,
 }
 #[derive(Debug, Default, Deserialize)]
 pub struct Object {
     pub id: i16,
+    #[cfg(test)]
     pub at: [f32; 3],
     pub quads: Vec<usize>,
     pub nodes: Vec<u32>,
@@ -157,7 +161,7 @@ pub struct Field {
 #[derive(Clone, Debug)]
 pub enum Act {
     Start(Point),
-    Place { slot: usize, at: Point, hp: u16, model: u16, moves: u16, level: u16, entrance: u16 },
+    Place { slot: usize, at: Point, hp: u16, model: u16, level: u16 },
     Boss(Point),
     Fell(usize),
     Remove(usize),
@@ -170,6 +174,14 @@ pub enum Act {
     Door,
 }
 
+// How the players get on towards the point they are shown.
+struct Way {
+    past: Vec3,
+    closest: f32,
+    idle: u32,
+    barred: Option<Vec3>,
+}
+
 pub struct Rules {
     pub stage: Rc<Stage>,
     runs: [Vec<Vec<u16>>; 2],
@@ -180,6 +192,8 @@ pub struct Rules {
     pub items: Vec<Item>,
     pub doors: Vec<Door>,
     closing: Vec<(i16, u16, Vec3)>,
+    // Doors that have just shut open again for a player they lock out.
+    watched: Vec<(i16, u16, Vec3)>,
     locked: BTreeSet<i16>,
     // Broken once. The script can put a barrier back up behind the players,
     // where it stays for good.
@@ -187,11 +201,14 @@ pub struct Rules {
     gone: BTreeSet<i16>,
     pub kills: u32,
     since_kill: u32,
+    // Triggers whose soldier fell while the first player was out of their area.
+    owed: BTreeSet<(usize, usize)>,
     pub frames: u32,
     pub timer: u32,
     pub score: u32,
     // The point the camera turns to.
     pub look: Vec3,
+    way: Way,
     fell: Vec3,
     // The players and the CPU wait. Below zero they wait until the script
     // lets them go.
@@ -242,15 +259,18 @@ impl Rules {
             items: vec![],
             doors: vec![door; stage.objects.len()],
             closing: vec![],
+            watched: vec![],
             locked,
             broken: BTreeSet::new(),
             gone: BTreeSet::new(),
             kills: 0,
             since_kill: 0,
+            owed: BTreeSet::new(),
             frames: 0,
             timer: 0,
             score: 0,
             look: Vec3::ZERO,
+            way: Way { past: Vec3::ZERO, closest: f32::MAX, idle: 0, barred: None },
             fell: Vec3::ZERO,
             hold: 0,
             cpu_hold: 0,
@@ -321,6 +341,7 @@ impl Rules {
         self.records(field, acts);
         if self.over.is_none() {
             self.script(1, field, acts);
+            self.guide(field);
         }
         self.boss_age = self.boss_age.saturating_add(1);
         self.pick_up(field, acts);
@@ -396,6 +417,30 @@ impl Rules {
         acts.push(Act::Remove(k));
     }
 
+    /// What the script still waits for where the first player stands.
+    #[cfg(test)]
+    pub fn waits(&self, field: &Field) -> String {
+        let lead = field.players.get(Self::lead(field)).map_or(Vec3::ZERO, |p| p.at);
+        let mut text =
+            format!("look {} hold {} broken {:?} locked {:?}\n", self.look, self.hold, self.broken, self.locked);
+        for (list, runs) in self.stage.triggers.iter().zip(&self.runs[1]) {
+            let areas: Vec<_> = self.stage.areas.iter().filter(|a| a.id == u32::from(list.area)).collect();
+            let here = areas.iter().any(|a| a.holds(lead));
+            for (sub, _) in
+                list.subs.iter().zip(runs).filter(|(s, n)| **n > 0 && (here || s.when.iter().all(|c| c[0] != 3)))
+            {
+                let does: Vec<_> = sub.events.iter().map(|e| (e.kind, e.point, e.w[0])).collect();
+                text += &format!(
+                    "  area {} here {here} {:?} when {:?} does {does:?}\n",
+                    list.area,
+                    areas.first().map(|a| (a.at, a.half, a.angle)),
+                    sub.when
+                );
+            }
+        }
+        text
+    }
+
     // A soldier waits while somebody stands on its point.
     fn place(&mut self, k: usize, field: &Field, acts: &mut Vec<Act>) {
         let Some(at) = self.enemies[k].as_ref().and_then(|e| self.point(e.event.point)) else { return };
@@ -409,7 +454,7 @@ impl Rules {
         let Some(e) = &mut self.enemies[k] else { return };
         (e.placed, e.since, e.score) = (true, 0, e.event.w[6]);
         let w = e.event.w;
-        acts.push(Act::Place { slot: k, at, hp: w[5], model: w[3], moves: w[4], level: w[9], entrance: w[8] });
+        acts.push(Act::Place { slot: k, at, hp: w[5], model: w[3], level: w[9] });
     }
 
     fn fell_all(&mut self, id: Option<u16>, acts: &mut Vec<Act>) {
@@ -427,20 +472,56 @@ impl Rules {
         let lists = if which == 0 { &stage.start } else { &stage.triggers };
         let lead = field.players.get(Self::lead(field)).map_or(Vec3::ZERO, |p| p.at);
         for (i, list) in lists.iter().enumerate() {
-            if which == 1 && !stage.areas.iter().any(|a| a.id == u32::from(list.area) && a.holds(lead)) {
-                continue;
-            }
+            let inside = which == 0 || stage.areas.iter().any(|a| a.id == u32::from(list.area) && a.holds(lead));
             for (j, sub) in list.subs.iter().enumerate() {
-                if self.runs[which][i][j] == 0 || !sub.when.iter().all(|c| self.condition(c, field)) {
+                let runs = self.runs[which][i][j];
+                // The disc forgets a soldier that falls just outside, and the
+                // way on stays shut.
+                let felled = sub.when.iter().any(|c| c[..2] == [3, 0]);
+                // Whoever was driven back and stands where the last one led is
+                // shown the way again.
+                let there = Vec2::new(self.look.x - lead.x, self.look.z - lead.z).length() < ARRIVED;
+                if runs == 0 && inside && there && sub.when.is_empty() {
+                    for e in sub.events.iter().filter(|e| e.kind == 1) {
+                        self.event(e, field, acts);
+                    }
+                }
+                if runs == 0 || !inside && (runs == u16::MAX || !felled) {
                     continue;
                 }
-                if self.runs[which][i][j] != u16::MAX {
+                let due = which == 1 && inside && self.owed.remove(&(i, j));
+                if !due && !sub.when.iter().all(|c| self.condition(c, field)) {
+                    continue;
+                }
+                if !inside {
+                    self.owed.insert((i, j));
+                    continue;
+                }
+                if runs != u16::MAX {
                     self.runs[which][i][j] -= 1;
                 }
                 for e in &sub.events {
                     self.event(e, field, acts);
                 }
             }
+        }
+    }
+
+    // Some places keep showing a branch that has been shut off. Whoever gets
+    // no closer to it, with nobody left to fight, is led back.
+    fn guide(&mut self, field: &Field) {
+        let lead = field.players.get(Self::lead(field)).map_or(Vec3::ZERO, |p| p.at);
+        let gap = Vec2::new(self.look.x - lead.x, self.look.z - lead.z).length();
+        let w = &mut self.way;
+        if gap < w.closest - 200. || self.enemies.iter().flatten().any(|e| !e.dead) {
+            (w.closest, w.idle) = (gap, 0);
+        } else {
+            w.idle += 1;
+        }
+        if w.idle > STALLED && w.past != self.look {
+            let past = w.past;
+            *w = Way { past: self.look, closest: f32::MAX, idle: 0, barred: Some(self.look) };
+            self.look = past;
         }
     }
 
@@ -489,7 +570,13 @@ impl Rules {
         let id = e.w[0] as i16;
         let wait = |n: u16| if n == 0 { -1 } else { i32::from(n) };
         match e.kind {
-            1 => self.look = point.map_or(self.look, |p| p.at.into()),
+            1 => {
+                let to = point.map_or(self.look, |p| p.at.into());
+                if to != self.look && self.way.barred != Some(to) {
+                    self.way = Way { past: self.look, closest: f32::MAX, idle: 0, barred: None };
+                    self.look = to;
+                }
+            }
             2 => {
                 if self.free.is_empty() {
                     let dead = |k: &usize| self.enemies[*k].as_ref().is_some_and(|e| e.placed && e.dead);
@@ -519,11 +606,8 @@ impl Rules {
                 (6, n) => {
                     let lead = field.players.get(Self::lead(field)).map_or(Vec3::ZERO, |p| p.at);
                     let close = (id, n + 1, lead);
-                    if self.closing.iter().any(|c| c.0 == id) {
-                    } else if n > 0 || self.parts(&close, field) {
+                    if !self.closing.iter().any(|c| c.0 == id) {
                         self.closing.push(close);
-                    } else {
-                        self.push(id, false, acts);
                     }
                 }
                 _ => self.push(id, true, acts),
@@ -628,14 +712,21 @@ impl Rules {
 
     fn push(&mut self, id: i16, open: bool, acts: &mut Vec<Act>) {
         let Some(k) = self.stage.objects.iter().position(|o| o.id == id) else { return };
-        let (from, to, motion) = if open {
-            (Swing::Shut, Swing::Opening, self.stage.objects[k].open)
+        let o = &self.stage.objects[k];
+        let (rest, back, to, motion) = if open {
+            (Swing::Shut, Swing::Closing, Swing::Opening, o.open)
         } else {
-            (Swing::Open, Swing::Closing, self.stage.objects[k].close)
+            (Swing::Open, Swing::Opening, Swing::Closing, o.close)
         };
+        let frames = motion.map_or(0, |m| m.frames);
         let d = &mut self.doors[k];
-        if d.swing == from {
-            (d.swing, d.left) = (to, motion.map_or(0, |m| m.frames));
+        if d.swing == rest || d.swing == back {
+            // Halfway it returns as far as it came.
+            let left = if d.swing == back { frames - d.left } else { frames };
+            (d.swing, d.left) = (to, left);
+            if left == 0 {
+                d.swing = if open { Swing::Open } else { Swing::Shut };
+            }
             // Nothing is heard while the stage appears.
             if self.frames >= 3 {
                 acts.push(Act::Door);
@@ -651,15 +742,37 @@ impl Rules {
         };
         let flat = |v: Vec3| Vec2::new(v.x, v.z);
         let up = || field.players.iter().filter(|p| p.hp > 0);
-        gate.iter().any(|w| up().any(|p| crosses(flat(from), flat(p.at), *w)))
+        // The two leaves of a double door are one way.
+        let meets = |g: &&Vec<[Vec2; 2]>| {
+            let ends = |g: &[[Vec2; 2]]| g.iter().flatten().copied().collect::<Vec<_>>();
+            let own = ends(gate);
+            ends(g).iter().any(|a| own.iter().any(|b| a.distance(*b) < 400.))
+        };
+        let mut way = self.gates.iter().filter(meets).flatten();
+        way.any(|w| up().any(|p| crosses(flat(from), flat(p.at), *w)))
     }
 
     fn swing(&mut self, field: &Field, acts: &mut Vec<Act>) {
         self.closing.iter_mut().for_each(|c| c.1 = c.1.saturating_sub(1).max(1));
-        let due: Vec<_> = self.closing.iter().filter(|c| c.1 <= 1 && !self.parts(c, field)).map(|c| c.0).collect();
-        self.closing.retain(|c| !due.contains(&c.0));
-        for id in due {
-            self.push(id, false, acts);
+        let swing = |r: &Self, id: i16| Some(r.doors[r.stage.objects.iter().position(|o| o.id == id)?].swing);
+        let ready =
+            |c: &&(i16, u16, Vec3)| c.1 <= 1 && !self.parts(c, field) && swing(self, c.0) != Some(Swing::Opening);
+        let due: Vec<_> = self.closing.iter().filter(ready).copied().collect();
+        self.closing.retain(|c| !due.contains(c));
+        for (id, _, from) in due {
+            if swing(self, id) == Some(Swing::Open) {
+                self.push(id, false, acts);
+                self.watched.push((id, WATCHED, from));
+            }
+        }
+        for (id, left, from) in std::mem::take(&mut self.watched) {
+            if self.parts(&(id, 0, from), field) {
+                self.push(id, true, acts);
+                self.closing.retain(|c| c.0 != id);
+                self.closing.push((id, 1, from));
+            } else if left > 0 {
+                self.watched.push((id, left - 1, from));
+            }
         }
         for (o, d) in self.stage.objects.iter().zip(&mut self.doors) {
             let (motion, end) = match d.swing {
