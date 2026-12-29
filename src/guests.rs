@@ -437,6 +437,9 @@ impl<'a> Tag<'a> {
     }
 }
 
+// The place of an attack that is a beam from the eyes.
+const BEAM: usize = 24;
+
 /// The shortcuts of the moves that everybody has.
 #[derive(Clone, Copy)]
 struct Basics {
@@ -695,6 +698,12 @@ impl Fighter<'_> {
             }
             c[2] += more;
         }
+        // A beam grows by 200 mm each tick.
+        if ends.contains(&BEAM) {
+            for (n, c) in baked.contacts.iter_mut().enumerate() {
+                c[2] = (600 + 200 * n as i32).min(12000) as i16;
+            }
+        }
         let end = self.length(m)?.max(last + 1);
         let mut out = Strike {
             lean: baked.lean,
@@ -720,7 +729,8 @@ impl Fighter<'_> {
             1 => 1,
             3 => 4,
             4 => 5,
-            6 => 7,
+            // None of these can be guarded.
+            6 | 7 | 9 => 7,
             _ => 2,
         };
         let strong = out.damage >= 20;

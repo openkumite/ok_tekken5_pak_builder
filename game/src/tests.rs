@@ -980,7 +980,11 @@ fn disc_roster_and_commands() -> Result<()> {
         }
         assert!(f.finished(), "unfinished demo {i}");
         for (hand, buttons) in [5, 10].into_iter().enumerate() {
-            let t = &b.throws[moves::Footwork::default().grab(b, buttons, 32).unwrap()];
+            let Some(t) = moves::Footwork::default().grab(b, buttons, 32).map(|t| &b.throws[t]) else {
+                // Dr. Bosconovitch has none on his disc.
+                assert!(i >= FIGHTERS && b.commands.is_empty(), "no throw {hand} for {i}");
+                continue;
+            };
             assert!(!t.path.is_empty() && !t.victim.is_empty());
             let mut grab = Fight::new(Mode::Practice, [i, (i + 1) % 33], data.clone(), 0);
             grab.players[0].pos.x = -0.53;
@@ -3788,3 +3792,37 @@ fn disc_wall_hits_work_for_every_fighter_and_arena() -> Result<()> {
 
 #[path = "group_tests.rs"]
 pub mod group;
+
+#[test]
+fn devil_fires_from_a_quiet_stand() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    // Only a pak with the Tekken Tag disc has this fighter.
+    let fires = |b: &Book| b.techniques.iter().any(|t| t.input.to == 5209);
+    let Some(devil) = data.fighters.iter().position(fires) else { return Ok(()) };
+    for (pads, to, damage) in [(3_u16, 5208_u16, 40_u8), (12, 5209, 50)] {
+        for gap in [0.6_f32, 1.5] {
+            let mut f = Fight::new(Mode::Practice, [devil, 16], data.clone(), 0);
+            f.players[0].pos = glam::Vec2::new(-gap, 0.);
+            f.players[1].pos = glam::Vec2::new(gap, 0.);
+            for _ in 0..20 {
+                f.tick(&Input::default());
+            }
+            let mut seen = false;
+            // Practice fills the life up again after a hit.
+            let mut life = LIFE;
+            for n in 0..160 {
+                let press = if n < 4 { pads } else { 0 };
+                f.tick(&Input { pads: [press, 0, 0, 0], ..Default::default() });
+                seen |= f.players[0].action == Action::Attack(to);
+                life = life.min(f.players[1].hp);
+            }
+            eprintln!("{to} from {:.1} m: started {seen}, life left {life}", gap * 2.);
+            assert!(seen, "{to} does not start");
+            assert_eq!(data.fighters[devil].strikes[&to].damage, damage);
+            assert_eq!(life, LIFE - damage, "{to} misses at {gap}");
+        }
+    }
+    Ok(())
+}
