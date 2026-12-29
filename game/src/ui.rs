@@ -14,7 +14,7 @@ mod standings;
 #[path = "training.rs"]
 mod training;
 use crate::{
-    COLUMNS, Catalog, MENU, Page, Session,
+    Catalog, MENU, Page, Session,
     fight::{Mode, Phase},
 };
 use kumite_sdk::{Align, Draw, Row};
@@ -56,6 +56,8 @@ pub const STORY: u32 = 770;
 pub const CARD: u32 = 771;
 pub const WITHIN: u32 = 780;
 pub const FORCE: u32 = 850;
+// Faces, names and names of winners, ten each.
+pub const GUEST: u32 = 910;
 
 struct Screen {
     out: Vec<Draw>,
@@ -64,6 +66,8 @@ struct Screen {
     left: f32,
     top: f32,
     touch: bool,
+    // How wide the names of the guests are.
+    guests: Vec<[f32; 2]>,
 }
 // Where a life gauge is and what belongs to it.
 struct Gauge {
@@ -80,6 +84,11 @@ struct Gauge {
     tint: Color,
 }
 impl Screen {
+    // The plate of a guest, or that of a winner, and its width.
+    fn guest(&self, id: usize, kind: usize) -> (u32, f32) {
+        let k = id.saturating_sub(crate::FIGHTERS);
+        (GUEST + 10 + 10 * kind as u32 + k as u32, self.guests.get(k).map_or(0., |w| w[kind]))
+    }
     // The keyboard's keys, or the names of the buttons on a touch screen.
     fn hint(&self, keys: &'static str, pad: &'static str) -> &'static str {
         if self.touch { pad } else { keys }
@@ -273,6 +282,12 @@ impl Screen {
         if !g.name {
             return;
         }
+        if p.fighter >= crate::FIGHTERS {
+            // The letters of the select screen at half their size.
+            let (plate, w) = self.guest(p.fighter, 0);
+            self.image(plate, below([if flip { 1239. - w } else { 45. }, 112.5, w, 36.]), FULL, g.tint);
+            return;
+        }
         // Eddy follows Mokujin in the gauge file.
         let n = match p.fighter {
             9 => 20,
@@ -351,9 +366,11 @@ impl Screen {
             (41, 128),
             (71, 232),
         ];
-        let (id, width) = NAMES[f.players[side].fighter];
-        let w = f32::from(width) * 2.55;
-        self.pic(ROUND + id, [640. - w * 0.5, 420., w, 128.]);
+        let id = f.players[side].fighter;
+        let (plate, width) =
+            NAMES.get(id).map_or_else(|| self.guest(id, 1), |&(n, width)| (ROUND + n, f32::from(width)));
+        let w = width * 2.55;
+        self.pic(plate, [640. - w * 0.5, 420., w, 128.]);
         self.pic(ROUND + 16, [512., 538., 256., 80.]);
     }
     fn vs_streak(&mut self, side: usize, count: u16) {
@@ -485,6 +502,8 @@ impl Screen {
 
 pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
     let touch = g.touch;
+    let plates = |g: &crate::Guests| g.names.iter().zip(&g.wins).map(|(n, w)| [n.width, w.width]).collect();
+    let guests = data.guests.as_ref().map(plates).unwrap_or_default();
     let scale = (w / 1280.).min(h / 720.);
     // The pause menus and the command list keep their shape over the fight. The
     // meters span the screen.
@@ -493,14 +512,30 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
         || g.raid().is_some_and(|r| r.f.paused);
     let action = g.raid().is_some_and(crate::view::raid_shows);
     let mut s = if g.page == Page::Gallery || g.page == Page::Clear {
-        Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 720.) * 0.5, touch }
+        Screen {
+            out: vec![],
+            scale,
+            sy: scale,
+            left: (w - scale * 1280.) * 0.5,
+            top: (h - scale * 720.) * 0.5,
+            touch,
+            guests,
+        }
     } else if !menu
         && (action || matches!(g.page, Page::Battle | Page::Melee | Page::Continue | Page::GameOver | Page::Rankings))
     {
-        Screen { out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0., touch }
+        Screen { out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0., touch, guests }
     } else {
         let scale = (w / 1280.).min(h / 960.);
-        Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 960.) * 0.5, touch }
+        Screen {
+            out: vec![],
+            scale,
+            sy: scale,
+            left: (w - scale * 1280.) * 0.5,
+            top: (h - scale * 960.) * 0.5,
+            touch,
+            guests,
+        }
     };
     match g.page {
         Page::Title => {

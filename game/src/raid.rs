@@ -15,8 +15,6 @@ pub const BOSS: usize = HEROES + RECORDS;
 const PHANTOM: usize = BOSS + 1;
 const SEATS: usize = PHANTOM + 1;
 pub const STAGES: usize = 4;
-// The books of the soldiers follow those of the fighters.
-pub const SOLDIERS: usize = 33;
 /// The players have 160 percent of the life of a match.
 pub const FULL: u16 = 230;
 // A body holds this much life at most. The rest waits in reserve.
@@ -45,6 +43,8 @@ pub fn scaled(points: u16) -> u16 {
 
 /// The stages as the pak holds them.
 pub struct Land {
+    // The books of the soldiers follow those of the fighters from here.
+    pub first: usize,
     pub force: Force,
     pub scripts: Vec<Rc<Stage>>,
 }
@@ -285,7 +285,7 @@ impl Raid {
             s.player.fighter = id;
             s.player.by = id;
         }
-        let reach = data.fighters.iter().skip(SOLDIERS).map(openers).collect();
+        let reach = data.fighters.iter().skip(land.first).map(openers).collect();
         let rules = Rules::new(land.scripts[0].clone(), 1, &Field::default(), &mut vec![]);
         let mut r = Self {
             f,
@@ -442,7 +442,7 @@ impl Raid {
                     }
                 }
                 Act::Place { slot, at, hp, model, level } => {
-                    let fighter = SOLDIERS + usize::from(model).min(self.reach.len().saturating_sub(1));
+                    let fighter = self.land.first + usize::from(model).min(self.reach.len().saturating_sub(1));
                     let mut s = Seat::new(fighter, place(&at));
                     s.player.locked = turn(&at);
                     s.present = true;
@@ -952,7 +952,7 @@ impl Raid {
         }
         let theirs = self.seats[foe].player;
         let danger = matches!(theirs.action, Action::Attack(id) if theirs.frame == 3
-            && theirs.fighter < SOLDIERS && self.book(foe).strikes[&id].first < 30);
+            && theirs.fighter < self.land.first && self.book(foe).strikes[&id].first < 30);
         let mut plan = s.brain.plan;
         let mut left = s.brain.left.saturating_sub(1);
         if danger && gap < 2.2 && level > 2 && r < u32::from(level - 2) * 11 {
@@ -969,7 +969,7 @@ impl Raid {
             let ready = prey.respite <= 3 * u16::from(level);
             let turn = ready && self.rules.hold == 0 && busy.count() < 1 + usize::from(level > 4);
             let hot = 16 + 5 * u32::from(level);
-            let list = &self.reach[s.player.fighter - SOLDIERS];
+            let list = &self.reach[s.player.fighter - self.land.first];
             (plan, left) = if gap > 6. {
                 (Plan::Near, 40)
             } else if turn && r < hot && !list.is_empty() {
@@ -1011,7 +1011,8 @@ impl Raid {
                 0
             }
             Plan::Strike(id) => {
-                let reach = self.reach[s.player.fighter - SOLDIERS].iter().find(|v| v.0 == id).map_or(1., |v| v.1);
+                let reach =
+                    self.reach[s.player.fighter - self.land.first].iter().find(|v| v.0 == id).map_or(1., |v| v.1);
                 if gap <= reach.min(3.2) {
                     if !self.terrain.blocked(s.player.pos, self.seats[foe].player.pos) {
                         let axis = way.normalize_or(s.player.locked);

@@ -323,7 +323,7 @@ impl Soldier<'_> {
     }
 }
 
-fn skeleton_file(bones: &[skeleton::Bone], scale: f32) -> Vec<u8> {
+pub(crate) fn skeleton_file(bones: &[skeleton::Bone], scale: f32) -> Vec<u8> {
     let n = bones.len() as u32;
     let mut out: Vec<u8> = [50 | n << 16, scale.to_bits(), 20, 20 + 4 * n, 20 + 16 * n]
         .into_iter()

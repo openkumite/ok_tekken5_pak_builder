@@ -12,6 +12,20 @@ mod drape;
 mod effects;
 mod ending;
 mod glb;
+mod guests;
+mod lists;
+// The pads of the engine. The builder does without its SDK.
+mod button {
+    pub const ATTACKS: [u16; 4] = [1, 2, 4, 8];
+    pub const UP: u16 = 1 << 4;
+    pub const DOWN: u16 = 1 << 5;
+    pub const LEFT: u16 = 1 << 6;
+    pub const RIGHT: u16 = 1 << 7;
+}
+#[path = "../game/src/moves.rs"]
+#[allow(dead_code)]
+mod moves;
+mod plates;
 mod props;
 mod ring;
 #[path = "../game/src/script.rs"]
@@ -29,6 +43,7 @@ const UNLOCKS: &str = "unlocks";
 const MUSIC_BYTES: u64 = 524_000_000;
 
 const ARENAS: &str = "t4";
+const FIGHTERS: &str = "ttt";
 
 pub const GAME: Game = Game {
     id: pack::KIND,
@@ -62,6 +77,18 @@ pub const GAME: Game = Game {
             // Arenas and Tekken Force, which pass through files of their own first.
             bytes: 870_000_000,
             optional: &[Part { id: "music", name: "Music", bytes: 200_000_000 }],
+        },
+        Input {
+            id: FIGHTERS,
+            name: "Tekken Tag Tournament",
+            about: "PlayStation 2, USA v2.00 (SLUS-20001). Adds Jun Kazama, Unknown, Ogre, True Ogre, Kunimitsu and Michelle Chang, and Alex as a costume of Roger Jr. Tekken 5 is complete without it.",
+            choose: "Choose the disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
+            required: false,
+            kind: InputKind::Image,
+            types: &[],
+            // The fighters, which pass through files of their own first.
+            bytes: 400_000_000,
+            optional: &[],
         },
     ],
 };
@@ -98,6 +125,16 @@ impl Tekken5 {
         let force = assault::add(&files, to, common, || job.go())?;
         files.remove_all("")?;
         Ok((levels, force))
+    }
+
+    // Keep the fighters of the third disc in a folder until the others are read.
+    fn guests(&self, from: &Sources, job: &Job, files: &dyn Vfs) -> Result<()> {
+        let disc = job.disc(from, FIGHTERS)?;
+        let dest = Renamed { to: files, name: &guests::wanted };
+        (job.log)("[ttt] Converting the Tekken Tag Tournament disc for its fighters. This takes a few minutes");
+        let skip = ["endings", "opening", "movies", "music"];
+        ok_tekken_tag_converter::pack::convert(&job.ctx(&dest), disc.data()?, false, &skip)?;
+        job.go()
     }
 }
 
@@ -144,7 +181,15 @@ impl PakBuilder for Tekken5 {
         } else {
             Default::default()
         };
-        combat::add(&disc, &files, locked, labels, within, levels, force)?;
+        let others = job.folder(FIGHTERS);
+        let guests = from.contains_key(FIGHTERS);
+        if guests {
+            self.guests(from, job, &others)?;
+            (job.log)("[ttt] Preparing the fighters for Tekken 5");
+        }
+        let guests = guests.then_some(&others as &dyn Vfs);
+        combat::add(&disc, &files, locked, labels, within, (levels, force), guests)?;
+        others.remove_all("")?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;

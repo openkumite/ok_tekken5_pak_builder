@@ -792,10 +792,27 @@ dependencies = [
  "ok_pak_common",
  "ok_tekken4_converter",
  "ok_tekken5_converter",
+ "ok_tekken_tag_converter",
+ "png",
  "postcard",
  "serde",
  "serde_json",
  "tempfile",
+]
+
+[[package]]
+name = "ok_tekken_tag_converter"
+version = "0.1.0"
+source = "git+https://github.com/openkumite/ok_tekken_tag_converter?branch=main#dcb50954856dac8de34aa72301c5aa6d1b6cb43d"
+dependencies = [
+ "anyhow",
+ "filmcraft-mpeg2v",
+ "image",
+ "libm",
+ "ok_converter_common",
+ "png",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]

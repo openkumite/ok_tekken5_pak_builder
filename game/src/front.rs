@@ -1,6 +1,6 @@
 // Disc menu coordinates normalized to the 1280 by 960 emulator viewport.
 use super::*;
-use crate::{DIFFICULTIES, GRID, ROWS, VS_TICKS, grid_index};
+use crate::{DIFFICULTIES, ROWS, VS_TICKS};
 
 const FACES: [u32; 33] = [
     120, 114, 116, 112, 126, 119, 106, 125, 101, 0, 108, 110, 113, 0, 100, 105, 111, 115, 123, 117, 118, 107, 95, 96,
@@ -62,12 +62,13 @@ pub(super) fn face(id: usize) -> u32 {
     match id {
         9 => EDDY,
         13 => PANDA,
-        _ => SELECT + FACES[id],
+        _ => FACES.get(id).map_or(GUEST + id as u32 - FACES.len() as u32, |n| SELECT + n),
     }
 }
 // The corner of a face on the page.
-pub(super) fn place(n: usize) -> [f32; 2] {
-    [104. + (n % COLUMNS) as f32 * 96., 529. + (n / COLUMNS) as f32 * 114.]
+pub(super) fn place(data: &Catalog, n: usize) -> [f32; 2] {
+    let columns = data.columns();
+    [632. - 48. * columns as f32 + (n % columns) as f32 * 96., 529. + (n / columns) as f32 * 114.]
 }
 fn glyph(c: char) -> Option<(u16, u16, u16, u16)> {
     // Ink bounds within texture 12/2, excluding the outline.
@@ -306,20 +307,21 @@ impl Screen {
         }
     }
     pub(super) fn faces(&mut self, data: &Catalog, chosen: &[usize]) {
-        for (n, &id) in GRID.iter().enumerate() {
-            if !data.selectable(n) && matches!(n, 0 | 10) {
+        for n in 0..data.slots() {
+            let id = data.fighter_at(n);
+            if !data.selectable(n) && matches!(id, 9 | 13) {
                 continue;
             }
-            let [x, y] = place(n);
+            let [x, y] = place(data, n);
             let hidden = !data.selectable(n);
             let tint = if chosen.contains(&n) { WHITE } else { [231, 231, 231, 255] };
             self.image(if hidden { SELECT + 127 } else { face(id) }, [x, y, 112., 120.], [0., 0., 1., 1.], tint);
         }
     }
     // The frame around a face: red, blue or the computer's.
-    pub(super) fn cursor(&mut self, n: usize, kind: usize, time: u32) {
+    pub(super) fn cursor(&mut self, data: &Catalog, n: usize, kind: usize, time: u32) {
         let (frame, glow) = [(33, 36), (34, 37), (91, 92)][kind];
-        let [x, y] = place(n);
+        let [x, y] = place(data, n);
         let r = [x, y - 34., 112., 154.];
         self.pic(SELECT + frame, r);
         self.image(
@@ -329,10 +331,16 @@ impl Screen {
             [255, 255, 255, (185. + 68. * (time as f32 * 0.125).sin()) as u8],
         );
     }
+    fn plate(&self, id: usize) -> (u32, f32) {
+        match NAMES.get(id) {
+            Some(&(n, width)) => (SELECT + n, f32::from(width)),
+            None => self.guest(id, 0),
+        }
+    }
     pub(super) fn nameplate(&mut self, id: usize, x: f32, y: f32, size: f32) {
-        let (texture, width) = NAMES[id];
-        let w = f32::from(width) * 2. * size;
-        self.pic(SELECT + texture, [x - w / 2., y + 34.5 * (1. - size), w, 69. * size]);
+        let (texture, width) = self.plate(id);
+        let w = width * 2. * size;
+        self.pic(texture, [x - w / 2., y + 34.5 * (1. - size), w, 69. * size]);
     }
     pub(super) fn countdown(&mut self, left: u32) {
         self.pic(SELECT + 1, [400., 44., 480., 34.]);
@@ -362,20 +370,26 @@ impl Screen {
             let w = if versus { 1140. } else { 964. };
             let shift = if i == 0 { 81. } else { -97. };
             let uv = if i == 0 { [0., 0., 1., 1.] } else { [1., 0., -1., 1.] };
+            let small = !versus && p.id >= FACES.len();
             if data.model(p).portrait.is_some() {
                 self.image(
                     p.id as u32,
-                    [x + shift - w / 2., if versus { -68. } else { 2. }, w, w * 1.06],
+                    if small {
+                        // The close pictures of the guests end above the faces.
+                        [x + shift * 0.55 - 265., 0., 530., 562.]
+                    } else {
+                        [x + shift - w / 2., if versus { -68. } else { 2. }, w, w * 1.06]
+                    },
                     uv,
                     [238, 238, 238, 255],
                 );
             } else {
                 self.pic(face(p.id), [x - 184., 72., 368., 394.]);
             }
-            let (id, width) = NAMES[p.id];
-            let w = f32::from(width) * 2.;
+            let (plate, width) = self.plate(p.id);
+            let w = width * 2.;
             if (!g.ranked() && (!versus || (g.story.is_none() && vs_time >= 24))) || (g.ranked() && !versus && i == 1) {
-                self.pic(SELECT + id, [x - w / 2., if versus { 821. } else { 405. }, w, 69.]);
+                self.pic(plate, [x - w / 2., if versus { 821. } else { 405. }, w, 69.]);
             }
         }
         if versus {
@@ -438,10 +452,10 @@ impl Screen {
             self.stage_card(data, g.arena, 0.);
             return;
         }
-        let cur = grid_index(g.picks[side].id);
+        let cur = data.slot_of(g.picks[side].id);
         self.faces(data, &[cur]);
         let cpu = side == 1 && (g.cursor == 6 || g.solo);
-        self.cursor(cur, if cpu { 2 } else { side }, g.time);
+        self.cursor(data, cur, if cpu { 2 } else { side }, g.time);
         let who = g.picks[side];
         if g.cursor == 4 || (!g.ranked() && who.costume > 0) {
             let info = if g.cursor == 4 {

@@ -122,8 +122,9 @@ pub struct Link {
     pub waiting: u32,
 }
 
-fn offered(pick: &Pick) -> bool {
-    pick.id < 33 && pick.costume == 0
+fn offered(pick: &Pick, build: u64) -> bool {
+    // The build ends with the number of fighters.
+    pick.id < ((build & 0xff) as usize).max(crate::FIGHTERS) && pick.costume == 0
 }
 fn send(peer: u32, m: &Message) {
     if let Ok(bytes) = postcard::to_allocvec(m) {
@@ -302,7 +303,7 @@ impl Link {
                 }
                 // The pages offer first costumes only. Another number would
                 // point past the lists of the game.
-                if !offered(&pick) {
+                if !offered(&pick, self.build) {
                     return Ok(());
                 }
                 let Some(k) = known else {
@@ -373,7 +374,9 @@ impl Link {
     }
 
     fn hear_host(&mut self, m: Message) -> Result<(), String> {
-        let fits = |setup: &Setup| usize::from(setup.arena) < self.arenas && setup.picks.iter().all(offered);
+        let fits = |setup: &Setup| {
+            usize::from(setup.arena) < self.arenas && setup.picks.iter().all(|p| offered(p, self.build))
+        };
         match m {
             Message::Lobby { seat, setup, clock } if self.state != State::Playing && usize::from(seat) < SEATS => {
                 if !fits(&setup) {

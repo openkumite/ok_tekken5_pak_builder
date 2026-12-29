@@ -56,7 +56,10 @@ pub(super) fn name(id: usize) {
         21, 13, 15, 11, 27, 19, 6, 26, 0, 2, 8, 9, 12, 20, 32, 5, 10, 14, 24, 16, 17, 7, 22, 28, 25, 4, 29, 31, 30, 1,
         18, 3, 33,
     ];
-    announce(53, NAME[id]);
+    // The announcer does not know the guests.
+    if let Some(&slot) = NAME.get(id) {
+        announce(53, slot);
+    }
 }
 
 fn announce(bank: usize, slot: usize) {
@@ -154,10 +157,15 @@ impl Session {
     }
 }
 
+// The voices of the guests come behind all banks of this disc.
+fn bank(fighter: usize) -> usize {
+    if fighter < crate::FIGHTERS { fighter } else { 60 + fighter - crate::FIGHTERS }
+}
+
 fn cue(fighter: usize, side: usize, cue: book::Cue, at: u16, allow_voice: bool) {
     match cue {
         book::Cue::Voice(slot) if allow_voice => {
-            play(fighter, usize::from(slot), 11832. / 16384., Some(1 + side as u8));
+            play(bank(fighter), usize::from(slot), 11832. / 16384., Some(1 + side as u8));
         }
         book::Cue::Voice(_) => {}
         book::Cue::Effect(24) => {
@@ -292,7 +300,7 @@ fn groan(fighter: usize, side: usize, damage: u8) {
         16 => (if damage > 20 { 9 } else { 8 }, 11832. / 16384.),
         _ => (1, 0.54),
     };
-    play(fighter, voice, gain, Some(1 + side as u8));
+    play(bank(fighter), voice, gain, Some(1 + side as u8));
 }
 
 // The same sounds for four fighters. Voices two and three share the
@@ -350,7 +358,7 @@ pub fn melee(m: &mut Melee, input: &Input) -> Event {
 
 /// The sounds of Tekken Force. Those of its script are from Tekken 4.
 pub fn raid(data: &Catalog, r: &mut Raid, input: &Input) -> Event {
-    use raid::{BREAK, HEROES, KNOCK, SOLDIERS, Scene};
+    use raid::{BREAK, HEROES, KNOCK, Scene};
     let menus = |r: &Raid| (r.f.paused, r.f.menu, r.f.controls);
     let (menu_state, scene, stage) = (menus(r), r.scene, r.stage);
     let before: Vec<_> = r.seats.iter().map(|s| (s.player.action, s.player.frame)).collect();
@@ -402,7 +410,7 @@ pub fn raid(data: &Catalog, r: &mut Raid, input: &Input) -> Event {
         play(35, 11, 5087. / 16384., None);
     }
     // The channels of a fight have room for two voices.
-    let speaks = |r: &Raid, i: usize| r.seats[i].player.fighter < SOLDIERS;
+    let speaks = |r: &Raid, i: usize| r.seats[i].player.fighter < r.land.first;
     for (i, seat) in r.seats.iter().enumerate().take(raid::BOSS + 1) {
         if seat.present {
             swing(r.book(i), i % 2, &seat.player, before[i], speaks(r, i));

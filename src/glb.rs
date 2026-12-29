@@ -60,6 +60,7 @@ impl<'a> Source<'a> {
         self.each(k, |kind, b| match kind {
             5126 => Some(f32::from_le_bytes(b.try_into().ok()?)),
             5121 => Some(f32::from(b[0]) / 255.),
+            5122 => Some(f32::from(i16::from_le_bytes(b.try_into().ok()?)) / 32767.),
             5123 => Some(f32::from(u16::from_le_bytes(b.try_into().ok()?)) / 65535.),
             _ => None,
         })
@@ -98,6 +99,31 @@ pub struct Writer {
     roots: Vec<usize>,
     pub skins: Vec<Value>,
     pub animations: Vec<Value>,
+    // The key times of clips, by their frames and the step between keys.
+    times: BTreeMap<(usize, usize), usize>,
+}
+
+// The frames that keep a key: every STEP, and the last. Zero keeps one.
+fn keys(count: usize, step: usize) -> impl Iterator<Item = usize> {
+    let last = if step == 0 { 0 } else { count - 1 };
+    (0..last).step_by(step.max(1)).chain([last])
+}
+
+// The widest step from which straight lines give every frame back.
+fn widest<const N: usize>(d: &[[f32; N]], close: f32) -> usize {
+    if d.iter().all(|v| v.iter().zip(&d[0]).all(|(a, b)| (a - b).abs() <= close / 2.)) {
+        return 0;
+    }
+    let fits = |&step: &usize| {
+        let ends: Vec<usize> = keys(d.len(), step).collect();
+        ends.windows(2).all(|w| {
+            (w[0]..w[1]).all(|f| {
+                let t = (f - w[0]) as f32 / (w[1] - w[0]) as f32;
+                (0..N).all(|c| (d[w[0]][c] * (1. - t) + d[w[1]][c] * t - d[f][c]).abs() <= close)
+            })
+        })
+    };
+    [16, 8, 4, 2].into_iter().find(fits).unwrap_or(1)
 }
 
 impl Writer {
@@ -173,6 +199,56 @@ impl Writer {
             None => self.nodes[parent]["children"] = json!([k]),
         }
         k
+    }
+    /// A clip at 60 frames a second: the places of its first joint and the
+    /// turns of all it moves. Keys that a straight line gives back are left out.
+    pub fn clip(
+        &mut self,
+        name: &str,
+        root: usize,
+        places: &[[f32; 3]],
+        turns: &[(usize, Vec<[f32; 4]>)],
+    ) -> Result<()> {
+        let count = places.len();
+        ensure!(count > 0 && turns.iter().all(|t| t.1.len() == count), "uneven clip {name}");
+        let (mut samplers, mut channels) = (vec![], vec![]);
+        let mut track = |this: &mut Self, node: usize, path: &str, step: usize, output: usize| -> Result<()> {
+            let input = match this.times.get(&(count, step)) {
+                Some(&k) => k,
+                None => {
+                    let k = this.floats(&keys(count, step).map(|f| f as f32 / 60.).collect::<Vec<_>>(), 1)?;
+                    this.times.insert((count, step), k);
+                    k
+                }
+            };
+            samplers.push(json!({"input": input, "output": output}));
+            channels.push(json!({"sampler": samplers.len() - 1, "target": {"node": node, "path": path}}));
+            Ok(())
+        };
+        let step = widest(places, 0.5);
+        let output = self.floats(&keys(count, step).flat_map(|f| places[f]).collect::<Vec<_>>(), 3)?;
+        track(self, root, "translation", step, output)?;
+        for (node, turns) in turns {
+            let mut last = [0.; 4];
+            let turns: Vec<[f32; 4]> = turns
+                .iter()
+                .map(|q| {
+                    let far = q.iter().zip(last).map(|(a, b)| a * b).sum::<f32>() < 0.;
+                    last = if far { q.map(|v| -v) } else { *q };
+                    last
+                })
+                .collect();
+            let step = widest(&turns, 0.001);
+            let bytes: Vec<u8> = keys(count, step)
+                .flat_map(|f| turns[f])
+                .flat_map(|v| ((v * 32767.).round() as i16).to_le_bytes())
+                .collect();
+            let output = self.accessor(&bytes, 5122, bytes.len() / 8, "VEC4");
+            self.accessors[output]["normalized"] = json!(true);
+            track(self, *node, "rotation", step, output)?;
+        }
+        self.animations.push(json!({"name": name, "samplers": samplers, "channels": channels}));
+        Ok(())
     }
     pub fn finish(mut self) -> Result<Vec<u8>> {
         self.bin.resize(self.bin.len().next_multiple_of(4), 0);

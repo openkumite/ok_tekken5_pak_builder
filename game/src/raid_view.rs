@@ -3,7 +3,7 @@
 use super::*;
 use crate::{
     book::CLIP,
-    fight::raid::{BOSS, HEROES, Raid, SOLDIERS, Scene as Moment, Seat},
+    fight::raid::{BOSS, HEROES, Raid, Scene as Moment, Seat},
 };
 
 pub(super) const TROOP: usize = 8;
@@ -105,7 +105,7 @@ impl View {
     // Every soldier keeps its model. A new one takes a free model of its
     // type if there is one.
     fn assign(&mut self, force: &crate::ForceIndex, r: &Raid) -> Result<bool> {
-        let file = |k: usize| force.soldiers.get(r.seats[HEROES + k].player.fighter.saturating_sub(SOLDIERS));
+        let file = |k: usize| force.soldiers.get(r.seats[HEROES + k].player.fighter.saturating_sub(r.land.first));
         for k in 0..TROOPS {
             let here = r.seats[HEROES + k].present;
             let fits = |slot: usize| self.slots[slot].as_ref().map(|m| &m.file) == file(k);

@@ -371,8 +371,9 @@ mod tests {
                 // Compare in metres. Inverting the head into model-space
                 // millimetres first magnifies cancellation at the neck.
                 let turn = world(&after, HEAD) * world(&before, HEAD).inverse();
+                // Those of the Tekken Tag disc have other bones there.
                 for i in [24, 25, 26, 85, 92, 109] {
-                    if i < before.len() {
+                    if i < before.len() && c.loose.is_none() {
                         let expected = turn * world(&before, i);
                         assert!(expected.abs_diff_eq(world(&after, i), 1e-5), "{} joint {i}", c.name);
                     }
@@ -380,7 +381,8 @@ mod tests {
                 checked += 1;
             }
         }
-        assert_eq!(checked, 79);
+        assert_eq!(checked, data.roster.iter().map(|p| p.count).sum::<usize>());
+        assert!(checked >= 79);
         Ok(())
     }
 }

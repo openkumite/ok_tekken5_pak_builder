@@ -17,8 +17,7 @@ pub fn bosses(data: &Catalog, seed: u32) -> [usize; STAGES] {
     let find = |name: &str| data.roster.iter().position(|p| called(&p.name, name)).unwrap_or(0);
     let known = ["Kuma", "Kazuya", "Heihachi"].map(find);
     // Jinpachi would be far too strong for the first stage.
-    let last = data.roster.len().saturating_sub(1);
-    let others: Vec<_> = (0..last).filter(|i| !known.contains(i)).collect();
+    let others: Vec<_> = (0..data.roster.len()).filter(|i| !known.contains(i) && *i != crate::JINPACHI).collect();
     let first = others.get((seed >> 8) as usize % others.len().max(1)).copied().unwrap_or(0);
     [first, known[0], known[1], known[2]]
 }

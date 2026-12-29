@@ -1,7 +1,7 @@
 //! The meters of Tekken Force, its stage cards and its clear screens. The
 //! pictures and their places are those of Tekken 4, measured on 640 by 448.
 use super::*;
-use crate::fight::raid::{ASK, BOSS, FULL as LIFE, HEROES, Raid, SOLDIERS, STAGES, Scene, What};
+use crate::fight::raid::{ASK, BOSS, FULL as LIFE, HEROES, Raid, STAGES, Scene, What};
 use glam::Vec3;
 
 const X: f32 = 2.;
@@ -81,7 +81,7 @@ impl Screen {
 
     fn who(&self, data: &Catalog, r: &Raid, i: usize) -> String {
         let id = r.seats[i].player.fighter;
-        if id >= SOLDIERS { "TEKKEN FORCE".into() } else { data.roster[id].name.to_uppercase() }
+        data.roster.get(id).map_or("TEKKEN FORCE".into(), |p| p.name.to_uppercase())
     }
 
     fn meters(&mut self, data: &Catalog, g: &Session, r: &Raid, aspect: f32) {

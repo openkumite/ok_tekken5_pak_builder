@@ -204,14 +204,14 @@ impl Session {
         let seat = if self.party.link.is_some() { 0 } else { seat };
         let pick = &mut self.party.picks[seat];
         // Left and right walk through the whole roster in reading order.
-        let mut slot = crate::grid_index(pick.id);
-        for _ in 0..crate::GRID.len() {
-            slot = cycle(slot, delta, crate::GRID.len());
+        let mut slot = data.slot_of(pick.id);
+        for _ in 0..data.slots() {
+            slot = cycle(slot, delta, data.slots());
             if data.selectable(slot) {
                 break;
             }
         }
-        *pick = Pick { id: crate::GRID[slot], costume: 0 };
+        *pick = Pick { id: data.fighter_at(slot), costume: 0 };
         let pick = *pick;
         if let Some(l) = &mut self.party.link {
             l.choose(pick);

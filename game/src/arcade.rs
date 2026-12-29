@@ -18,6 +18,9 @@ const MAX_TIME: u32 = 99 * 3600;
 // a fresh USA profile. Usage sorts by games played, breaking ties by ID.
 const DEFAULTS: [usize; 20] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 10, 11, 14, 16, 17, 18, 19, 21, 26, 30, 31];
 
+/// The fighters of this game and the guests of another disc.
+pub const SEATS: usize = FIGHTERS + crate::GUESTS;
+
 #[derive(Default, Deserialize, serde::Serialize)]
 struct Scores {
     times: Vec<(usize, u32)>,
@@ -27,8 +30,8 @@ impl Scores {
     fn valid(&self) -> bool {
         self.times.len() <= 20
             && self.streaks.len() <= 20
-            && self.times.iter().all(|&(id, t)| id < 33 && (1..MAX_TIME).contains(&t))
-            && self.streaks.iter().all(|&(id, n)| id < 33 && n > 7)
+            && self.times.iter().all(|&(id, t)| id < SEATS && (1..MAX_TIME).contains(&t))
+            && self.streaks.iter().all(|&(id, n)| id < SEATS && n > 7)
     }
 }
 
@@ -143,9 +146,12 @@ impl Labels {
         row * RANKS + usize::from(rank)
     }
     pub fn name(&self, id: usize, rank: u8) -> Option<&str> {
-        self.names.get(Self::opponent(id, rank)).map(String::as_str)
+        self.names.get(Self::opponent(id, rank)).filter(|_| id < FIGHTERS).map(String::as_str)
     }
     pub fn outfit(&self, pick: Pick, rank: u8, model: usize) -> Option<([u8; 3], &str)> {
+        if pick.id >= FIGHTERS {
+            return None;
+        }
         let group = self.colors.get(Self::opponent(pick.id, rank))?;
         let file = &self.palettes.get(model)?.as_ref()?.file;
         let shades = group.as_chunks::<3>().0.get(pick.costume)?;
@@ -194,7 +200,9 @@ pub struct Opponent {
 }
 
 pub struct Arcade {
-    pub records: [Record; 33],
+    pub records: [Record; SEATS],
+    // The fighters of this pak.
+    count: usize,
     pub settings: Settings,
     pub rank: u8,
     pub risk: i8,
@@ -209,7 +217,8 @@ pub struct Arcade {
 impl Default for Arcade {
     fn default() -> Self {
         Self {
-            records: [Record::default(); 33],
+            records: [Record::default(); SEATS],
+            count: FIGHTERS,
             settings: Settings::new(1),
             rank: 0,
             risk: 0,
@@ -224,13 +233,14 @@ impl Default for Arcade {
 }
 
 impl Arcade {
-    pub fn load(&mut self) {
+    pub fn load(&mut self, count: usize) {
+        self.count = count;
         if let Some(bytes) = sdk::saved(SAVE)
             && let Ok((1, gold, records)) = serde_json::from_slice::<(u8, u32, Vec<Record>)>(&bytes)
-            && records.len() == self.records.len()
+            && matches!(records.len(), FIGHTERS | SEATS)
             && records.iter().all(|r| r.rank < 26 && (-2..=2).contains(&r.points))
         {
-            self.records.copy_from_slice(&records);
+            self.records[..records.len()].copy_from_slice(&records);
             self.gold = gold;
         }
         if let Some(bytes) = sdk::saved(SCORES)
@@ -263,7 +273,7 @@ impl Arcade {
             Table::Usage => {
                 let games = self.records.map(|r| u64::from(r.wins) + u64::from(r.losses));
                 let total = games.iter().sum::<u64>().max(1);
-                let mut order = std::array::from_fn::<_, 33, _>(|i| i);
+                let mut order: Vec<_> = (0..self.count).collect();
                 order.sort_by_key(|&i| std::cmp::Reverse(games[i]));
                 return std::array::from_fn(|n| {
                     let id = order[n];
@@ -271,6 +281,8 @@ impl Arcade {
                 });
             }
         };
+        // A guest can be missing from the pak since then.
+        let entries: Vec<_> = entries.iter().copied().filter(|e| e.0 < self.count).collect();
         std::array::from_fn(|n| entries.get(n).copied().unwrap_or_else(|| (DEFAULTS[n - entries.len()], default)))
     }
 
@@ -287,12 +299,18 @@ impl Arcade {
 
     fn opponents(&mut self, hero: usize, last: usize) -> [Opponent; 3] {
         let rank = self.records[hero].rank;
-        let mut pool: Vec<_> = (0..32).filter(|&i| i != hero && i != last && !matches!(i, 9 | 13)).collect();
+        let mut pool: Vec<_> =
+            (0..self.count).filter(|&i| i != hero && i != last && !matches!(i, 9 | 13 | JINPACHI)).collect();
         std::array::from_fn(|_| {
             let id = pool.swap_remove(self.random(pool.len()));
             let offset = self.random(8) as i8 - if rank < 4 { 0 } else { 4 };
             Opponent { id, rank: rank.saturating_add_signed(offset).min(25) }
         })
+    }
+
+    // Records of the guests make the list longer than older builds know.
+    fn stored(&self) -> usize {
+        if self.records[FIGHTERS..].iter().any(|r| r.wins + r.losses > 0) { SEATS } else { FIGHTERS }
     }
 
     pub fn finish(&mut self, hero: usize, cpu: usize, won: bool) {
@@ -307,7 +325,7 @@ impl Arcade {
             };
         }
         self.records[hero].result(won);
-        if let Ok(bytes) = serde_json::to_vec(&(1u8, self.gold, self.records.as_slice())) {
+        if let Ok(bytes) = serde_json::to_vec(&(1u8, self.gold, &self.records[..self.stored()])) {
             sdk::save(SAVE, &bytes);
         }
     }

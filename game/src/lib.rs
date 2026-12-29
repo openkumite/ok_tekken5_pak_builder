@@ -62,9 +62,14 @@ const VS_TICKS: u32 = 105;
 const LEVEL_SAVE: &str = "difficulty";
 const JIN: usize = 10;
 const FIRST_STAGE: usize = 9; // Acid Rain
-fn grid_index(id: usize) -> usize {
-    GRID.iter().position(|&i| i == id).unwrap_or(15)
-}
+// Fighters of this game. The guests of another disc follow them, and stand
+// in a column of their own on either side of the others.
+const FIGHTERS: usize = GRID.len();
+const COSTUMES: usize = 80;
+const SIDES: [[usize; 3]; 2] = [[33, 35, 34], [38, 36, 37]];
+const GUESTS: usize = 6;
+const JINPACHI: usize = 32;
+const ROGER: usize = 22;
 
 #[derive(Deserialize)]
 struct CombatIndex {
@@ -81,6 +86,8 @@ struct Catalog {
     within: Option<within::Assets>,
     // Tekken Force needs the Tekken 4 disc too.
     force: Option<ForceIndex>,
+    // Fighters of Tekken Tag Tournament need that disc.
+    guests: Option<Guests>,
     fighters: Vec<Costume>,
     stages: Vec<Stage>,
     items: Vec<Item>,
@@ -117,6 +124,19 @@ struct Tune {
     file: String,
     loop_start: Option<f64>,
 }
+#[derive(Deserialize)]
+struct Guests {
+    faces: Vec<String>,
+    names: Vec<Plate>,
+    wins: Vec<Plate>,
+    // One more costume for Roger Jr.
+    alex: Costume,
+}
+#[derive(Deserialize)]
+struct Plate {
+    file: String,
+    width: f32,
+}
 struct Person {
     name: String,
     first: usize,
@@ -132,6 +152,8 @@ struct Item {
 #[derive(Deserialize)]
 struct Costume {
     cloth: Option<drape::Rig>,
+    // That of the fighters of Tekken Tag Tournament.
+    loose: Option<drape::Loose>,
     costume: usize,
     name: String,
     file: String,
@@ -192,11 +214,12 @@ impl ForceIndex {
         for m in force.soldiers.iter_mut().flat_map(|b| b.strikes.values_mut()).filter(|m| m.damage > 0) {
             m.damage = fight::raid::scaled(m.damage.into()) as u8;
         }
+        let first = combat.fighters.len();
         combat.fighters.append(&mut force.soldiers);
         combat.arenas.push(vec![]);
         combat.solid.push(vec![]);
         combat.props.push(vec![]);
-        Ok(fight::raid::Land { force, scripts })
+        Ok(fight::raid::Land { force, scripts, first })
     }
 }
 
@@ -205,7 +228,7 @@ impl Catalog {
         let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
         let mut data: Self = serde_json::from_slice(&bytes)?;
         ensure!(
-            data.pack == "t5" && data.format == 1 && data.stages.len() >= ARENAS && data.fighters.len() == 80,
+            data.pack == "t5" && data.format == 1 && data.stages.len() >= ARENAS && data.fighters.len() >= COSTUMES,
             "Rebuild this pak from the Tekken 5 USA disc"
         );
         if let Some(assets) = &data.within {
@@ -237,11 +260,15 @@ impl Catalog {
             .context("Rebuild the pak with builder v0.6 or later for disc fight data")?;
         let mut combat: book::Combat = postcard::from_bytes(&bytes)?;
         ensure!(
-            data.roster.len() == 33
-                && combat.fighters.len() == 33
+            data.roster.len() == FIGHTERS + if data.guests.is_some() { GUESTS } else { 0 }
+                && combat.fighters.len() == data.roster.len()
                 && [combat.arenas.len(), combat.solid.len(), combat.props.len()] == [data.stages.len(); 3],
             "Incomplete combat data"
         );
+        if let Some(g) = &data.guests {
+            ensure!([g.faces.len(), g.names.len(), g.wins.len()] == [GUESTS; 3], "Incomplete guest fighters");
+            data.roster[ROGER].count += 1;
+        }
         if let Some(index) = &data.force {
             data.land = Some(Rc::new(index.load(&mut combat)?));
         }
@@ -251,20 +278,40 @@ impl Catalog {
     // These positions are unavailable on a fresh USA save. Use the same
     // predicate to draw the grid and to advance either player's cursor.
     fn selectable(&self, slot: usize) -> bool {
-        !self.locked || (slot >= COLUMNS && !matches!(slot, 16 | 27))
+        let own = GRID.iter().position(|&id| id == self.fighter_at(slot));
+        !self.locked || own.is_none_or(|slot| slot >= COLUMNS && !matches!(slot, 16 | 27))
+    }
+    fn columns(&self) -> usize {
+        COLUMNS + if self.guests.is_some() { 2 } else { 0 }
+    }
+    fn slots(&self) -> usize {
+        self.columns() * (GRID.len() / COLUMNS)
+    }
+    fn fighter_at(&self, slot: usize) -> usize {
+        let (row, column) = (slot / self.columns(), slot % self.columns());
+        match (&self.guests, column) {
+            (None, _) => GRID[slot],
+            (_, 0) => SIDES[0][row],
+            (_, c) if c > COLUMNS => SIDES[1][row],
+            _ => GRID[row * COLUMNS + column - 1],
+        }
+    }
+    fn slot_of(&self, id: usize) -> usize {
+        (0..self.slots()).find(|&n| self.fighter_at(n) == id).unwrap_or(0)
     }
     fn next_fighter(&self, id: usize, key: Key, delta: isize) -> usize {
-        let mut slot = grid_index(id);
+        let mut slot = self.slot_of(id);
+        let columns = self.columns();
         let rows = GRID.len() / COLUMNS;
-        for _ in 0..GRID.len() {
+        for _ in 0..self.slots() {
             slot = match key {
-                Key::Up | Key::Down => cycle(slot / COLUMNS, delta, rows) * COLUMNS + slot % COLUMNS,
-                Key::Left | Key::Right => slot / COLUMNS * COLUMNS + cycle(slot % COLUMNS, delta, COLUMNS),
+                Key::Up | Key::Down => cycle(slot / columns, delta, rows) * columns + slot % columns,
+                Key::Left | Key::Right => slot / columns * columns + cycle(slot % columns, delta, columns),
                 // Team Battle advances through the whole roster in reading order.
-                _ => cycle(slot, 1, GRID.len()),
+                _ => cycle(slot, 1, self.slots()),
             };
             if self.selectable(slot) {
-                return GRID[slot];
+                return self.fighter_at(slot);
             }
         }
         id
@@ -286,7 +333,11 @@ impl Catalog {
         self.items(g.picks[0]).nth(g.item.checked_sub(1)?)
     }
     fn model(&self, p: Pick) -> &Costume {
-        &self.fighters[self.roster[p.id].first + p.costume]
+        let person = &self.roster[p.id];
+        match &self.guests {
+            Some(g) if p.id == ROGER && p.costume + 1 == person.count => &g.alex,
+            _ => &self.fighters[person.first + p.costume],
+        }
     }
 }
 
@@ -534,7 +585,7 @@ impl Session {
         } else if mode == Mode::Arcade {
             let hero = self.picks[0].id;
             let last = data.roster.len() - 1;
-            let boss = if hero == last { last - 1 } else { last };
+            let boss = if hero == JINPACHI { JINPACHI - 1 } else { JINPACHI };
             let id = if self.bout == LADDER - 1 {
                 boss
             } else {
@@ -940,7 +991,7 @@ impl Player {
         view::portraits(&data)?;
         let mut session = Session { touch: sdk::preferences().touch, ..Session::default() };
         touch_pad();
-        session.arcade.load();
+        session.arcade.load(data.roster.len());
         if let Some([level]) = sdk::saved(LEVEL_SAVE).as_deref()
             && usize::from(*level) < DIFFICULTIES.len()
         {

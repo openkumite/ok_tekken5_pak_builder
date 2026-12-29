@@ -2,10 +2,10 @@
 use super::*;
 use crate::arcade::{RANKING_TICKS, TABLE_TICKS, Table};
 
-const TAGS: [&str; 33] = [
+const TAGS: [&str; crate::arcade::SEATS] = [
     "PAU", "LAW", "LEI", "KIN", "YOS", "NIN", "HWO", "XIA", "CHR", "EDD", "JIN", "JUL", "KUM", "PAN", "BRY", "HEI",
     "KAZ", "LEE", "STE", "MAR", "MOK", "JAC", "ROG", "ANN", "WAN", "GAN", "ASK", "BRU", "BAE", "DVJ", "RAV", "FEN",
-    "JNP",
+    "JNP", "JUN", "KUN", "MIC", "OGR", "TOG", "UNK",
 ];
 
 impl Screen {

@@ -25,6 +25,8 @@ mod raid_view;
 mod scenery;
 #[path = "shade.rs"]
 mod shade;
+#[path = "sway.rs"]
+mod sway;
 use crate::{Catalog, Page, Session, fight::Action, glb};
 use crate::{
     book::Book,
@@ -322,6 +324,18 @@ pub fn portraits(data: &Catalog) -> Result<()> {
             ensure!(sdk::texture(base + slot, [img.width(), img.height()], true, &img), "Cannot load {file}");
         }
     }
+    if let Some(g) = &data.guests {
+        let plates = [&g.names, &g.wins].map(|list| list.iter().map(|p| &p.file));
+        let [names, wins] = plates;
+        for (k, file) in g.faces.iter().enumerate() {
+            picture(crate::ui::GUEST + k as u32, file)?;
+        }
+        for (kind, list) in [names, wins].into_iter().enumerate() {
+            for (k, file) in list.enumerate() {
+                picture(crate::ui::GUEST + 10 + 10 * kind as u32 + k as u32, file)?;
+            }
+        }
+    }
     for (i, person) in data.roster.iter().enumerate() {
         if let Some(file) = &data.fighters[person.first].portrait {
             let img = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
@@ -414,6 +428,9 @@ struct Model {
     shared: Option<Shared>,
     blend: Option<Blend>,
     cloth: Option<cloth::Simulation>,
+    sway: Option<sway::Simulation>,
+    shine: Vec<[f32; 4]>,
+    facing: std::cell::Cell<Vec2>,
     gaze: gaze::Tracker,
     file: String,
     data: ModelData,
@@ -470,6 +487,23 @@ fn skin(vertices: &mut [Vertex], source: &[usize], data: &ModelData, bones: &[Ma
         out.normal = [n[0] * k, n[1] * k, n[2] * k, 0.];
     }
     Ok(())
+}
+
+// A shiny surface shows the part of its picture that lies between the way it
+// faces and the way to the lens.
+fn reflect(vertices: &mut [Vertex], source: &[usize], data: &ModelData, shine: &[[f32; 4]], eye: Vec3, target: Vec3) {
+    let ahead = (target - eye).normalize_or(Vec3::NEG_Z);
+    let right = ahead.cross(Vec3::Y).normalize_or(Vec3::X);
+    let up = right.cross(ahead);
+    for (out, &i) in vertices.iter_mut().zip(source) {
+        let uv = data.vertices[i].uv;
+        let Some([u, v, w, h]) = shine.iter().find(|s| s[..2] == uv) else { continue };
+        let [x, y, z, _] = out.normal;
+        let half = (eye - Vec3::from(out.pos)).normalize_or_zero() + Vec3::new(x, y, z);
+        // Not onto the pictures around it.
+        let at = |a: f32| (0.5 + 0.5 * a).clamp(0.02, 0.98);
+        out.uv = [u + w * at(half.dot(right)), v + h * at(-half.dot(up))];
+    }
 }
 
 // Pieces of a fighter with the same texture.
@@ -536,6 +570,9 @@ impl Model {
             shared: None,
             blend: None,
             cloth: None,
+            sway: None,
+            shine: vec![],
+            facing: std::cell::Cell::new(Vec2::Y),
             gaze: Default::default(),
             file: file.into(),
             data,
@@ -955,7 +992,10 @@ impl Model {
             let count = frames.len();
             let i = if looped { usize::from(frame) % count } else { usize::from(frame).min(count - 1) };
             let (place, mut rot) = motion::pose(&frames[i], c.scale);
-            rot.extend(helpers::turns_for(&c.rig, &rot, &book.helpers));
+            // The guests have none. Their further bones are clothes and hair.
+            if book.helpers != [0.; 5] {
+                rot.extend(helpers::turns_for(&c.rig, &rot, &book.helpers));
+            }
             for (j, r) in rot {
                 if let Some(&k) = self.data.joints.get(j) {
                     nodes[k].r = Quat::from_array(math::quat(r)).normalize();
@@ -1016,6 +1056,7 @@ impl Model {
     }
     fn place(&self, mut bones: Vec<Mat4>, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
         let m = &self.data;
+        self.facing.set(facing);
         // Remove root travel in the fight plane. Simulation controls spacing.
         let hip = (*bones.first().context("missing hips")? * m.inverse_bind[0].inverse()).w_axis;
         let place = Mat4::from_translation(Vec3::new(pos.x, 0., pos.y))
@@ -1041,6 +1082,15 @@ impl Model {
                 sim.apply(rig, &self.data, bones, sample, playback);
             }
         }
+        if let Some(rig) = &costume.loose {
+            if self.sway.is_none() {
+                self.sway = Some(sway::Simulation::new(rig, &self.data)?);
+                self.shine.clone_from(&rig.shine);
+            }
+            if let Some(sim) = &mut self.sway {
+                sim.apply(rig, &self.data, bones, sample, self.facing.get());
+            }
+        }
         Ok(())
     }
     fn animate(&mut self, s: &mut Scene, bones: &[Mat4], hidden: &[String], tint: Option<[f32; 3]>) -> Result<()> {
@@ -1051,6 +1101,9 @@ impl Model {
                 continue;
             }
             skin(&mut p.vertices, &p.source, m, bones)?;
+            if !self.shine.is_empty() {
+                reflect(&mut p.vertices, &p.source, m, &self.shine, s.eye.into(), s.target.into());
+            }
             if !hidden.is_empty() {
                 // Triangles without a size draw nothing.
                 for (v, _) in p.vertices.iter_mut().zip(&p.owners).filter(|(_, n)| gone(**n)) {

@@ -118,13 +118,13 @@ impl Screen {
             return;
         }
         let active: Vec<_> = (0..SEATS).filter(|&i| p.lineup.choosing(i)).collect();
-        let slot = |seat: usize| crate::grid_index(p.picks[seat].id);
+        let slot = |seat: usize| data.slot_of(p.picks[seat].id);
         self.faces(data, &active.iter().map(|&i| slot(i)).collect::<Vec<_>>());
         for &seat in &active {
-            self.cursor(slot(seat), if p.cpu[seat] && !p.force { 2 } else { seat % 2 }, g.time);
+            self.cursor(data, slot(seat), if p.cpu[seat] && !p.force { 2 } else { seat % 2 }, g.time);
             if seat > 1 && (p.force || !p.cpu[seat]) {
                 // The disc has frames for two players only.
-                let [x, y] = front::place(slot(seat));
+                let [x, y] = front::place(data, slot(seat));
                 self.bar([x + 3., y - 32., 46., 24.], tint(p.rule == Rule::Teams && !p.force, seat));
                 self.body(x + 26., y - 20., 22., Align::Center, WHITE, &format!("P{}", seat + 1));
             }

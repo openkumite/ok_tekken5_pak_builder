@@ -1079,12 +1079,12 @@ fn disc_roster_and_commands() -> Result<()> {
             total += 1;
             assert!(!c.notation.trim().is_empty());
             assert!(c.prerequisites.iter().all(|&n| usize::from(n) < b.commands.len()));
-            setups += usize::from(!c.prerequisites.is_empty());
-            drills += usize::from(c.defensive().is_some());
+            setups += usize::from(i < FIGHTERS && !c.prerequisites.is_empty());
+            drills += usize::from(i < FIGHTERS && c.defensive().is_some());
             for run in &c.recordings {
                 assert_eq!(run.cues.len(), run.pads.len());
                 assert!(!run.pads.is_empty());
-                runs += 1;
+                runs += usize::from(i < FIGHTERS);
             }
             match moves::status(b, c) {
                 "Button sequence mapped" => mapped += 1,
@@ -1115,7 +1115,9 @@ fn disc_roster_and_commands() -> Result<()> {
     eprintln!(
         "{strikes} strikes, {intros} intros, {total} commands, {mapped} mapped, {throw_inputs} throw inputs, {directional} directional, {connected} with contact"
     );
-    assert_eq!(total, 2971);
+    let own: usize = data.fighters.iter().take(FIGHTERS).map(|b| b.commands.len()).sum();
+    assert_eq!(own, 2971);
+    assert_eq!(total, data.fighters.iter().map(|b| b.commands.len()).sum::<usize>());
     assert_eq!((setups, drills, runs), (469, 2687, 3252));
     // At a 990 mm gap the second punch lands 10 ticks after the jab.
     // The PCSX2 axe and hook kick recordings then take 28 and 21 ticks.
@@ -1915,6 +1917,7 @@ fn menu_catalog(locked: bool) -> Catalog {
         locked,
         fighters: vec![Costume {
             cloth: None,
+            loose: None,
             costume: 0,
             name: String::new(),
             file: String::new(),
@@ -1926,6 +1929,7 @@ fn menu_catalog(locked: bool) -> Catalog {
         items: vec![],
         music: vec![],
         combat_index: None,
+        guests: None,
         roster: (0..33).map(|_| Person { name: String::new(), first: 0, count: 2 }).collect(),
         combat: example(),
     }
@@ -2220,11 +2224,15 @@ fn move_cues_are_present_and_whiffs_play_once_at_the_active_frame() -> Result<()
     let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let manifest: Catalog = serde_json::from_slice(&pak.read("assets/manifest.json")?)?;
     for (id, book) in data.fighters.iter().enumerate() {
-        let scenes = &manifest.arcade.scenes[id];
-        let clips = scenes.intro.iter().chain(&scenes.victory);
+        // The fighters of the Tekken Tag disc have no scenes, and their voices
+        // are behind those of the others.
+        let scenes = manifest.arcade.scenes.get(id);
+        assert!(scenes.is_some() || id >= FIGHTERS);
+        let voices = if id < FIGHTERS { id } else { 60 + id - FIGHTERS };
+        let clips = scenes.into_iter().flat_map(|s| s.intro.iter().chain(&s.victory));
         for &(_, cue) in book.strikes.values().flat_map(|m| &m.cues).chain(clips.flat_map(|clip| &clip.cues)) {
             let (bank, slot) = match cue {
-                book::Cue::Voice(slot) => (id, slot),
+                book::Cue::Voice(slot) => (voices, slot),
                 book::Cue::Effect(slot) => (35, slot),
             };
             let path = format!("assets/t5/effects/{bank:02}_{slot:02}.flac");
@@ -2547,11 +2555,11 @@ fn arcade_records_survive_reload_and_progress_beyond_eight_stages() {
         assert_eq!(g.bout, stage);
     }
     let mut fresh = Session::default();
-    fresh.arcade.load();
+    fresh.arcade.load(FIGHTERS);
     assert_eq!(fresh.arcade.records[30].rank, 3);
     assert_eq!(fresh.arcade.records[10].rank, 0);
     save.replace(b"[1,0,[]]".to_vec());
-    fresh.arcade.load();
+    fresh.arcade.load(FIGHTERS);
     assert_eq!(fresh.arcade.records[30].rank, 3);
 }
 
@@ -2675,13 +2683,13 @@ fn arcade_tables_keep_bests_and_count_both_wins_and_losses() {
     arcade.finish(10, 30, false);
     assert_eq!(arcade.standings(Table::Usage)[..3], [(30, 667), (10, 333), (0, 0)]);
     let mut reloaded = Arcade::default();
-    reloaded.load();
+    reloaded.load(FIGHTERS);
     assert_eq!(reloaded.standings(Table::Time)[0], (1, 600));
     assert_eq!(reloaded.standings(Table::Time)[19], (1, 12000));
     assert_eq!(reloaded.standings(Table::Survival)[0], (2, 23));
     assert_eq!(reloaded.standings(Table::Survival)[16], (0, 7));
     *saved.borrow_mut() = br#"[1,{"times":[[999,100]],"streaks":[]}]"#.to_vec();
-    reloaded.load();
+    reloaded.load(FIGHTERS);
     assert_eq!(reloaded.standings(Table::Time)[0], (1, 600));
 }
 
@@ -2890,7 +2898,8 @@ fn check_story(data: &Catalog) {
         g.tick(data, &start);
         g.picks[0].id = id;
         g.tick(data, &start);
-        if id != 32 {
+        let guest = id >= FIGHTERS;
+        if id != 32 && !guest {
             for i in 0..3 {
                 assert_eq!(g.page, Page::Prologue(i));
                 g.time = 149;
@@ -2907,6 +2916,11 @@ fn check_story(data: &Catalog) {
             }
         }
         assert_eq!(g.page, Page::Versus(Mode::Arcade));
+        assert_eq!(g.story.is_none(), guest);
+        if guest {
+            // Without a story of their own they fight in the arcade.
+            continue;
+        }
         let mut seen = std::collections::BTreeSet::new();
         let route = &data.arcade.story[id];
         for (i, s) in route.stages.iter().enumerate() {

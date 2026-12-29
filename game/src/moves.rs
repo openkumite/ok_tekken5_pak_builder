@@ -1,7 +1,9 @@
 //! Pad notation is relative to the opponent. The nine direction mask bits
 //! run from down-back (2), through neutral (32), to up-forward (512).
-use crate::book::{Book, Link};
-use kumite_sdk::button::*;
+use crate::{
+    book::{Book, Link},
+    button::*,
+};
 
 #[derive(Clone, Copy, Default)]
 pub struct Footwork {
