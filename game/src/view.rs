@@ -3,20 +3,33 @@
 //! have their own skeleton, and share geometry in the original GLB.
 #[path = "acting.rs"]
 mod acting;
+#[path = "batch.rs"]
+mod batch;
+#[path = "borrowed.rs"]
+mod borrowed;
+#[path = "brawl.rs"]
+mod brawl;
 #[path = "cloth.rs"]
 mod cloth;
 #[path = "gaze.rs"]
 mod gaze;
+#[path = "herd.rs"]
+mod herd;
 #[path = "layers.rs"]
 mod layers;
 #[path = "mannequin.rs"]
 mod mannequin;
+#[path = "scenery.rs"]
+mod scenery;
+#[path = "shade.rs"]
+mod shade;
 use crate::{Catalog, Page, Session, fight::Action, glb};
 use crate::{
     book::Book,
     fight::{Phase, ranked::Cut},
 };
 use anyhow::{Context, Result, anyhow, ensure};
+pub use brawl::{Lens, group_lens};
 use cloth::{Playback, Sample};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use kumite_assets::console::formats::gltf_model::{self as model, ModelData, Track};
@@ -25,22 +38,10 @@ use kumite_sdk::{
     scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex},
 };
 use ok_tekken5_converter::{helpers, math, motion, skeleton};
+use scenery::{State, Wear};
 
 const PIRATES_COVE: &str = "arenas/06.glb";
-
-// The disc includes alternate states for the same prop at the same
-// coordinates. Submitting both makes the chest lids flash over the hull.
-// Keep the intact row (IDs ending in 50) and omit its broken variants.
-fn cove_hidden(name: &str) -> bool {
-    if name.contains("_DRWOFF_") {
-        return true;
-    }
-    let Some((_, id)) = name.split_once("_DSNID") else { return false };
-    matches!(
-        id.split('_').next(),
-        Some("1451" | "1551" | "1651" | "1653" | "1751" | "1851" | "1951" | "1953" | "2051" | "2053")
-    )
-}
+const POLAR_PARADISE: &str = "arenas/10.glb";
 
 fn vertical(horizontal: f32) -> f32 {
     2. * ((horizontal.to_radians() * 0.5).tan() * 0.75).atan()
@@ -50,22 +51,29 @@ fn vertical(horizontal: f32) -> f32 {
 // the ring. Clip foreground scenery up to the wall, stopping short of
 // either fighter, and raise the eye gradually as the ring closes in.
 fn wall_camera(f: &crate::fight::Fight, mid: Vec2, eye: Vec2) -> (f32, f32) {
+    wall_lens(&f.data, f.arena, &f.players.map(|p| p.pos), mid, eye)
+}
+fn wall_lens(data: &crate::book::Combat, arena: usize, fighters: &[Vec2], mid: Vec2, eye: Vec2) -> (f32, f32) {
     let ray = eye - mid;
     let d = ray.length();
     let toward = ray.normalize_or_zero();
     let mut exit = f32::INFINITY;
-    for w in &f.data.arenas[f.arena] {
+    let solid = data.solid.get(arena).map_or(&[][..], Vec::as_slice);
+    if !solid.is_empty() {
+        exit = borrowed::exit(solid, &[&[mid], fighters].concat(), ray);
+    }
+    for w in data.arenas[arena].iter().filter(|_| solid.is_empty()) {
         let n = Vec2::from(w.normal);
         let outward = -toward.dot(n);
         if outward > 0.001 {
             exit = exit.min((mid - Vec2::from(w.a)).dot(n) / outward);
         }
     }
-    let front = f.players.iter().map(|p| (p.pos - mid).dot(toward)).fold(0., f32::max);
+    let front = fighters.iter().map(|p| (*p - mid).dot(toward)).fold(0., f32::max);
     // The Cove gate and stacked crates project into the ring. Clip only
     // the foreground at the lens, never an entire object at the fighters'
     // midpoint. Keep the camera rise tied to the actual collision wall.
-    let clearance = if f.arena == 6 { 1.25 } else { 0.25 * smooth(d - exit) };
+    let clearance = if arena == 6 { 1.25 } else { 0.25 * smooth(d - exit) };
     let near = (d - exit + clearance).min(d - front - 1.15).max(0.04);
     (near, 0.72 * smooth((d - exit) / d.max(0.1)))
 }
@@ -79,8 +87,8 @@ fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
 }
 
-// Keep the impact materials outside the four model slots.
-const IMPACT: u32 = 4 * 4096;
+// Keep the impact materials outside the five model slots.
+const IMPACT: u32 = 5 * 4096;
 fn sparks(scene: &mut Scene, hit: crate::fight::Impact, knockout: bool) {
     let age = f32::from(hit.age);
     let spray = !hit.blocked && !knockout;
@@ -180,9 +188,9 @@ fn gauge_texture(slot: u32, mut image: image::RgbaImage) -> image::RgbaImage {
     })
 }
 
-pub fn story_picture(file: &str) -> Result<()> {
+pub fn picture(id: u32, file: &str) -> Result<()> {
     let img = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
-    ensure!(sdk::texture(crate::ui::STORY, [img.width(), img.height()], true, &img), "Cannot load {file}");
+    ensure!(sdk::texture(id, [img.width(), img.height()], true, &img), "Cannot load {file}");
     Ok(())
 }
 
@@ -350,6 +358,19 @@ struct Part {
     // Centre of an above-ground scenery part. The camera can move
     // outside the ring, leaving fences and pillars in the foreground.
     obstacle: Option<Vec2>,
+    state: State,
+    // An actor's triangles, for its shadow on the floor sheets.
+    triangles: Vec<u32>,
+    // The level triangles of a translucent mesh at the fighters' feet.
+    sheet: Vec<[shade::Corner; 3]>,
+    // A crowd member got its first pose.
+    posed: bool,
+    rules: borrowed::Rules,
+    // Where a still part is, and the batch that draws it.
+    ball: Option<batch::Ball>,
+    batch: Option<usize>,
+    // The nodes of an actor's joined vertices, to hide a garment.
+    owners: Vec<usize>,
 }
 
 struct BattlePose<'a> {
@@ -391,13 +412,22 @@ struct Model {
     file: String,
     data: ModelData,
     parts: Vec<Part>,
+    batches: Vec<batch::Batch>,
     materials: Vec<u32>,
     skins: Vec<Vec<(usize, Mat4)>>,
+    herd: herd::Herd,
+    // Half the distance between the fighters.
+    half: f32,
+    // The lens of the next picture, if nothing moves it after the arena.
+    sight: Option<batch::Sight>,
 }
 impl Drop for Model {
     fn drop(&mut self) {
         for part in &self.parts {
             scene::mesh(part.id, 0, Surface::Scenery, false, &[], &[]);
+        }
+        for b in &self.batches {
+            scene::mesh(b.id, 0, Surface::Scenery, false, &[], &[]);
         }
         for &id in &self.materials {
             scene::material(id, [0, 0], Filter::Smooth, &[]);
@@ -405,25 +435,76 @@ impl Drop for Model {
     }
 }
 
+// Blend the bones first and move the vertex once. Plain lanes of four let the
+// compiler use vectors.
 fn skin(vertices: &mut [Vertex], source: &[usize], data: &ModelData, bones: &[Mat4]) -> Result<()> {
+    let bones: Vec<[[f32; 4]; 4]> = bones.iter().map(Mat4::to_cols_array_2d).collect();
     for (out, &i) in vertices.iter_mut().zip(source) {
         let v = &data.vertices[i];
-        let (mut p, mut n) = (Vec3::ZERO, Vec3::ZERO);
+        let mut m = [[0_f32; 4]; 4];
         for (j, w) in v.joints.into_iter().zip(v.weights) {
             if w > 0. {
-                let m = bones.get(j as usize).context("joint outside the skeleton")?;
-                p += m.transform_point3(v.pos.into()) * w;
-                n += m.transform_vector3(v.normal.into()) * w;
+                let bone = bones.get(j as usize).context("joint outside the skeleton")?;
+                for (sum, column) in m.iter_mut().zip(bone) {
+                    for k in 0..4 {
+                        sum[k] += column[k] * w;
+                    }
+                }
             }
         }
-        out.pos = p.into();
-        out.normal = n.normalize_or_zero().extend(0.).into();
+        let turn =
+            |[x, y, z]: [f32; 3]| -> [f32; 4] { std::array::from_fn(|k| m[0][k] * x + m[1][k] * y + m[2][k] * z) };
+        let ([x, y, z, _], n) = (turn(v.pos), turn(v.normal));
+        out.pos = [x + m[3][0], y + m[3][1], z + m[3][2]];
+        // The square root of `std` is one instruction. That of `glam` here is not.
+        let long = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let k = if long > 1e-20 { 1. / long } else { 0. };
+        out.normal = [n[0] * k, n[1] * k, n[2] * k, 0.];
     }
     Ok(())
 }
 
+// Pieces of a fighter with the same texture.
+fn garments(m: &ModelData) -> Result<Vec<Vec<usize>>> {
+    let points: Vec<_> = m.vertices.iter().map(|v| Vec3::from(v.pos)).collect();
+    let mut pieces = Vec::with_capacity(m.prims.len());
+    for p in &m.prims {
+        let start = p.first_index as usize;
+        let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
+        ensure!(ix.iter().all(|i| (*i as usize) < points.len()), "bad vertex");
+        pieces.push((p.texture, batch::Shape::new(&points, ix)));
+    }
+    Ok(batch::plan(&pieces))
+}
+
+type Piece = (usize, (Option<(usize, Option<i32>)>, batch::Shape), Vec<Vertex>, Vec<u32>);
+
+// The vertices of some primitives, their triangles and, for several, the
+// node of each vertex.
+fn gather(m: &ModelData, prims: &[usize]) -> Result<(Vec<usize>, Vec<u32>, Vec<usize>)> {
+    let (mut source, mut indices, mut owners) = (Vec::new(), Vec::new(), Vec::new());
+    for &k in prims {
+        let p = &m.prims[k];
+        let start = p.first_index as usize;
+        let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
+        let lo = *ix.iter().min().context("empty primitive")?;
+        let hi = *ix.iter().max().context("empty primitive")? as usize;
+        ensure!(hi < m.vertices.len(), "bad vertex");
+        let first = source.len() as u32;
+        source.extend(lo as usize..=hi);
+        indices.extend(ix.iter().map(|i| i - lo + first));
+        if prims.len() > 1 {
+            owners.resize(source.len(), p.node as usize);
+        }
+    }
+    Ok((source, indices, owners))
+}
+
 impl Model {
     fn load(file: &str, slot: usize, outfit: Option<([u8; 3], &str)>) -> Result<Self> {
+        Self::load_with(file, slot, outfit, &[])
+    }
+    fn load_with(file: &str, slot: usize, outfit: Outfit, props: &[crate::book::Prop]) -> Result<Self> {
         let mut maps = Vec::<crate::book::Swatch>::new();
         if let Some((_, path)) = outfit {
             let bytes = read(path)?;
@@ -445,8 +526,12 @@ impl Model {
             file: file.into(),
             data,
             parts: vec![],
+            batches: vec![],
             materials: vec![],
             skins: vec![],
+            herd: Default::default(),
+            half: 1.,
+            sight: None,
         };
         let m = &mut this.data;
         let mut looks = vec![None; m.images.len()];
@@ -455,10 +540,23 @@ impl Model {
                 *looks.get_mut(i as usize).context("invalid texture")? = Some(mat);
             }
         }
-        let moonlit = file.ends_with("arenas/05.glb");
-        let cove = file.ends_with(PIRATES_COVE);
+        let foreign = borrowed::is(file);
+        let moonlit = !foreign && file.ends_with("arenas/05.glb");
+        let cove = !foreign && file.ends_with(PIRATES_COVE);
         let spans = if actor { Vec::new() } else { layers::ranges(m, moonlit, &looks)? };
+        // Pictures of a film are entries without a material.
+        let mut films = std::collections::BTreeMap::new();
+        for (i, look) in looks.iter().enumerate() {
+            let Some(list) = look.and_then(|mat| mat["extras"]["frames"].as_array()) else { continue };
+            let images: Option<Vec<_>> = list.iter().map(|v| m.images.get(v.as_u64()? as usize)).collect();
+            films.insert(i, borrowed::film(&images.context("missing film picture")?).context("bad film")?);
+        }
+        let gains = if foreign { floor_gains(m, &looks) } else { vec![0.; looks.len()] };
+        // The average light and alpha of each picture.
+        let mut means = vec![(0., 0.); looks.len()];
+        let mut grids = vec![[1u32; 2]; looks.len()];
         let mut layers = vec![layers::Layer::default(); looks.len()];
+        let mut opacity = vec![0.; looks.len()];
         for (i, mut im) in m.images.drain(..).enumerate() {
             let Some(mat) = looks[i] else { continue };
             if let Some((shades, _)) = outfit
@@ -475,14 +573,41 @@ impl Model {
                     texel[3] = 255;
                 }
             }
+            if !actor && mat["alphaMode"] == "BLEND" {
+                let sum: u64 = im.rgba.as_chunks::<4>().0.iter().map(|t| u64::from(t[3])).sum();
+                opacity[i] = sum as f32 / 255. / (im.rgba.len() / 4).max(1) as f32;
+            }
+            if let Some(kind) = mat["extras"]["texel"].as_str() {
+                borrowed::texels(kind, &mut im.rgba);
+            }
+            if gains[i] > 0. {
+                borrowed::screen(&mut im.rgba, gains[i]);
+            }
+            if foreign {
+                means[i] = borrowed::average(&im.rgba);
+            }
+            let fixed = films.contains_key(&i) || mat["extras"]["mirror"].is_object();
+            if let Some((sheet, grid)) = films.remove(&i) {
+                (im, grids[i]) = (sheet, grid);
+            }
             let id = base + i as u32;
-            if let Some(Some(span)) = spans.get(i) {
+            if let Some(Some(span)) = spans.get(i).filter(|_| !fixed) {
                 let scroll_y = mat["extras"]["scroll"][1].as_f64().unwrap_or_default();
                 layers[i] = layers::Layer::prepare(&mut im, span.clone(), scroll_y != 0.);
             }
             let filter = layers[i].filter();
             ensure!(scene::material(id, [im.width, im.height], filter, &im.rgba), "Cannot load texture in {file}");
             this.materials.push(id);
+        }
+        if foreign {
+            // How much of the light on the floor comes from the sheet. Black
+            // sheets have none and need no shadow of their own.
+            let base = floor_light(m, &looks, &means).max(0.01);
+            for ((share, (light, alpha)), look) in opacity.iter_mut().zip(&means).zip(&looks) {
+                if look.is_some_and(|mat| mat["alphaMode"] == "BLEND") {
+                    *share = light / (light + (1. - alpha) * base).max(0.001);
+                }
+            }
         }
         let rest = model::rest_globals(&m.nodes);
         let mut animated = vec![false; m.nodes.len()];
@@ -505,11 +630,16 @@ impl Model {
         } else {
             ensure!(!m.joints.is_empty() && (slot == 3 || !m.clips.is_empty()), "Incomplete fighter {file}");
         }
-        for (i, p) in m.prims.iter().enumerate() {
+        // One mesh for each texture of a fighter.
+        let joined = if actor { garments(m)? } else { (0..m.prims.len()).map(|i| vec![i]).collect() };
+        // The pieces of the arena that can share a mesh.
+        let mut still = Vec::new();
+        for (i, joined) in joined.iter().enumerate() {
+            let p = &m.prims[joined[0]];
             let node = p.node as usize;
-            if cove && cove_hidden(&m.nodes[node].name) {
-                continue;
-            }
+            let state = if actor { Some(State::Always) } else { scenery::state(file, &m.nodes[node].name, props) };
+            let Some(state) = state else { continue };
+            let loose = matches!(state, State::Loose | State::Piece(..));
             let spec = &info.nodes[node];
             let skin = spec["skin"].as_u64().map(|v| v as usize);
             let film = spec["extras"]["film"] == true;
@@ -532,17 +662,25 @@ impl Model {
             let plant = moonlit && m.nodes[node].name.contains("MATRIX");
             let surface = if actor {
                 Surface::Actor
-            } else if extras["blend"] == "additive" {
+            } else if extras["blend"] == "additive" && gains[texture] == 0. {
                 Surface::Additive
             } else if plant || mat["alphaMode"] == "BLEND" {
                 Surface::Translucent
             } else {
                 Surface::Scenery
             };
+            let mut rules = if foreign {
+                borrowed::Rules::read(&spec["extras"], extras).solid(surface == Surface::Scenery)
+            } else {
+                Default::default()
+            };
+            let fog = if extras["fog"] == true { 16. } else { 0. };
             let dynamic = m.nodes[node].name == crate::within::DOOR_NAME
+                || rules.moves()
                 || plant
                 || actor
                 || skin.is_some()
+                || loose
                 || scroll != Vec2::ZERO
                 || (moves && !film);
             // The SDK loader applies rest transforms to unskinned vertices.
@@ -553,14 +691,12 @@ impl Model {
             } else {
                 None
             };
-            let start = p.first_index as usize;
-            let ix = m.indices.get(start..start + p.count as usize).context("bad triangle list")?;
-            let lo = *ix.iter().min().context("empty primitive")? as usize;
-            let hi = *ix.iter().max().context("empty primitive")? as usize;
-            let slice = m.vertices.get(lo..=hi).context("bad vertex")?;
-            let vertices: Vec<_> = slice
+            let (source, indices, owners) = gather(m, joined)?;
+            let ticks = extras["ticks"].as_f64().unwrap_or(1.) as f32;
+            let mut vertices: Vec<_> = source
                 .iter()
-                .map(|v| {
+                .map(|&i| {
+                    let v = &m.vertices[i];
                     let mut color = v.color;
                     for x in &mut color[..3] {
                         *x = x.max(0.).powf(1. / 2.2);
@@ -580,25 +716,36 @@ impl Model {
                     let material = match surface {
                         Surface::Actor => [0.08, 16., 0., 1.],
                         Surface::Scenery => [0.; 4],
-                        _ => [1., 1., 1., 1.],
+                        _ => [grids[texture][0] as f32, grids[texture][1] as f32, ticks, 1.],
                     };
                     Vertex {
                         pos: v.pos,
-                        normal: Vec3::from(v.normal).extend(0.).into(),
+                        normal: Vec3::from(v.normal).extend(fog).into(),
                         uv: layer.uv(v.uv, Vec2::ZERO),
                         color,
                         material,
                     }
                 })
                 .collect();
-            let indices: Vec<_> = ix.iter().map(|i| i - lo as u32).collect();
+            if gains[texture] > 0. {
+                // The strongest color goes to the opacity.
+                let most = borrowed::strength(&vertices);
+                rules.gain = most / gains[texture];
+                for v in &mut vertices {
+                    v.color = [v.color[0] / most, v.color[1] / most, v.color[2] / most, v.color[3] * rules.gain];
+                }
+            }
             let id = base + i as u32;
             ensure!(
                 scene::mesh(id, base + texture as u32, surface, dynamic, &vertices, &indices),
                 "Rejected mesh in {file}"
             );
-            let source = if dynamic { (lo..=hi).collect() } else { vec![] };
-            let obstacle = if can_obstruct {
+            let source = if dynamic { source } else { vec![] };
+            // A crowd member stands where its bones are, not its mesh.
+            let obstacle = if let Some(k) = skin.filter(|_| foreign) {
+                let feet = this.skins.get(k).and_then(|s| s.first()).map(|s| rest[s.0].w_axis);
+                feet.map(|p| Vec2::new(p.x, p.z))
+            } else if can_obstruct && skin.is_none() && !loose {
                 let mut min = Vec3::splat(f32::INFINITY);
                 let mut max = -min;
                 for v in &vertices {
@@ -616,12 +763,89 @@ impl Model {
             } else {
                 None
             };
+            let level = surface == Surface::Translucent
+                && rules.still()
+                && !loose
+                && !plant
+                && !film
+                && !moves
+                && skin.is_none();
+            let sheet = if level { shade::level(&vertices, &indices, opacity[texture]) } else { vec![] };
+            let ball = if dynamic { None } else { batch::Ball::around(vertices.iter().map(|v| v.pos.into())) };
+            if !dynamic && surface == Surface::Scenery {
+                let points: Vec<_> = vertices.iter().map(|v| Vec3::from(v.pos)).collect();
+                // The camera hides what stands on its own side.
+                let side = obstacle.map(|c| (c.to_angle() * 4. / std::f32::consts::PI).floor() as i32);
+                let key = (state == State::Always && !film && rules.steady()).then_some((texture, side));
+                still.push((
+                    this.parts.len(),
+                    (key, batch::Shape::new(&points, &indices)),
+                    vertices.clone(),
+                    indices.clone(),
+                ));
+            }
             let vertices = if dynamic { vertices } else { vec![] };
-            this.parts.push(Part { id, node, source, vertices, scroll, layer, skin, local, film, plant, obstacle });
+            let triangles = if actor { indices } else { vec![] };
+            this.parts.push(Part {
+                id,
+                node,
+                source,
+                vertices,
+                scroll,
+                layer,
+                skin,
+                local,
+                film,
+                plant,
+                obstacle,
+                state,
+                triangles,
+                sheet,
+                posed: false,
+                rules,
+                ball,
+                batch: None,
+                owners,
+            });
         }
+        let first = base + joined.len() as u32;
+        this.join(still, base, first);
+        let m = &mut this.data;
         m.indices.clear();
         m.prims.clear();
         Ok(this)
+    }
+
+    // Give the engine the still pieces with the same texture as one mesh too.
+    // Without room for it they stay apart.
+    fn join(&mut self, still: Vec<Piece>, base: u32, first: u32) {
+        let mut shapes = Vec::with_capacity(still.len());
+        let mut meshes = Vec::with_capacity(still.len());
+        for (part, shape, vertices, indices) in still {
+            shapes.push(shape);
+            meshes.push((part, vertices, indices));
+        }
+        for group in batch::plan(&shapes).into_iter().filter(|g| g.len() > 1) {
+            let id = first + self.batches.len() as u32;
+            if id >= base + 4096 {
+                break;
+            }
+            let Some((texture, _)) = shapes[group[0]].0 else { continue };
+            let (mut vertices, mut indices) = (Vec::new(), Vec::new());
+            for &g in &group {
+                let first = vertices.len() as u32;
+                vertices.extend_from_slice(&meshes[g].1);
+                indices.extend(meshes[g].2.iter().map(|i| i + first));
+            }
+            if !scene::mesh(id, base + texture as u32, Surface::Scenery, false, &vertices, &indices) {
+                continue;
+            }
+            let parts: Vec<_> = group.iter().map(|&g| meshes[g].0).collect();
+            for &i in &parts {
+                self.parts[i].batch = Some(self.batches.len());
+            }
+            self.batches.push(batch::Batch { id, parts });
+        }
     }
 
     fn pose(&self, name: &str, frame: u32, looped: bool, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
@@ -792,10 +1016,17 @@ impl Model {
     fn animate(&mut self, s: &mut Scene, bones: &[Mat4], hidden: &[String], tint: Option<[f32; 3]>) -> Result<()> {
         let m = &self.data;
         for p in &mut self.parts {
-            if hidden.contains(&m.nodes[p.node].name) {
+            let gone = |node: usize| hidden.contains(&m.nodes[node].name);
+            if if p.owners.is_empty() { gone(p.node) } else { p.owners.iter().all(|n| gone(*n)) } {
                 continue;
             }
             skin(&mut p.vertices, &p.source, m, bones)?;
+            if !hidden.is_empty() {
+                // Triangles without a size draw nothing.
+                for (v, _) in p.vertices.iter_mut().zip(&p.owners).filter(|(_, n)| gone(**n)) {
+                    v.pos = [0.; 3];
+                }
+            }
             if let Some(tint) = tint {
                 for v in &mut p.vertices {
                     v.color[..3].copy_from_slice(&tint);
@@ -815,7 +1046,8 @@ impl Model {
         Ok(())
     }
 
-    fn stage(&mut self, s: &mut Scene, plane: Option<(Vec2, Vec2)>) -> Result<()> {
+    fn stage(&mut self, s: &mut Scene, plane: Option<(Vec2, Vec2)>, wear: Wear) -> Result<()> {
+        let sight = self.sight.take();
         let m = &self.data;
         let mut nodes = m.nodes.clone();
         let seconds = s.tick as f32 / 60.;
@@ -839,15 +1071,38 @@ impl Model {
         let globals = model::rest_globals(&nodes);
         // The Cove has long side walls. Keep their visible ends until the
         // lens approaches the wall itself, even when both fighters move left.
-        let limit = if self.file.ends_with(PIRATES_COVE) {
+        let foreign = borrowed::is(&self.file);
+        let near = if foreign { borrowed::NEAR } else { 0.04 };
+        let limit = if foreign || self.file.ends_with(PIRATES_COVE) {
             let [x, _, z] = s.eye;
             plane.map_or(0., |(mid, _)| ((Vec2::new(x, z) - mid).length() - s.clip[0] - 1.15).max(0.))
         } else {
             0.
         };
+        let mut moved = vec![Vec3::ZERO; self.skins.len()];
+        if let Some((mid, toward)) = plane.filter(|_| !foreign && self.file.ends_with(POLAR_PARADISE)) {
+            let lens = (Vec2::new(s.eye[0], s.eye[2]) - mid).length();
+            let fight = herd::Fight { mid, toward, half: self.half, lens };
+            let passed = self.herd.advance(s.tick);
+            for (k, (bones, moved)) in self.skins.iter().zip(&mut moved).enumerate() {
+                let sum: Vec3 = bones.iter().map(|&(j, _)| globals[j].w_axis.truncate()).sum();
+                let home = Vec2::new(sum.x, sum.z) / bones.len().max(1) as f32;
+                let to = self.herd.place(k, home, fight, passed) - home;
+                *moved = Vec3::new(to.x, 0., to.y);
+            }
+        }
+        let eye = Vec3::from(s.eye);
+        let mut sheets = vec![];
         for p in &mut self.parts {
+            if !wear.shows(p.state) {
+                continue;
+            }
+            let opacity = if foreign { p.rules.opacity(s, p.obstacle, plane) } else { 1. };
+            if opacity <= 1. / 255. {
+                continue;
+            }
             if let (Some((mid, toward)), Some(centre)) = (plane, p.obstacle)
-                && s.clip[0] > 0.04
+                && s.clip[0] > near
                 && (centre - mid).dot(toward) > limit
             {
                 continue;
@@ -856,14 +1111,43 @@ impl Model {
                 continue;
             }
             if !p.vertices.is_empty() {
-                if let Some(k) = p.skin {
+                if p.rules.moves() {
+                    let place = globals[p.node];
+                    if !p.rules.bend(&mut p.vertices, &p.source, m, place, eye, opacity) && p.scroll == Vec2::ZERO {
+                        push(s, &mut sheets, p, &globals, eye);
+                        continue;
+                    }
+                } else if wear.flies(p.state) {
+                    let points = p.source.iter().map(|&i| Vec3::from(m.vertices[i].pos));
+                    let centre = points.sum::<Vec3>() / p.source.len().max(1) as f32;
+                    let matrix = wear.throw(p.node, centre);
+                    for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
+                        v.pos = matrix.transform_point3(m.vertices[i].pos.into()).into();
+                    }
+                } else if let Some(k) = p.skin {
+                    let bones = self.skins.get(k).context("missing crowd skin")?;
+                    // Nobody poses outside the picture.
+                    if let Some(sight) = &sight
+                        && let Some(mut ball) =
+                            batch::Ball::around(bones.iter().map(|&(j, _)| moved[k] + globals[j].w_axis.truncate()))
+                    {
+                        ball.radius += 0.6;
+                        if !sight.sees(ball) {
+                            p.posed = false;
+                            continue;
+                        }
+                    }
+                    // A crowd of seventy is too much for every frame. Each
+                    // third of it moves in turn.
+                    if foreign && p.posed && !(k as u32 + s.tick).is_multiple_of(3) {
+                        s.meshes.push(p.id);
+                        continue;
+                    }
+                    p.posed = true;
                     let rest = p.local.context("missing crowd transform")?;
-                    let bones: Vec<_> = self
-                        .skins
-                        .get(k)
-                        .context("missing crowd skin")?
+                    let bones: Vec<_> = bones
                         .iter()
-                        .map(|&(j, inv)| globals[j] * inv * rest)
+                        .map(|&(j, inv)| Mat4::from_translation(moved[k]) * globals[j] * inv * rest)
                         .collect();
                     skin(&mut p.vertices, &p.source, m, &bones)?;
                 } else if let Some(inv) = p.local {
@@ -891,10 +1175,83 @@ impl Model {
                 }
                 ensure!(scene::mesh_move(p.id, &p.vertices), "Cannot animate scenery");
             }
-            s.meshes.push(p.id);
+            push(s, &mut sheets, p, &globals, eye);
         }
+        sheets.sort_by(|a, b| b.0.total_cmp(&a.0));
+        s.meshes.extend(sheets.into_iter().map(|p| p.1));
         Ok(())
     }
+}
+
+// See-through parts of a borrowed arena wait until all their distances are
+// known. The others keep the order of the file.
+fn push(s: &mut Scene, sheets: &mut Vec<(f32, u32)>, p: &Part, globals: &[Mat4], eye: Vec3) {
+    if let Some(sort) = p.rules.sort {
+        sheets.push((borrowed::far(sort, eye), p.id));
+    } else if p.rules.moves() && !p.rules.still() {
+        sheets.push((globals[p.node].w_axis.truncate().distance(eye), p.id));
+    } else {
+        s.meshes.push(p.id);
+    }
+}
+
+// The triangles of a primitive with its colors as the loader makes them.
+fn plain(m: &ModelData, p: &model::Prim) -> Option<(Vec<Vertex>, Vec<u32>)> {
+    let ix = m.indices.get(p.first_index as usize..(p.first_index + p.count) as usize)?;
+    let (lo, hi) = (*ix.iter().min()?, *ix.iter().max()?);
+    let vertices = m.vertices.get(lo as usize..=hi as usize)?.iter().map(|v| {
+        let [r, g, b, a] = v.color;
+        let color = [r, g, b].map(|x| x.max(0.).powf(1. / 2.2));
+        Vertex { pos: v.pos, color: [color[0], color[1], color[2], a], ..Default::default() }
+    });
+    Some((vertices.collect(), ix.iter().map(|i| i - lo).collect()))
+}
+
+// For each picture that only adds light, and does so on the floor by the
+// fighters: the strongest color and opacity of its meshes. Zero for others.
+fn floor_gains(m: &ModelData, looks: &[Option<&serde_json::Value>]) -> Vec<f32> {
+    let mut on_floor = vec![false; looks.len()];
+    let mut gains = vec![0f32; looks.len()];
+    for p in &m.prims {
+        let Some(i) = p.texture else { continue };
+        if looks[i].is_none_or(|mat| mat["extras"]["blend"] != "additive") {
+            continue;
+        }
+        let Some((vertices, indices)) = plain(m, p) else { continue };
+        let alpha = vertices.iter().fold(0f32, |a, v| a.max(v.color[3]));
+        gains[i] = gains[i].max(borrowed::strength(&vertices) * alpha.min(1.));
+        on_floor[i] |= shade::level(&vertices, &indices, 1.).iter().any(|t| t.iter().any(|(p, _)| near_ring(*p)));
+    }
+    gains.iter().zip(on_floor).map(|(g, on)| if on { g.max(0.01) } else { 0. }).collect()
+}
+
+fn near_ring(p: Vec3) -> bool {
+    p.x.abs().max(p.z.abs()) < 14.
+}
+
+// The average light of the solid floor by the fighters.
+fn floor_light(m: &ModelData, looks: &[Option<&serde_json::Value>], means: &[(f32, f32)]) -> f32 {
+    let (mut sum, mut all) = (0., 0.);
+    for p in &m.prims {
+        let Some(i) = p.texture else { continue };
+        if looks[i].is_none_or(|mat| mat["alphaMode"] == "BLEND") {
+            continue;
+        }
+        let Some((vertices, indices)) = plain(m, p) else { continue };
+        for t in indices.as_chunks::<3>().0 {
+            let t = t.map(|k| &vertices[k as usize]);
+            let [a, b, c] = t.map(|v| Vec3::from(v.pos));
+            let normal = (b - a).cross(c - a);
+            if normal.y.abs() < 0.8 * normal.length() || a.y.abs() > 0.1 || !near_ring((a + b + c) / 3.) {
+                continue;
+            }
+            let color = t.iter().map(|v| v.color[0] + v.color[1] + v.color[2]).sum::<f32>() / 9.;
+            let area = normal.length().min(50.);
+            sum += area * color * means[i].0;
+            all += area;
+        }
+    }
+    if all > 0. { sum / all } else { 0.5 }
 }
 
 struct StoryBanks {
@@ -903,28 +1260,97 @@ struct StoryBanks {
     acting: Vec<u8>,
 }
 
+type Outfit<'a> = Option<([u8; 3], &'a str)>;
+
+// The palette of a ranked arcade opponent.
+fn rival<'a>(data: &'a Catalog, g: &Session) -> Outfit<'a> {
+    let pick = g.picks[1];
+    if g.ranked() { data.arcade.outfit(pick, g.arcade.rank, data.model(pick).costume) } else { None }
+}
+
+// Slots five to seven belong to the hit effects and the floor shade.
+const EXTRA: usize = 8;
+fn hero_slot(seat: usize) -> usize {
+    if seat == 0 { 1 } else { EXTRA - 1 + seat }
+}
+fn guard_slot(i: usize) -> usize {
+    if i < 2 { 2 + i } else { EXTRA + 1 + i }
+}
+
+// The models of the current picture, or of the fight after the versus screen.
+fn cast<'a>(data: &'a Catalog, g: &Session) -> Vec<(usize, &'a str, Outfit<'a>)> {
+    let stage = (0, data.stages[g.arena].file.as_str(), None);
+    let fighter = |slot: usize, pick| (slot, data.model(pick).file.as_str(), None);
+    if let Some((_, performance)) = g.performance(data) {
+        let actors = performance.actors.iter().enumerate().take(2);
+        return std::iter::once(stage).chain(actors.map(|(i, _)| fighter(i + 1, g.story_actor(i)))).collect();
+    }
+    if let Some(m) = g.party.melee.as_ref().filter(|_| g.page == Page::Melee || g.party.set(g.page)) {
+        let picks = brawl::group_picks(g);
+        return std::iter::once(stage).chain((0..m.seats.len()).map(|i| fighter(i + 1, picks[i]))).collect();
+    }
+    if g.page == Page::Within
+        && g.tour.is_none()
+        && let Some(assets) = &data.within
+    {
+        let heroes = g.within.heroes.iter().map(|h| (hero_slot(h.seat), assets.jin.file.as_str(), None));
+        let guards = (0..g.within.room.soldiers.len()).map(|i| (guard_slot(i), assets.soldier.file.as_str(), None));
+        return std::iter::once((0, assets.room.file.as_str(), None)).chain(heroes).chain(guards).collect();
+    }
+    let ranked = match g.page {
+        Page::Versus(mode) => mode == crate::Mode::Arcade,
+        Page::Battle | Page::Continue | Page::GameOver => {
+            let Some(f) = &g.game else { return vec![] };
+            f.ranked.is_some()
+        }
+        _ => return vec![],
+    };
+    let mut list = vec![stage, fighter(1, g.picks[0]), fighter(2, g.picks[1])];
+    if g.game.as_ref().is_some_and(|f| f.preview().is_some()) {
+        list.remove(0);
+    }
+    if ranked && let Some(last) = list.last_mut() {
+        last.2 = rival(data, g);
+    }
+    list
+}
+
 #[derive(Default)]
 pub struct View {
     acting: acting::Bank,
     story: Option<std::rc::Rc<StoryBanks>>,
-    slots: [Option<Model>; 4],
+    // The arena and four actors. After the numbers of the effects, the
+    // further actors of a group in Devil Within.
+    slots: [Option<Model>; 14],
     studio: mannequin::Studio,
+    shade: shade::Shade,
 }
 impl View {
     fn model(&mut self, slot: usize, file: &str) -> Result<&mut Model> {
         self.dressed(slot, file, None)
+    }
+    fn arena(&mut self, data: &Catalog, arena: usize) -> Result<&mut Model> {
+        let file = &data.stages[arena].file;
+        if self.slots[0].as_ref().is_none_or(|m| &m.file != file) {
+            self.slots[0] = None;
+            let props = data.combat.props.get(arena).map_or(&[][..], Vec::as_slice);
+            self.slots[0] = Some(Model::load_with(file, 0, None, props)?);
+            self.shade.reset();
+        }
+        self.slots[0].as_mut().context("Missing arena")
     }
     fn dressed(&mut self, slot: usize, file: &str, outfit: Option<([u8; 3], &str)>) -> Result<&mut Model> {
         let entry = &mut self.slots[slot];
         if entry.as_ref().is_none_or(|m| m.file != file || m.shades != outfit.map(|v| v.0)) {
             *entry = None;
             *entry = Some(Model::load(file, slot, outfit)?);
+            self.shade.reset();
         }
         entry.as_mut().context("Missing model")
     }
     fn laboratory(&mut self, assets: &crate::within::Assets, run: &crate::within::Run, s: &mut Scene) -> Result<()> {
         use crate::within::FLOOR;
-        let p = run.jin.pos;
+        let p = run.me().jin.pos;
         s.tick = run.ticks;
         (s.eye, s.target, s.fov) = run.lens();
         s.clip = [0.06, 180.];
@@ -936,32 +1362,100 @@ impl View {
                 // Frame, glass and logo are separate primitives on one node.
                 // Always offset the rest vertices, even on pause and retry.
                 for (v, &index) in part.vertices.iter_mut().zip(&part.source) {
-                    v.pos[1] = room.data.vertices[index].pos[1] + run.door_height();
+                    v.pos[1] = room.data.vertices[index].pos[1] + run.room.door_height();
                 }
                 ensure!(scene::mesh_move(part.id, &part.vertices), "Cannot slide laboratory door");
             }
-            if !run.hidden(name) {
+            if !run.room.hidden(name) {
                 s.meshes.push(part.id);
             }
         }
-        if let Some(hit) = run.impact {
+        if let Some(hit) = run.room.impact {
             sparks(s, hit, false);
         }
         let mut points = [[p.x, FLOOR, p.y]; 2];
-        for (i, body) in std::iter::once(&run.jin).chain(&run.soldiers).enumerate() {
-            if body.hp == 0 && body.frame > 75 && i != 0 {
+        let mut widest = 0.;
+        for hero in &run.heroes {
+            let actor = self.model(hero_slot(hero.seat), &assets.jin.file)?;
+            let bones = actor.within_pose(&hero.jin, true)?;
+            actor.animate(s, &bones, &[], crate::within::TINTS[hero.seat])?;
+            // The shadow picture reaches from this player to a partner.
+            let gap = hero.jin.pos.distance(p);
+            if gap < 7. && gap > widest {
+                widest = gap;
+                points[1] = [hero.jin.pos.x, FLOOR, hero.jin.pos.y];
+            }
+        }
+        for (i, body) in run.room.soldiers.iter().enumerate() {
+            if body.hp == 0 && body.frame > 75 {
                 continue;
             }
-            let file = if i == 0 { &assets.jin.file } else { &assets.soldier.file };
-            let actor = self.model(i + 1, file)?;
-            let bones = actor.within_pose(body, i == 0)?;
+            let actor = self.model(guard_slot(i), &assets.soldier.file)?;
+            let bones = actor.within_pose(body, false)?;
             actor.animate(s, &bones, &[], None)?;
-            if i != 0 && body.hp > 0 && body.pos.distance(p) < 7. {
+            let gap = body.pos.distance(p);
+            if body.hp > 0 && gap < 7. && (gap > widest || run.heroes.len() == 1) {
+                widest = gap;
                 points[1] = [body.pos.x, FLOOR, body.pos.y];
             }
         }
         s.shadow = Some(Shadow { toward: s.lights[0].toward, floor: FLOOR, alpha: 0.55, around: points });
         Ok(())
+    }
+
+    // The fighters' shadows on the translucent sheets over the floor.
+    fn shade(&mut self, s: &mut Scene) -> Result<()> {
+        let [stage, actors @ ..] = &self.slots;
+        let Some(stage) = stage else { return Ok(()) };
+        let sheets = stage.parts.iter().map(|p| (p.id, &p.sheet[..]));
+        let shown: Vec<_> =
+            actors.iter().flatten().flat_map(|m| &m.parts).filter(|p| s.meshes.contains(&p.id)).collect();
+        let casters = shown.into_iter().map(|p| (&p.vertices[..], &p.triangles[..]));
+        self.shade.draw(s, sheets, casters)
+    }
+
+    fn show(&self, s: &Scene, aspect: f32) {
+        let mut s = s.clone();
+        if let Some(stage) = &self.slots[0] {
+            let sight = batch::Sight::new(&s, aspect);
+            s.meshes = batch::pack(&s.meshes, &stage.parts, &stage.batches, sight.as_ref());
+        }
+        scene::show(Some(s));
+    }
+
+    fn banks(&mut self, data: &Catalog, g: &Session) -> Result<()> {
+        let Some((banks, _)) = g.performance(data) else {
+            if self.story.take().is_some() {
+                self.slots[1..].fill_with(|| None);
+            }
+            return Ok(());
+        };
+        if self.story.as_ref().is_none_or(|v| v.file != banks.body.file) {
+            // The same numeric motion slot can refer to different
+            // bodies in the fight bank and the scene bank.
+            self.slots[1..].fill_with(|| None);
+            self.story = Some(std::rc::Rc::new(StoryBanks {
+                file: banks.body.file.clone(),
+                body: read(&banks.body.file)?,
+                acting: read(&banks.acting.file)?,
+            }));
+        }
+        Ok(())
+    }
+
+    /// Load at most one model that the session needs next. Android offers to
+    /// close an app that answers no touch for ten seconds, and an arena with
+    /// two fighters can take that long on a phone. True: nothing was missing.
+    pub fn prepare(&mut self, data: &Catalog, g: &Session) -> Result<bool> {
+        self.banks(data, g)?;
+        for (slot, file, outfit) in cast(data, g) {
+            let shades = outfit.map(|v| v.0);
+            if self.slots[slot].as_ref().is_none_or(|m| m.file != file || m.shades != shades) {
+                self.dressed(slot, file, outfit)?;
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
@@ -992,27 +1486,28 @@ impl View {
                 let model = self.model(0, &room.file)?;
                 s.meshes.extend(model.parts.iter().map(|p| p.id));
             } else {
+                // A smaller group than before leaves its models.
+                let used: Vec<_> = cast(data, g).iter().map(|c| c.0).collect();
+                for (i, slot) in self.slots.iter_mut().enumerate().skip(EXTRA) {
+                    if !used.contains(&i) {
+                        *slot = None;
+                    }
+                }
                 self.laboratory(assets, &g.within, &mut s)?;
             }
-            scene::show(Some(s.clone()));
+            self.show(&s, aspect);
             return Ok(s);
         }
-        if let Some((banks, performance)) = g.performance(data) {
-            if self.story.as_ref().is_none_or(|v| v.file != banks.body.file) {
-                // The same numeric motion slot can refer to different
-                // bodies in the fight bank and the scene bank.
-                self.slots[1..].fill_with(|| None);
-                self.story = Some(std::rc::Rc::new(StoryBanks {
-                    file: banks.body.file.clone(),
-                    body: read(&banks.body.file)?,
-                    acting: read(&banks.acting.file)?,
-                }));
-            }
+        self.slots[EXTRA..].fill_with(|| None);
+        let air = data.stages.get(g.arena).and_then(|a| a.air.as_ref());
+        let (dir, dark) = borrowed::shadow(air);
+        self.banks(data, g)?;
+        if let Some((_, performance)) = g.performance(data) {
             let banks = self.story.clone().context("missing performance data")?;
             let mut lens = None;
             let mut points = [[0.; 3]; 2];
             s.tick = g.time;
-            self.model(0, &data.stages[g.arena].file)?.stage(&mut s, None)?;
+            self.arena(data, g.arena)?.stage(&mut s, None, Wear::default())?;
             for (side, actor) in performance.actors.iter().enumerate().take(2) {
                 let pick = g.story_actor(side);
                 let frame = g.time as u16;
@@ -1054,11 +1549,9 @@ impl View {
                 color: [0.23, 0.21, 0.19],
             };
             s.shadow = Some(Shadow { toward: dir, floor: 0., alpha: 0.52, around: points });
-            scene::show(Some(s.clone()));
+            self.shade(&mut s)?;
+            self.show(&s, aspect);
             return Ok(s);
-        }
-        if self.story.take().is_some() {
-            self.slots[1..].fill_with(|| None);
         }
         s.tick = g.game.as_ref().map_or(g.time, |f| f.ticks);
         let replay = g.game.as_ref().and_then(|f| f.replay_pose());
@@ -1067,17 +1560,24 @@ impl View {
             s.tick = sample.ticks;
         }
         let cut = g.game.as_ref().and_then(|f| f.ranked.as_ref().map(|r| r.cut));
+        let melee = g.party.melee.as_ref().filter(|_| g.page == Page::Melee);
         let awaiting = matches!(g.page, Page::Continue | Page::GameOver);
         let preview = g.game.as_ref().is_some_and(|f| f.preview().is_some());
+        if let Some(air) = air.filter(|_| !preview && g.page != Page::Gallery) {
+            borrowed::light(&mut s, air);
+        }
         if preview {
             self.studio.backdrop(&mut s)?;
             s.ambient = [0.74, 0.73, 0.75];
             s.lights[0].color = [0.49, 0.49, 0.48];
-        } else if active.is_none() {
-            self.model(0, &data.stages[g.arena].file)?.stage(&mut s, None)?;
+        } else if active.is_none() && melee.is_none() {
+            self.arena(data, g.arena)?.stage(&mut s, None, Wear::default())?;
         }
         let mut points = [[0.; 3]; 2];
-        if let Some(f) = active {
+        if let Some(m) = melee {
+            self.brawl(data, g, m, aspect, &mut s)?;
+            points = brawl::ends(m);
+        } else if let Some(f) = active {
             let axis = f.axis();
             let screen = f.screen_axis();
             let (mut mid, distance) = f.framing();
@@ -1160,6 +1660,7 @@ impl View {
                 .impact
                 .filter(|h| !h.blocked && h.age < 7)
                 .map_or(0., |h| 0.035 * (h.age as f32 * 2.1).sin() * (1. - h.age as f32 / 7.));
+            let shake = shake + scenery::shake(f);
             // Follow the receiver through the lift without zooming in
             // every time the hips cross during a grapple.
             let mut elevation = 0.;
@@ -1273,7 +1774,7 @@ impl View {
             let eye_height = eye_height + (height - eye_height) * level + shake;
             if playing {
                 let (near, rise) = wall_camera(f, mid, eye);
-                s.clip[0] = near;
+                s.clip[0] = near.max(s.clip[0]);
                 let weight = match f.phase {
                     Phase::Ready(n) => smooth(f32::from(f.ready_ticks().saturating_sub(n)) / 60.),
                     _ => 1.,
@@ -1284,7 +1785,9 @@ impl View {
             s.target = [mid.x, height + shake, mid.y];
             if !preview {
                 let toward = (eye - mid).normalize_or(screen.perp());
-                self.model(0, &data.stages[g.arena].file)?.stage(&mut s, Some((mid, toward)))?;
+                let stage = self.arena(data, g.arena)?;
+                stage.half = (f.players[0].pos - f.players[1].pos).length() * 0.5;
+                stage.stage(&mut s, Some((mid, toward)), Wear::new(f))?;
             }
             let actors = if let Some((side, clip, t)) = cue
                 && let Some(bank) = data.arcade.scenes.get(f.players[side].fighter).and_then(|s| s.acting.as_ref())
@@ -1353,9 +1856,16 @@ impl View {
                 } else if let Action::Ground(crate::fight::Landing::Throw(hand)) = p.action
                     && slot == 0xffff
                 {
-                    Some(f.book(1 - i).throws[hand].victim.as_slice())
+                    Some(f.data.fighters[p.origin()].throws[hand].victim.as_slice())
                 } else if receiving && slot & 0xc000 == 0x4000 {
-                    Some(f.book(1 - i).reactions.get(&slot).context("Missing target reaction")?.frames.as_slice())
+                    Some(
+                        f.data.fighters[p.origin()]
+                            .reactions
+                            .get(&slot)
+                            .context("Missing target reaction")?
+                            .frames
+                            .as_slice(),
+                    )
                 } else {
                     None
                 };
@@ -1369,11 +1879,7 @@ impl View {
                         slot = 0xffff;
                     }
                 }
-                let outfit = if i == 1 && g.ranked() && cut.is_some() {
-                    data.arcade.outfit(g.picks[i], g.arcade.rank, c.costume)
-                } else {
-                    None
-                };
+                let outfit = if i == 1 && cut.is_some() { rival(data, g) } else { None };
                 let fighter = self.dressed(i + 1, &c.file, outfit)?;
                 let pose = BattlePose {
                     receiving: receiving && matches!(p.action, Action::Guard(..) | Action::Stun(..)) && p.frame > 0,
@@ -1397,7 +1903,13 @@ impl View {
                     };
                     bones
                 } else {
-                    fighter.place(bones, if awaiting { Vec2::ZERO } else { p.pos }, facing)?
+                    let mut bones = fighter.place(bones, if awaiting { Vec2::ZERO } else { p.pos }, facing)?;
+                    if !awaiting && cue.is_none() {
+                        for m in &mut bones {
+                            m.w_axis.y += p.raise();
+                        }
+                    }
+                    bones
                 };
                 if playing && f.pair.is_none() {
                     heads[i] = gaze::Head::read(&fighter.data, &bones);
@@ -1437,6 +1949,9 @@ impl View {
                 let knockout = cut.is_some() && !h.blocked && f.players.iter().any(|p| p.hp == 0);
                 sparks(&mut s, h, knockout);
             }
+            if let Some(hit) = f.thud {
+                scenery::dust(&mut s, hit, f.ticks);
+            }
         } else if g.page == Page::Rankings {
             let angle = g.time as f32 * 0.0028;
             s.eye = [3.1 * angle.sin(), 1.32, 3.1 * angle.cos()];
@@ -1459,18 +1974,19 @@ impl View {
             s.eye = [4.5 * yaw.sin(), 1.65, 4.5 * yaw.cos()];
         }
         if !matches!(g.page, Page::Stage | Page::Rankings) {
-            s.shadow = Some(Shadow { toward: dir, floor: 0., alpha: 0.52, around: points });
+            s.shadow = Some(Shadow { toward: dir, floor: 0., alpha: dark, around: points });
+            self.shade(&mut s)?;
         }
-        scene::show(Some(s.clone()));
+        self.show(&s, aspect);
         Ok(s)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn disc_catalog() -> Result<Option<Catalog>> {
+    pub(crate) fn disc_catalog() -> Result<Option<Catalog>> {
         use std::{fs::File, io::BufReader};
         let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(None) };
         let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
@@ -1490,6 +2006,9 @@ mod tests {
         let mut g = Session { cursor: 7, ..Default::default() };
         let mut view = View::default();
         let key = |k| Input { keys: vec![(0, k)], ..Default::default() };
+        // Past the game for several players.
+        g.tick(&data, &key(Key::Right));
+        assert!(g.coop && g.tour.is_none());
         g.tick(&data, &key(Key::Right));
         g.tick(&data, &key(Key::Start));
         assert_eq!(g.page, Page::Within);
@@ -1537,6 +2056,45 @@ mod tests {
     }
 
     #[test]
+    fn fights_load_a_model_a_frame_and_shade_covered_floors() -> Result<()> {
+        use kumite_sdk::{Input, Key};
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let mut view = View::default();
+        // Ice, haze and glass lie over the floor of these arenas.
+        for (arena, covered) in [(10, true), (12, true), (4, true), (15, true), (17, false)] {
+            let mut g = Session {
+                arena,
+                picks: [0, 1].map(|id| crate::Pick { id, ..Default::default() }),
+                page: Page::Versus(crate::Mode::Versus),
+                ..Default::default()
+            };
+            let mut loads = 0;
+            while !view.prepare(&data, &g)? {
+                loads += 1;
+                assert!(loads <= 3, "arena {arena} never finishes loading");
+            }
+            assert!(loads >= 1);
+            for _ in 0..600 {
+                if g.page == Page::Battle {
+                    break;
+                }
+                g.tick(&data, &Input { keys: vec![(0, Key::Start)], ..Default::default() });
+            }
+            assert_eq!(g.page, Page::Battle);
+            assert_eq!(g.arena, arena);
+            assert!(view.prepare(&data, &g)?, "the fight needs more than its Versus screen loaded");
+            for _ in 0..400 {
+                g.tick(&data, &Input::default());
+            }
+            let scene = view.draw(&data, &g, 20. / 9.)?;
+            let shades = scene.meshes.iter().filter(|id| **id >= 5 * 4096).count();
+            eprintln!("arena {arena}: {shades} shades, {:?}", scene.shadow);
+            assert_eq!(shades > 0, covered, "arena {arena}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn laboratory_door_and_actor_clips_survive_the_pak_round_trip() -> Result<()> {
         use crate::within::DOOR_NAME;
         use kumite_sdk::{Input, button};
@@ -1558,12 +2116,12 @@ mod tests {
                 assert!(!part.vertices.is_empty());
                 for (v, &i) in part.vertices.iter().zip(&part.source) {
                     let dy = v.pos[1] - room.data.vertices[i].pos[1];
-                    assert!((dy - g.within.door_height()).abs() < 0.00001);
+                    assert!((dy - g.within.room.door_height()).abs() < 0.00001);
                 }
                 count += 1;
             }
             assert_eq!(count, 3);
-            Ok(g.within.door_height())
+            Ok(g.within.room.door_height())
         };
         step(button::UP, 60)?;
         step(button::LEFT, 60)?;
@@ -1576,19 +2134,135 @@ mod tests {
         step(button::TAG | button::UP, 38)?;
         step(button::TAG | button::UP, 65)?;
         step(button::TAG | 1, 11)?;
-        assert!(g.within.locked.is_some());
+        assert!(g.within.me().locked.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn blending_the_bones_first_moves_every_vertex_alike() -> Result<()> {
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let mut view = View::default();
+        let actor = view.model(1, &data.within.as_ref().context("missing Devil Within")?.jin.file)?;
+        let run = crate::within::Run::default();
+        let bones = actor.within_pose(&run.heroes[0].jin, true)?;
+        let m = &actor.data;
+        for p in &mut actor.parts {
+            skin(&mut p.vertices, &p.source, m, &bones)?;
+            for (out, &i) in p.vertices.iter().zip(&p.source) {
+                let v = &m.vertices[i];
+                let weights = || v.joints.into_iter().zip(v.weights).filter(|(_, w)| *w > 0.);
+                let pos: Vec3 = weights().map(|(j, w)| bones[j as usize].transform_point3(v.pos.into()) * w).sum();
+                let normal: Vec3 =
+                    weights().map(|(j, w)| bones[j as usize].transform_vector3(v.normal.into()) * w).sum();
+                assert!(pos.distance(out.pos.into()) < 0.0002);
+                let turned = Vec3::new(out.normal[0], out.normal[1], out.normal[2]);
+                assert!(normal.normalize_or_zero().distance(turned) < 0.001);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_full_group_enters_the_laboratory_and_leaves_no_models_behind() -> Result<()> {
+        use crate::within::{Crew, Run};
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let mut view = View::default();
+        let crew = [Crew::Player, Crew::Computer, Crew::Computer, Crew::Computer];
+        let mut g = Session { page: Page::Within, within: Run::group(crew), ..Default::default() };
+        let mut loads = 0;
+        while !view.prepare(&data, &g)? {
+            loads += 1;
+        }
+        // The room, four heroes and five guards.
+        assert_eq!(loads, 10);
+        let scene = view.draw(&data, &g, 4. / 3.)?;
+        assert_eq!(view.slots.iter().flatten().count(), 10);
+        let ids: std::collections::BTreeSet<_> = scene.meshes.iter().collect();
+        assert_eq!(ids.len(), scene.meshes.len());
+        for (slot, model) in view.slots.iter().enumerate().skip(1) {
+            let shown = model.iter().flat_map(|m| &m.parts).filter(|p| ids.contains(&p.id)).count();
+            assert_eq!(shown > 0, model.is_some(), "slot {slot}");
+        }
+        g.within = Run::default();
+        view.draw(&data, &g, 4. / 3.)?;
+        assert_eq!(view.slots.iter().flatten().count(), 4);
+        Ok(())
+    }
+
+    #[test]
+    fn every_prop_swaps_its_state_and_its_pieces_start_hidden() -> Result<()> {
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        for (arena, props) in data.combat.props.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+            let stage = Model::load_with(&data.stages[arena].file, 0, None, props)?;
+            let count =
+                |wear: &Wear, state| stage.parts.iter().filter(|p| p.state == state && wear.shows(state)).count();
+            for k in 0..props.len() as u8 {
+                // Some things of the second disc have one state only. They
+                // vanish in a cloud of pieces or get a crack.
+                let has = |state| arena < crate::ARENAS || stage.parts.iter().any(|p| p.state == state);
+                let both = [has(State::Intact(k)), has(State::Broken(k))];
+                let piece = |p: &Part| matches!(p.state, State::Piece(pool, home) if (pool | home) & (1 << k) != 0);
+                assert!(both[0] || both[1] || stage.parts.iter().any(piece), "arena {arena}, prop {k}");
+                for broken in [false, true] {
+                    let wear = Wear { broken: u32::from(broken) << k, ..Default::default() };
+                    let shown = [State::Intact(k), State::Broken(k), State::Loose].map(|s| count(&wear, s) > 0);
+                    assert_eq!(shown, [!broken && both[0], broken && both[1], false], "arena {arena}, prop {k}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn borrowed_arenas_draw_from_all_sides_and_break() -> Result<()> {
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        for arena in crate::ARENAS..data.stages.len() {
+            let props = &data.combat.props[arena];
+            let mut stage = Model::load_with(&data.stages[arena].file, 0, None, props)?;
+            let mut f = crate::fight::Fight::new(crate::Mode::Practice, [16, 10], data.combat.clone(), arena);
+            let corners: Vec<_> = data.combat.arenas[arena].iter().map(|w| Vec2::from(w.a)).collect();
+            let (mut least, mut most, mut lens) = (usize::MAX, 0, 0f32);
+            for (k, corner) in corners.iter().chain([&Vec2::ZERO]).enumerate() {
+                let mid = *corner * 0.7;
+                for side in 0..12 {
+                    let toward = Vec2::from_angle(side as f32 * std::f32::consts::TAU / 12.);
+                    f.players[0].pos = mid - toward.perp() * 0.8;
+                    f.players[1].pos = mid + toward.perp() * 0.8;
+                    let eye = mid + toward * 4.2;
+                    let (near, rise) = wall_camera(&f, mid, eye);
+                    assert!((0.04..=3.1).contains(&near) && (0. ..=0.72).contains(&rise));
+                    let mut s = Scene::new([eye.x, 1.1, eye.y], [mid.x, 1.1, mid.y], 0.62);
+                    s.tick = (k * 12 + side) as u32;
+                    borrowed::light(&mut s, data.stages[arena].air.as_ref().unwrap());
+                    s.clip[0] = near.max(s.clip[0]);
+                    let wear = Wear { broken: if side % 2 == 0 { 0 } else { u32::MAX }, ..Default::default() };
+                    stage.stage(&mut s, Some((mid, toward)), wear)?;
+                    let ids: std::collections::HashSet<_> = s.meshes.iter().collect();
+                    assert_eq!(ids.len(), s.meshes.len(), "a part of arena {arena} is drawn twice");
+                    (least, most, lens) = (least.min(ids.len()), most.max(ids.len()), lens.max(near));
+                }
+            }
+            let crowd = stage.parts.iter().filter(|p| p.skin.is_some()).count();
+            let moving: usize = stage.parts.iter().map(|p| p.vertices.len()).sum();
+            println!(
+                "{arena} {}: {} parts, {least} to {most} shown, {crowd} people, {moving} moving vertices, lens {lens:.2}",
+                data.stages[arena].name,
+                stage.parts.len()
+            );
+            assert!(least > 5);
+        }
         Ok(())
     }
 
     #[test]
     fn pirates_cove_keeps_one_prop_state_and_a_stable_backdrop() -> Result<()> {
         let Some(data) = disc_catalog()? else { return Ok(()) };
-        let mut stage = Model::load(&data.stages[6].file, 0, None)?;
+        let mut stage = Model::load_with(&data.stages[6].file, 0, None, &data.combat.props[6])?;
         let parts = |label: &str| {
             stage
                 .parts
                 .iter()
-                .filter(|p| stage.data.nodes[p.node].name.contains(label))
+                .filter(|p| stage.data.nodes[p.node].name.contains(label) && Wear::default().shows(p.state))
                 .map(|p| p.id)
                 .collect::<Vec<_>>()
         };
@@ -1616,7 +2290,7 @@ mod tests {
                 let mut s = Scene::new([eye.x, 1.12, eye.y], [mid.x, 1.14, mid.y], 0.62);
                 s.clip[0] = wall_camera(&f, mid, eye).0;
                 assert!((s.clip[0] - (1.25 + offset)).abs() < 0.005);
-                stage.stage(&mut s, Some((mid, toward)))?;
+                stage.stage(&mut s, Some((mid, toward)), Wear::default())?;
                 Ok(s.meshes)
             };
             let inside = render(-0.14)?;
@@ -1640,8 +2314,9 @@ mod tests {
             f.players[1].pos = mid + Vec2::X;
             s.clip[0] = wall_camera(&f, mid, eye).0;
             assert_eq!(s.clip[0], 0.04);
-            stage.stage(&mut s, Some((mid, Vec2::Y)))?;
-            assert!(stage.parts.iter().filter(|p| p.obstacle.is_some()).all(|p| s.meshes.contains(&p.id)));
+            stage.stage(&mut s, Some((mid, Vec2::Y)), Wear::default())?;
+            let solid = stage.parts.iter().filter(|p| p.obstacle.is_some() && Wear::default().shows(p.state));
+            assert!(solid.into_iter().all(|p| s.meshes.contains(&p.id)));
         }
         Ok(())
     }

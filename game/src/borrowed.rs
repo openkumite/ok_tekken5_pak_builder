@@ -1,0 +1,383 @@
+//! Drawing rules for the arenas of a second disc. The builder joins what is
+//! still and leaves the rules that depend on the eye in the nodes' extras.
+use super::*;
+use crate::{Air, book::Prop};
+use serde_json::Value;
+
+/// The arenas that come from another disc.
+pub(super) fn is(file: &str) -> bool {
+    file.starts_with("t4/")
+}
+
+fn list<const N: usize>(v: &Value) -> Option<[f32; N]> {
+    let v = v.as_array().filter(|v| v.len() == N)?;
+    let mut out = [0.; N];
+    out.iter_mut().zip(v).for_each(|(o, v)| *o = v.as_f64().unwrap_or_default() as f32);
+    Some(out)
+}
+
+/// A texture that shows the surroundings from the direction of the eye.
+#[derive(Clone, Copy)]
+struct Mirror {
+    flat: bool,
+    scale: f32,
+    map: [f32; 4],
+}
+impl Mirror {
+    fn uv(&self, p: Vec3, normal: Vec3, eye: Vec3) -> [f32; 2] {
+        let mut view = p - eye;
+        if self.flat {
+            view.y *= 3.;
+        }
+        let view = view.normalize_or_zero();
+        let n = normal * self.scale;
+        let r = view - n * (2. * view.dot(n));
+        let uv = if self.flat {
+            Vec2::new(0.5 + 0.5 * r.x, 0.5 + 0.5 * r.z)
+        } else {
+            Vec2::new(0.75 - r.x.atan2(r.z) / std::f32::consts::TAU, -0.5 * r.y - 0.5)
+        };
+        [uv.x * self.map[0] + self.map[2], uv.y * self.map[1] + self.map[3]]
+    }
+}
+
+/// What the eye changes about one part.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Rules {
+    // Gone while it stands between the eye and the fight.
+    front: bool,
+    // Turned to the eye, or moved along with it.
+    face: bool,
+    eye: bool,
+    // The direction of its front on X and Z and the range of the cosine.
+    angle: Option<[f32; 4]>,
+    // Its middle and the range of the distance.
+    distance: Option<[f32; 5]>,
+    // Its middle and radius, for the order of the see-through parts.
+    pub sort: Option<[f32; 4]>,
+    mirror: Option<Mirror>,
+    solid: bool,
+    // Opacity of the vertices for one in the file.
+    pub gain: f32,
+    // The eye and the opacity in the vertices now.
+    seen: Option<(Vec3, f32)>,
+}
+
+impl Rules {
+    pub(super) fn read(node: &Value, material: &Value) -> Self {
+        let m = &material["mirror"];
+        Self {
+            front: node["front"] == true,
+            face: node["face"] == true,
+            eye: node["eye"] == true,
+            angle: list(&node["fade"]["angle"]),
+            distance: list(&node["fade"]["distance"]),
+            sort: list(&node["sort"]),
+            mirror: list(&m["map"]).map(|map| Mirror {
+                flat: m["flat"] == true,
+                scale: m["scale"].as_f64().unwrap_or(1.) as f32,
+                map,
+            }),
+            solid: false,
+            gain: 1.,
+            seen: None,
+        }
+    }
+    pub(super) fn solid(self, solid: bool) -> Self {
+        Self { solid, ..self }
+    }
+    /// The part needs new vertices when the eye moves.
+    pub(super) fn moves(&self) -> bool {
+        self.face
+            || self.eye
+            || self.mirror.is_some()
+            || (!self.solid && (self.angle.is_some() || self.distance.is_some()))
+    }
+
+    /// Neither the eye nor the fight changes the part.
+    pub(super) fn steady(&self) -> bool {
+        !self.moves() && !self.front && self.angle.is_none() && self.distance.is_none()
+    }
+
+    pub(super) fn still(&self) -> bool {
+        !self.face && !self.eye
+    }
+
+    /// How much of the part shows, 0 to 1.
+    pub(super) fn opacity(&self, s: &Scene, centre: Option<Vec2>, plane: Option<(Vec2, Vec2)>) -> f32 {
+        let eye = Vec3::from(s.eye);
+        if let (true, Some(at), Some((mid, toward))) = (self.front, centre, plane) {
+            let d = at - mid;
+            if d.dot(toward) > 0.6 && d.perp_dot(toward).abs() < 3.5 {
+                return 0.;
+            }
+        }
+        let mut f = 1.;
+        if let Some([x, z, a, b]) = self.angle {
+            let back = eye - Vec3::from(s.target);
+            let d = Vec2::new(back.x, back.z).normalize_or_zero().dot(Vec2::new(x, z).normalize_or_zero());
+            f = ramp(d, a, b);
+        }
+        if let Some([x, y, z, near, far]) = self.distance
+            && f >= 1.
+        {
+            f = ramp(eye.distance(Vec3::new(x, y, z)), near, far);
+        }
+        if self.solid { f32::from(f >= 0.5) } else { f }
+    }
+
+    /// New vertices for this eye. False: the last ones still serve.
+    pub(super) fn bend(
+        &mut self,
+        vertices: &mut [Vertex],
+        source: &[usize],
+        data: &ModelData,
+        place: Mat4,
+        eye: Vec3,
+        opacity: f32,
+    ) -> bool {
+        if let Some((old, shown)) = self.seen
+            && old.distance_squared(eye) < 0.02 * 0.02
+            && (shown - opacity).abs() < 0.02
+        {
+            return false;
+        }
+        self.seen = Some((eye, opacity));
+        let at = place.w_axis.truncate();
+        let turn = if self.face {
+            let d = eye - at;
+            Mat4::from_translation(at) * Mat4::from_rotation_y(d.x.atan2(d.z)) * Mat4::from_translation(-at)
+        } else if self.eye {
+            Mat4::from_translation(Vec3::new(eye.x, 0., eye.z))
+        } else {
+            Mat4::IDENTITY
+        };
+        for (v, &i) in vertices.iter_mut().zip(source) {
+            let rest = &data.vertices[i];
+            let p = turn.transform_point3(rest.pos.into());
+            v.pos = p.into();
+            v.color[3] = rest.color[3] * self.gain * opacity;
+            if let Some(m) = self.mirror {
+                v.uv = m.uv(p, rest.normal.into(), eye);
+            }
+        }
+        true
+    }
+}
+
+// The PS2's fades run from full at one end to nothing at the other. With
+// the ends swapped they run the other way.
+fn ramp(v: f32, full: f32, gone: f32) -> f32 {
+    if full == gone {
+        return f32::from(v >= full);
+    }
+    ((v - gone) / (full - gone)).clamp(0., 1.)
+}
+
+/// Farthest first. Something as large as the sky counts with its radius.
+pub(super) fn far(sort: [f32; 4], eye: Vec3) -> f32 {
+    let d = Vec3::new(sort[0], sort[1], sort[2]).distance(eye);
+    if sort[3] > 25. { d.max(sort[3]) } else { d }
+}
+
+/// Some passes multiply the picture behind them. The engine can only mix
+/// and add, so turn them into black with an alpha and a white light.
+pub(super) fn texels(kind: &str, rgba: &mut [u8]) {
+    for t in rgba.as_chunks_mut::<4>().0 {
+        let a = f32::from(t[3]);
+        *t = match kind {
+            "shade" => [0, 0, 0, 255 - t[3]],
+            "shade_raw" => [0, 0, 0, (255. - a * 255. / 128.).max(0.) as u8],
+            _ => [255, 255, 255, ((a - 128.) * 255. / 128. * 0.5).max(0.) as u8],
+        };
+    }
+}
+
+/// The engine draws light that adds to the picture last, over the fighters'
+/// shadows. Turn a reflection on the floor into a sheet that shadows can
+/// cover: its own brightness becomes its opacity.
+pub(super) fn screen(rgba: &mut [u8], gain: f32) {
+    for t in rgba.as_chunks_mut::<4>().0 {
+        let most = t[0].max(t[1]).max(t[2]);
+        if most == 0 {
+            t[3] = 0;
+            continue;
+        }
+        t[3] = (f32::from(t[3]) * f32::from(most) / 255. * gain).min(255.) as u8;
+        for c in &mut t[..3] {
+            *c = (u16::from(*c) * 255 / u16::from(most)) as u8;
+        }
+    }
+}
+
+/// The average color of a picture times its alpha, and the average alpha.
+pub(super) fn average(rgba: &[u8]) -> (f32, f32) {
+    let (mut light, mut alpha) = (0u64, 0u64);
+    let texels = rgba.as_chunks::<4>().0;
+    for t in texels {
+        light += (u64::from(t[0]) + u64::from(t[1]) + u64::from(t[2])) * u64::from(t[3]);
+        alpha += u64::from(t[3]);
+    }
+    let n = texels.len().max(1) as f32;
+    (light as f32 / (3. * 255. * 255. * n), alpha as f32 / (255. * n))
+}
+
+/// The strongest color of a mesh.
+pub(super) fn strength(vertices: &[Vertex]) -> f32 {
+    vertices.iter().flat_map(|v| &v.color[..3]).fold(0.01, |a: f32, b| a.max(*b))
+}
+
+/// All pictures of a film on one sheet, in rows from the top left.
+pub(super) fn film(images: &[&model::Image]) -> Option<(model::Image, [u32; 2])> {
+    let (w, h) = images.first().map(|i| (i.width, i.height))?;
+    let whole = |n: usize| {
+        let fits = |&c: &u32| (n as u32).is_multiple_of(c) && c * w <= 4096 && n as u32 / c * h <= 4096;
+        (1..=n as u32).filter(fits).min_by_key(|c| (c * w).max(n as u32 / c * h)).map(|c| (n, [c, n as u32 / c]))
+    };
+    let (n, grid) = (1..=images.len()).rev().find_map(whole)?;
+    let mut sheet = image::RgbaImage::new(grid[0] * w, grid[1] * h);
+    for (k, im) in images.iter().take(n).enumerate() {
+        let im =
+            image::RgbaImage::from_raw(im.width, im.height, im.rgba.clone()).filter(|i| i.dimensions() == (w, h))?;
+        image::imageops::replace(&mut sheet, &im, i64::from(k as u32 % grid[0] * w), i64::from(k as u32 / grid[0] * h));
+    }
+    let (width, height) = sheet.dimensions();
+    Some((model::Image { name: String::new(), width, height, rgba: sheet.into_raw() }, grid))
+}
+
+pub(super) fn light(s: &mut Scene, air: &Air) {
+    // The engine tints the scenery by the hue of the ambient light, but
+    // these arenas have it in their colors already.
+    let [r, g, b] = air.ambient;
+    s.ambient = [(r + g + b) / 3.; 3];
+    s.lights = [0, 1, 2].map(|k| Light { color: air.lights[k].color, toward: air.lights[k].toward });
+    s.background = Some([0; 3]);
+    s.fog = air.fog;
+    // Passes of the PS2 lie a fraction of a millimetre above each other.
+    // A farther near plane gives the depth more steps to tell them apart.
+    s.clip = [s.clip[0].max(NEAR), 1500.];
+}
+pub(super) const NEAR: f32 = 0.25;
+
+/// The shadow of a fighter in this light: its direction and strength.
+pub(super) fn shadow(air: Option<&Air>) -> ([f32; 3], f32) {
+    air.map_or(([0.36, 0.84, 0.4], 0.52), |a| {
+        // A low light would stretch it beyond the engine's picture.
+        let [x, y, z] = a.shadow;
+        (Vec3::new(x, y.max(0.6), z).normalize().into(), a.dark.clamp(0.4, 0.7))
+    })
+}
+
+pub(super) fn state(name: &str, props: &[Prop]) -> Option<State> {
+    let Some(id) = scenery::id(name) else { return Some(State::Always) };
+    let hidden = name.contains("DRWOFF");
+    let find =
+        |list: fn(&Prop) -> &Vec<u16>| props.iter().take(32).position(|p| list(p).contains(&id)).map(|k| k as u8);
+    // Props of one kind share their fragments.
+    let throws = props.iter().take(32).enumerate().filter(|(_, p)| p.pieces.contains(&id));
+    let pool = throws.fold(0, |all, (k, _)| all | 1 << k);
+    if pool != 0 {
+        let home = find(|p| &p.intact).map_or(pool, |k| 1 << k);
+        return Some(State::Piece(pool, if hidden { 0 } else { home }));
+    }
+    if hidden {
+        return find(|p| &p.broken).map(State::Broken);
+    }
+    Some(find(|p| &p.intact).map_or(State::Always, State::Intact))
+}
+
+/// How far the view is free from the middle of the fight to the eye.
+pub(super) fn exit(solid: &[[f32; 4]], from: &[Vec2], ray: Vec2) -> f32 {
+    let toward = ray.normalize_or_zero();
+    let mut exit = f32::INFINITY;
+    for w in solid {
+        let (a, b) = (Vec2::new(w[0], w[1]), Vec2::new(w[2], w[3]));
+        for p in from {
+            let side = toward.perp_dot(b - a);
+            if side.abs() < 1e-6 {
+                continue;
+            }
+            let along = (a - *p).perp_dot(b - a) / side;
+            let across = (a - *p).perp_dot(toward) / side;
+            if along > 0. && (0. ..=1.).contains(&across) {
+                exit = exit.min(along);
+            }
+        }
+    }
+    exit
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fades_run_both_ways() {
+        assert_eq!([4., 5., 6., 9.].map(|v| ramp(v, 4., 6.)), [1., 0.5, 0., 0.]);
+        assert_eq!([1., 2., 3., 4.].map(|v| ramp(v, 3., 1.)), [0., 0.5, 1., 1.]);
+    }
+
+    #[test]
+    fn multiplied_layers_become_black_or_white_sheets() {
+        let half = |kind: &str| {
+            let mut t = [9, 9, 9, 64, 9, 9, 9, 128, 9, 9, 9, 255];
+            texels(kind, &mut t);
+            [t[3], t[7], t[11]]
+        };
+        assert_eq!(half("shade"), [191, 127, 0]);
+        assert_eq!(half("shade_raw"), [127, 0, 0]);
+        assert_eq!(half("shine"), [0, 0, 126]);
+    }
+
+    #[test]
+    fn a_reflection_keeps_its_light_as_a_sheet() {
+        for (from, gain) in [([10, 40, 80, 200], 1.), ([90, 90, 30, 128], 1.5), ([0, 0, 0, 255], 1.)] {
+            let mut t = from;
+            screen(&mut t, gain);
+            for k in 0..3 {
+                let added = f32::from(from[k]) * f32::from(from[3]) / 255. * gain;
+                let sheet = f32::from(t[k]) * f32::from(t[3]) / 255.;
+                assert!((added - sheet).abs() < 2., "{from:?} {t:?}");
+            }
+        }
+        let (light, alpha) = average(&[255, 255, 255, 255, 255, 0, 0, 0]);
+        assert_eq!((light, alpha), (0.5, 0.5));
+    }
+
+    #[test]
+    fn a_film_fills_its_sheet() {
+        let im = model::Image { name: String::new(), width: 64, height: 32, rgba: vec![7; 64 * 32 * 4] };
+        for (n, grid) in [(32, [4, 8]), (100, [5, 20]), (3, [1, 3])] {
+            let (sheet, found) = film(&vec![&im; n]).unwrap();
+            assert_eq!(found, grid);
+            assert_eq!((sheet.width, sheet.height), (64 * grid[0], 32 * grid[1]));
+            assert!(sheet.rgba.iter().all(|&v| v == 7));
+        }
+    }
+
+    #[test]
+    fn numbered_nodes_follow_the_break_scripts() {
+        let prop =
+            |intact, broken| Prop { min: [0.; 2], max: [0.; 2], height: 1., intact, broken, pieces: vec![9, 301] };
+        let props = [prop(vec![3, 9], vec![4]), prop(vec![5], vec![])];
+        for (name, want) in [
+            ("t4", Some(State::Always)),
+            ("t4_DSNID3", Some(State::Intact(0))),
+            ("t4_DSNID4_DRWOFF", Some(State::Broken(0))),
+            ("t4_DSNID9", Some(State::Piece(3, 1))),
+            ("t4_DSNID301_DRWOFF", Some(State::Piece(3, 0))),
+            ("t4_DSNID77_DRWOFF", None),
+            ("t4_DSNID77", Some(State::Always)),
+        ] {
+            assert_eq!(state(name, &props), want, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_a_wall_in_the_way_shortens_the_view() {
+        let walls = [[-1., 3., 1., 3.], [4., 1., 4., -1.]];
+        assert_eq!(exit(&walls, &[Vec2::ZERO], Vec2::Y * 5.), 3.);
+        assert_eq!(exit(&walls, &[Vec2::X * 2.], Vec2::Y * 5.), f32::INFINITY);
+        assert_eq!(exit(&walls, &[Vec2::ZERO], -Vec2::Y * 5.), f32::INFINITY);
+    }
+}

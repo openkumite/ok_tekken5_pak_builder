@@ -3,6 +3,7 @@
 use super::*;
 use fight::{
     Action, Phase,
+    melee::Melee,
     ranked::{Cut, READY_TICKS},
 };
 
@@ -18,6 +19,43 @@ fn pitched(bank: usize, slot: usize, volume: f32, speed: f32, voice: Option<u8>)
 fn menu(slot: usize) {
     // Stereo pitch and levels are already applied by the builder.
     play(33, slot, 1., None);
+}
+
+pub(super) fn step() {
+    menu(5);
+}
+pub(super) fn accept() {
+    menu(6);
+}
+pub(super) fn cancel() {
+    menu(3);
+}
+
+/// The sound of a mode that leads to the fighters.
+pub(super) fn enter() {
+    sdk::sound_file(sdk::SoundFile {
+        path: "assets/t5/effects/33_select.flac",
+        volume: 1.,
+        speed: 1.,
+        voice: None,
+        loop_at: None,
+    });
+}
+/// "Choose your fighter", and the call of the VS screen.
+pub(super) fn choose() {
+    announce(54, 0);
+}
+pub(super) fn battle() {
+    menu(8);
+    announce(54, 1);
+}
+pub(super) fn name(id: usize) {
+    // Bank 53 follows the announcer's order, not the model index.
+    const NAME: [usize; 33] = [
+        21, 13, 15, 11, 27, 19, 6, 26, 0, 2, 8, 9, 12, 20, 32, 5, 10, 14, 24, 16, 17, 7, 22, 28, 25, 4, 29, 31, 30, 1,
+        18, 3, 33,
+    ];
+    announce(53, NAME[id]);
 }
 
 fn announce(bank: usize, slot: usize) {
@@ -101,23 +139,12 @@ impl Session {
             Key::Button(0 | 1) if matches!(page, Page::Select(_) | Page::Gallery) => menu(5),
             _ => {
                 if page == Page::Menu && self.page == Page::Select(0) {
-                    sdk::sound_file(sdk::SoundFile {
-                        path: "assets/t5/effects/33_select.flac",
-                        volume: 1.,
-                        speed: 1.,
-                        voice: None,
-                        loop_at: None,
-                    });
+                    enter();
                 } else {
                     menu(6);
                 }
                 if let Some(id) = pick {
-                    // Bank 53 follows the announcer's order, not the model index.
-                    const NAME: [usize; 33] = [
-                        21, 13, 15, 11, 27, 19, 6, 26, 0, 2, 8, 9, 12, 20, 32, 5, 10, 14, 24, 16, 17, 7, 22, 28, 25, 4,
-                        29, 31, 30, 1, 18, 3, 33,
-                    ];
-                    announce(53, NAME[id]);
+                    name(id);
                     // Longest clip in bank 53 is just under 1.28 seconds.
                     self.name_ticks = 78;
                 }
@@ -204,6 +231,122 @@ fn contact_layer(strike: &book::Strike) {
     }
 }
 
+// The voice and the whoosh of an attack as its clock passes them.
+fn swing(book: &book::Book, side: usize, p: &fight::Player, before: (Action, u16), voice: bool) {
+    let (action, frame) = before;
+    let Action::Attack(id) = p.action else { return };
+    if (action, frame) == (p.action, p.frame) {
+        return;
+    }
+    let m = &book.strikes[&id];
+    // A linked attack may enter on tick 1. A branch that keeps
+    // the current clock must not repeat the startup voice.
+    for &(at, sound) in &m.cues {
+        if at == p.frame || (at == 0 && p.frame == 1 && action != p.action) {
+            cue(p.fighter, side, sound, at, voice);
+        }
+    }
+    // Whiffs in VS trigger one whoosh at the first active frame.
+    if m.first > 0 && p.frame == m.first {
+        let (slot, gain) = if kick(m) { (31, 4679.) } else { (30, 3407.) };
+        play(35, slot, gain / 16384., None);
+    }
+}
+
+fn impact(strike: Option<&book::Strike>, damage: u8) {
+    let leg = strike.is_some_and(kick);
+    // The two standing punches have distinct impact samples.
+    // Limb 12 is the left hand, 8 the right.
+    let hand = strike.filter(|m| m.level == 5 && m.first <= 12 && !leg).map(|m| m.limbs[0]);
+    let effect = match (leg, damage) {
+        (false, _) if hand == Some(12) => 6,
+        (false, _) if hand == Some(8) => 7,
+        (_, 0..=5) => 2,
+        (true, 6..=12) => 15,
+        (true, 13..=21) => 16,
+        (true, _) => 17,
+        (false, 6..=10) => 5,
+        (false, 11..=18) => 7,
+        (false, _) => 11,
+    };
+    let gain = match effect {
+        15 => 6814.,
+        16 => 5905.,
+        _ => 5087.,
+    };
+    play(35, effect, gain / 16384., None);
+    if let Some(m) = strike {
+        contact_layer(m);
+    }
+    if leg && damage > 20 {
+        play(35, 11, 5087. / 16384., None);
+    }
+}
+
+fn groan(fighter: usize, side: usize, damage: u8) {
+    // Receiving voices are separate from the attacker's COM
+    // list. Keep the old fallback outside the sampled banks.
+    let (voice, gain) = match fighter {
+        8 => (10, 11832. / 16384.),
+        16 => (if damage > 20 { 9 } else { 8 }, 11832. / 16384.),
+        _ => (1, 0.54),
+    };
+    play(fighter, voice, gain, Some(1 + side as u8));
+}
+
+// The same sounds for four fighters. Voices two and three share the
+// channels of the first two.
+pub fn melee(m: &mut Melee, input: &Input) -> Event {
+    let menus = |m: &Melee| (m.f.paused, m.f.menu, m.f.controls);
+    let (menu_state, phase) = (menus(m), m.f.phase);
+    let before = m.seats.map(|s| (s.player.action, s.player.frame));
+    let thud = m.f.thud.map(|t| (t.tick, t.side));
+    let event = m.tick(input);
+    let left = matches!(event, Event::Leave | Event::Continue | Event::Select);
+    if let Some(&(_, key)) = input.keys.first()
+        && (menus(m) != menu_state || left)
+    {
+        menu(match key {
+            Key::Back | Key::Button(0 | 1) => 3,
+            Key::Left | Key::Right | Key::Up | Key::Down => 5,
+            _ => 6,
+        });
+    }
+    if m.f.paused || left {
+        return event;
+    }
+    if phase != m.f.phase {
+        match m.f.phase {
+            Phase::Ready(113) => announce(54, 9 + usize::from(m.f.round.clamp(1, 9))),
+            Phase::Ready(29) => announce(35, 37),
+            Phase::Result(0) => announce(35, if m.f.time == 0 { 45 } else { 64 }),
+            _ => {}
+        }
+    }
+    if m.f.thud.is_some_and(|t| Some((t.tick, t.side)) != thud) {
+        play(35, 11, 5087. / 16384., None);
+    }
+    for (i, seat) in m.seats.iter().enumerate() {
+        swing(m.book(i), i % 2, &seat.player, before[i], true);
+    }
+    for b in &m.blows {
+        let strike = match m.seats[b.attacker].player.action {
+            Action::Attack(id) => Some(&m.book(b.attacker).strikes[&id]),
+            _ => None,
+        };
+        let Some(damage) = b.damage else {
+            play(35, if strike.is_some() { 18 } else { 20 }, 5087. / 16384., None);
+            strike.into_iter().for_each(contact_layer);
+            continue;
+        };
+        impact(strike, damage);
+        if damage >= 18 {
+            groan(m.seats[b.victim].player.fighter, b.victim % 2, damage);
+        }
+    }
+    event
+}
+
 pub fn tick(f: &mut Fight, input: &Input) -> Event {
     let ui = |f: &Fight| {
         (
@@ -224,6 +367,7 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
     let last = f.replay();
     let before = last.as_ref().map_or(&f.players, |s| &s.players).map(|p| (p.action, p.frame));
     let totals = last.as_ref().map_or(f.totals, |s| s.totals);
+    let thud = last.as_ref().map_or(f.thud, |s| s.thud);
     let actor = f.scene_cue().map(|(side, _, _)| side);
     let event = f.tick(input);
     if let Some(side) = actor
@@ -275,25 +419,13 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
         (None, None) => (&f.players, f.totals, event == Event::Guard),
         _ => return event,
     };
+    let wall = replay.as_ref().map_or(f.thud, |s| s.thud);
+    if wall.is_some() && wall.map(|t| t.tick) != thud.map(|t| t.tick) {
+        // Every wall move starts sample 11 through timed command 0x814e.
+        play(35, 11, 5087. / 16384., None);
+    }
     for (side, p) in players.iter().enumerate() {
-        let (action, frame) = before[side];
-        if (action, frame) != (p.action, p.frame)
-            && let Action::Attack(id) = p.action
-        {
-            let m = &f.book(side).strikes[&id];
-            // A linked attack may enter on tick 1. A branch that keeps
-            // the current clock must not repeat the startup voice.
-            for &(at, sound) in &m.cues {
-                if at == p.frame || (at == 0 && p.frame == 1 && action != p.action) {
-                    cue(p.fighter, side, sound, at, f.preview().is_none() || side == 0);
-                }
-            }
-            // Whiffs in VS trigger one whoosh at the first active frame.
-            if m.first > 0 && p.frame == m.first {
-                let (slot, gain) = if kick(m) { (31, 4679.) } else { (30, 3407.) };
-                play(35, slot, gain / 16384., None);
-            }
-        }
+        swing(f.book(side), side, p, before[side], f.preview().is_none() || side == 0);
     }
     for (side, p) in players.iter().enumerate() {
         // Practice keeps the target alive even at one remaining point.
@@ -305,42 +437,9 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
                 Action::Attack(id) => Some(&f.book(other).strikes[&id]),
                 _ => None,
             };
-            let leg = strike.is_some_and(kick);
-            // The two standing punches have distinct impact samples.
-            // Limb 12 is the left hand, 8 the right.
-            let hand = strike.filter(|m| m.level == 5 && m.first <= 12 && !leg).map(|m| m.limbs[0]);
-            let effect = match (leg, damage) {
-                (false, _) if hand == Some(12) => 6,
-                (false, _) if hand == Some(8) => 7,
-                (_, 0..=5) => 2,
-                (true, 6..=12) => 15,
-                (true, 13..=21) => 16,
-                (true, _) => 17,
-                (false, 6..=10) => 5,
-                (false, 11..=18) => 7,
-                (false, _) => 11,
-            };
-            let gain = match effect {
-                15 => 6814.,
-                16 => 5905.,
-                _ => 5087.,
-            };
-            play(35, effect, gain / 16384., None);
-            if let Some(m) = strike {
-                contact_layer(m);
-            }
-            if leg && damage > 20 {
-                play(35, 11, 5087. / 16384., None);
-            }
+            impact(strike, damage);
             if damage >= 18 && (f.preview().is_none() || side == 0) {
-                // Receiving voices are separate from the attacker's COM
-                // list. Keep the old fallback outside the sampled banks.
-                let (voice, gain) = match p.fighter {
-                    8 => (10, 11832. / 16384.),
-                    16 => (if damage > 20 { 9 } else { 8 }, 11832. / 16384.),
-                    _ => (1, 0.54),
-                };
-                play(p.fighter, voice, gain, Some(1 + side as u8));
+                groan(p.fighter, side, damage);
             }
             let vibration = f.ranked.as_ref().map_or_else(
                 || f.mode == Mode::Practice || f.controls[side].vibration,

@@ -3,7 +3,7 @@ members = ["game"]
 resolver = "3"
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "MIT"
 publish = false
@@ -46,6 +46,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json.workspace = true
 anyhow.workspace = true
 ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["psx"] }
+glam = { version = "=0.34.3", features = ["libm", "scalar-math"] }
+ok_tekken4_converter = { git = "https://github.com/openkumite/ok_tekken4_converter", branch = "main", default-features = false }
 ok_tekken5_converter = { git = "https://github.com/openkumite/ok_tekken5_converter", branch = "main", default-features = false }
 ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main", features = ["builder"] }
 

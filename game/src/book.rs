@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 11;
+pub const VERSION: u32 = 13;
 
 // Fighter samples and shared effects use separate banks on the disc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,7 +19,26 @@ pub const IMPULSE_TICKS: usize = 19;
 pub struct Combat {
     pub fighters: Vec<Book>,
     pub arenas: Vec<Vec<Wall>>,
+    // Real walls near the edge of the ring, as two ends on X and Z. Only
+    // these answer a hit. An empty list means every edge is a wall.
+    pub solid: Vec<Vec<[f32; 4]>>,
+    // Breakable scenery, listed per arena in the same order.
+    pub props: Vec<Vec<Prop>>,
     pub common: Vec<u8>,
+}
+
+// One breakable object by the wall. The scene holds both states at the
+// same place, so the IDs name the parts to draw before and after impact.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Prop {
+    // Footprint in metres: nearest and farthest corner on X and Z.
+    pub min: [f32; 2],
+    pub max: [f32; 2],
+    pub height: f32,
+    pub intact: Vec<u16>,
+    pub broken: Vec<u16>,
+    // Fragments that fly off. They can also be a part of the intact object.
+    pub pieces: Vec<u16>,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -51,6 +70,12 @@ pub struct Book {
     // Root travel for shared and fighter-specific reactions. Only the
     // latter need to store a separate copy of their animation frames.
     pub reactions: BTreeMap<u16, Receiver>,
+    // Wall contacts by the move ID of the reaction they interrupt, and
+    // the wall reactions they lead to. Both belong to the attacker.
+    pub exits: BTreeMap<u16, Vec<WallExit>>,
+    pub splats: BTreeMap<u16, Splat>,
+    // The common tumble for strikes without an airborne record.
+    pub tumble: u16,
     pub throws: Vec<Throw>,
     // Shared rear, left and right catches for a standard grab.
     pub positional: [Option<usize>; 3],
@@ -199,6 +224,64 @@ pub struct Reaction {
     pub slide: (u16, i16),
     pub knockdown: bool,
     pub prone: bool,
+    // Key into `Book::exits`. Zero reactions ignore the wall.
+    pub wall: u16,
+}
+
+// Sides of the receiver, as used by requirements 133 and 134.
+pub const BACK: u8 = 1;
+pub const RIGHT_SIDE: u8 = 2;
+pub const FRONT: u8 = 4;
+pub const LEFT_SIDE: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WallExit {
+    pub first: u16,
+    pub last: u16,
+    pub side: u8,
+    // Most wall hits happen once per combo. A few staggers repeat.
+    pub again: bool,
+    pub to: u16,
+}
+
+// Playback speeds in 1/4096 of a pose per tick, each from a given pose.
+pub type Rates = [(u16, u16); 4];
+
+pub fn pose_at(rates: &Rates, tick: u16) -> u16 {
+    let mut pose = 0_u32;
+    let mut rate = 4096;
+    for _ in 0..tick {
+        for &(_, r) in rates.iter().filter(|&&(at, r)| r != 0 && u32::from(at) <= pose >> 12) {
+            rate = r;
+        }
+        pose += u32::from(rate);
+    }
+    (pose >> 12).min(u32::from(u16::MAX)) as u16
+}
+
+// The reaction after the body meets a wall. A receiver high above the
+// floor can stick to it first, then drop into the main clip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Splat {
+    // The side against the wall. Zero keeps the side that touched.
+    pub side: u8,
+    pub motion: u16,
+    pub frames: u16,
+    pub rates: Rates,
+    pub cling: Option<Cling>,
+    // Ticks between which a button press rolls, and when the roll starts.
+    pub tech: Option<(u16, u16)>,
+    pub fall: bool,
+    pub prone: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cling {
+    pub motion: u16,
+    pub rates: Rates,
+    pub hold: u16,
+    // Height gained on contact, in millimetres.
+    pub rise: i16,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

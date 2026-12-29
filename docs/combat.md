@@ -1,6 +1,6 @@
-# Local combat in version 0.7
+# Local combat in version 0.8
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 11 uses pak data version 4. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 13 uses pak data version 6. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
@@ -267,13 +267,35 @@ Tracking continues through attacks, guard and recovery. The correction eases out
 
 The 12 enclosed arenas in the USA data have convex collision rings in section 15 of the stage file. Their inward normals define the playable area. The test checks every edge against the other vertices, allowing a 6 mm tolerance for seams. Section 16 also appears as a placeholder on an open stage.
 
-The game projects each root inside the ring with 28 cm of clearance, including large single-tick movements. A fighter pinned against a wall transfers the remaining separation to the free fighter. At an angled corner, the game compares the nearest valid points on the surrounding walls. This keeps a long knockback from sliding along a second wall just because it was processed last. A throw shifts the grip origin and both roots by a shared correction, preserving the recorded distance between them. Grounded hits resolve before hit stop. The KO follow-through uses the same constraints. Wall stagger, damage and breakable scenery still need separate work.
+The game projects each root inside the ring with 28 cm of clearance, including large single-tick movements. A fighter pinned against a wall transfers the remaining separation to the free fighter. At an angled corner, the game compares the nearest valid points on the surrounding walls. This keeps a long knockback from sliding along a second wall just because it was processed last. A throw shifts the grip origin and both roots by a shared correction, preserving the recorded distance between them. Grounded hits resolve before hit stop. The KO follow-through uses the same constraints. The next section covers what a wall does to a falling fighter.
+
+### Wall hits
+
+Reactions in the [move list](../src/combat.rs) name their own wall exits. Requirement 133 tests which side of the body touches (1 back, 2 right, 4 front, 8 left) inside a window of ticks, and 134 tests only the first contact. Requirement 184 allows one wall hit in a combo. A few staggers omit it and can repeat. The exit leads to one of the shared `wDm_` moves. A standing hit leads to a slump down the wall, a launch or juggle to a drop along it, and an ordinary hit with the back to the wall to a short stagger on the feet. The builder stores the clip, its speed changes, the roll window and the pose on the floor for each. The disc gives the wall itself no damage, so the game adds none.
+
+`wDm_AirF_Up` lifts the body by 500 mm and holds it on the wall until pose five. It then falls 6 mm per tick faster on every tick, as in the program. Other launches start low enough to go straight to the landing clip. Exits that lead to one fighter's own wall clip use the shared clip for that side. Turning the receiver square to the wall, and a contact margin of 2 cm, are estimates.
+
+The [prop reader](../src/props.rs) pairs the two states of an object by display ID. `DRWOFF` marks the state that starts hidden. Burning Temple, Pirate’s Cove and Hell’s Gate also hold pairs without that mark. There the last digits of the ID give the state. A wall hit breaks the nearest prop within 60 cm of the contact point, and the prop stays broken for the match. Collision walls run along the front of these props, but no record ties a wall to a prop, so this rule is an estimate. The loose fragments come from the disc. Their flight, the dust and the size of the camera shake are estimates. Floor panels and floor treasure do not react.
 
 Camera position, distance and direction update on simulation ticks and travel with the replay sample. The level round opening starts about 9.85 m away with a 50° horizontal field of view at 4:3. The close fight camera settles at 4.2 m and 50° in the sampled USA Practice fights. It follows the midpoint and hip heights over successive simulation ticks. The camera eases around lateral attacks and pulls back on longer knockbacks. The opening and the first knockout frames use the same lens as free play. A jump uses hip height from common motion 0x813f. The target follows 10% of the remaining height change per tick and the pitch follows 5%. During a long sideways walk, the camera can settle about 25° away from square. The yaw limits and smoothing are estimates.
 
 In Moonlit Wilderness, 130 ticks walking back from a 2 m gap followed by 30 neutral ticks left the PCSX2 camera about 5.51 m away. The simulation uses 13.4 mm per tick walking back. The quick step continues into sideways walking without restarting its initial burst. These speeds approximate the measured motion. Throws and replays have their own camera paths. The first Arcade round keeps its overhead opening. In the PCSX2 Paul run, Dragon’s Nest, The Final Frontier and Pirate’s Cove also opened overhead. The Pirate’s Cove camera settles on a diagonal across the floor tiles. The pak uses these observations as stage defaults and leaves more room when a bear is in the fight. During a fight, the camera clips foreground scenery when it passes the ring, omits obstructing stage parts and rises slightly. The cutaway uses part bounds, so low details and objects spanning multiple sides can still intersect a fighter.
 
-In Pirate’s Cove the camera keeps the ship, cave walls and light sheets visible, including the glow over the treasure along the left wall. Only perimeter objects in layers 2 and 3 can obstruct the camera. They stay visible when crossing the fight plane. The near plane advances as the lens comes within 1.25 m of the collision wall. The renderer then removes props near the lens while leaving 1.15 m of clearance in front of the nearest fighter. The renderer skips `DRWOFF` meshes and draws the intact variants of the treasure chests, barrels and crates by the ship. Drawing the damaged versions at the same time caused bright stripes as the camera moved. Switching props to their broken state on impact remains unimplemented.
+In Pirate’s Cove the camera keeps the ship, cave walls and light sheets visible, including the glow over the treasure along the left wall. Only perimeter objects in layers 2 and 3 can obstruct the camera. They stay visible when crossing the fight plane. The near plane advances as the lens comes within 1.25 m of the collision wall. The renderer then removes props near the lens while leaving 1.15 m of clearance in front of the nearest fighter. The renderer skips `DRWOFF` meshes and draws the intact variants of the treasure chests, barrels and crates by the ship. Drawing the damaged versions at the same time caused bright stripes as the camera moved. A hit into the wall switches the nearest prop to its broken state.
+
+### Arenas from Tekken 4
+
+The [arena builder](../src/arenas4.rs) reads the scenes that the Tekken 4 converter writes and joins their still parts into a few hundred meshes. What depends on the camera stays a rule in the nodes' extras, and the [game](../game/src/borrowed.rs) applies it: fades by angle and distance, reflections, billboards and the order of the see-through layers.
+
+Tekken 4 fights on uneven ground. This game needs a flat ring with straight edges, so the [ring finder](../src/ring.rs) takes the largest convex area of level ground around the start position. An edge along a wall or an object causes wall hits. An edge where only the level ground ends holds the fighters without one. Objects break as in the arenas of Tekken 5, in one hit, and their own fragments fly.
+
+These points are simplified:
+
+- Objects that take two hits on the disc break in one.
+- Layers that multiply the picture behind them become black or white sheets. The light pattern in the waves of Beach is missing.
+- Flowing water and sand in Beach and Jungle stand still.
+- Ambient sounds, floor mist and steam are missing.
+- Members of a large crowd take turns to move, each at 20 poses a second.
 
 ## Belts and clothing
 
@@ -291,9 +313,13 @@ Each entry in `within.stages` lists the stage name and its rooms in disc order. 
 
 The [free camera](../game/src/within/tour.rs) reads the player entrance from a point outside the motion paths. The renderer loads one room at a time and applies its fog distances. Previewing a room leaves the combat simulation stopped. The disc-backed test visits every room, counts enemy markers, checks the transition between the last and first rooms and returns to Play. The 37 room files were also compared byte for byte with the standalone converter output on the USA disc.
 
-The [encounter](../game/src/within.rs) starts at (120, 8, 16) in metres. In the SLUS-21059 PCSX2 capture the first active pair had spawn positions (91, 8, 41) and (91, 8, 43). They advanced to about x = 94.7 before closing for the first exchange. The game uses the corresponding EVB records 360 and 361. Collision follows the straight floor strips and the two radii of the first curved pipe. The chase camera checks the line to Jin and slides sideways along the corridor during lock-on.
+The [encounter](../game/src/within.rs) starts at (120, 8, 16) in metres. In the SLUS-21059 PCSX2 capture the first active pair had spawn positions (91, 8, 41) and (91, 8, 43). They advanced to about x = 94.7 before closing for the first exchange. The game uses the corresponding EVB records 360 and 361. Collision follows the straight floor strips and the two radii of the curved pipe. The chase camera checks the line to Jin and slides sideways along the corridor during lock-on.
 
 The first punch against the closed security door started a vertical lift in PCSX2. The game moves all three primitives on the door node from their original vertices on every draw. The passage opens once the bottom clears 2.05 m. The 36-tick stroke and easing are estimates from the capture. The blue crates still disappear on impact.
+
+The four pillars of the entrance and both quarter bends of the pipe are solid for actors and the camera. Their places come from a cut through the room mesh at body height.
+
+[Several players](../game/src/within/crew.rs) share one simulation. Each has their own camera, lock-on, attack buffer and turn order of guards. The network game sends pads through the same link as the fights and compares a hash of every body and camera. Hit stop freezes only the two bodies in contact there. With one player the simulation is the same as before.
 
 Jin transitions from `naco_run00` into the 3.8 m, 32-tick `naco_run01` cycle. Jumping plays the ascent and descent of `naco_jump11` through first floor contact, then `naco_chaku`. The [move table](../game/src/within/moves.rs) uses forward travel sampled from each attack, measured hand and foot extension for the basic strikes, and estimated windows for follow-ups. Attacks check reach and lateral separation, with a single contact per target. A short buffer accepts the next input during startup and hit stop. A heavy hit can knock an actor down and play a get-up motion if they survive.
 

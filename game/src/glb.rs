@@ -19,7 +19,11 @@ pub fn prepare(bytes: &mut [u8]) -> Result<Info> {
     let n = u32::from_le_bytes(len.try_into()?) as usize;
     let json = bytes.get_mut(20..20 + n).context("short GLB JSON")?;
     let info: Info = serde_json::from_slice(json)?;
-    if info.materials.iter().any(|m| m["extras"]["scroll"].is_array()) {
+    if info
+        .materials
+        .iter()
+        .any(|m| m["extras"]["scroll"].is_array() && m["name"].as_str().is_none_or(|n| !n.starts_with("t4_")))
+    {
         // Keep the original byte offsets, including the start of the BIN chunk.
         let range = pointer_range(json)?;
         json[range].fill(b' ');

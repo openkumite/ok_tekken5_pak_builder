@@ -82,7 +82,10 @@ impl Screen {
             (0, Defensive) => {
                 "Practice defense against moves from the opponent's Command List.\nPress \u{e003}\u{e004} to select another mode."
             }
-            (2, Defensive) => "Select the moves the CPU will use.\nTap H during practice to start or stop the drill.",
+            (2, Defensive) => self.hint(
+                "Select the moves the CPU will use.\nTap H during practice to start or stop the drill.",
+                "Select the moves the CPU will use.\nTap R1 during practice to start or stop the drill.",
+            ),
             (3, Defensive) => "Change the time between the opponent's attacks.",
             (3, Cpu) => "Choose the difficulty of the CPU opponent.",
             (3, Freestyle) => [
@@ -95,6 +98,11 @@ impl Screen {
                 "Roll toward the foreground after a knockdown.",
                 "Roll toward the background after a knockdown.",
             ][t.dummy],
+            (2, _) => self.hint(HELP[2], "Browse the fighter's moves. Press Cross or Circle to play recorded inputs."),
+            (5, _) => self.hint(
+                HELP[5],
+                "Record and replay your inputs. Hold R1 and press Circle to start or stop recording.\nTap R1 to play.",
+            ),
             _ => HELP[t.cursor],
         };
         let mut cues = usize::MAX;
@@ -300,6 +308,9 @@ impl Screen {
             } else if p.counter {
                 self.body(64., 261., 33., Align::Left, [255, 19, 13, 255], "COUNTER");
             }
+            if f.thud.is_some_and(|t| t.side == 1 && f.ticks.wrapping_sub(t.tick) < 120) {
+                self.body(64., 304., 33., Align::Left, [255, 255, 0, 255], "WALL HIT");
+            }
             for &(h, level) in f.marks.iter().flatten() {
                 let tex = match level {
                     1 => 2,
@@ -307,7 +318,7 @@ impl Screen {
                     7 => 3,
                     _ => 1,
                 };
-                let (x, y) = f.marker(h);
+                let (x, y) = f.marker(h, self.scale / self.sy * (4. / 3.));
                 let opacity = (54 - h.age).saturating_mul(13);
                 let tint = [255, 255, 255, opacity];
                 let uv = [0., 0., 1., 1.];
@@ -327,17 +338,19 @@ impl Screen {
         if t.mode == Freestyle && t.capture {
             self.letters(1234., 818., "COMMAND CAPTURE", WHITE, Align::Right);
             let (hint, color) = if f.drill.recording {
-                ("Recording    Stop   H + K", [255, 45, 30, 255])
+                (self.hint("Recording    Stop   H + K", "Recording    Stop   R1 + Circle"), [255, 45, 30, 255])
             } else if f.drill.playing.is_some() {
-                ("Playing    Stop   H", WHITE)
+                (self.hint("Playing    Stop   H", "Playing    Stop   R1"), WHITE)
             } else if f.drill.tape.is_empty() {
-                ("Record   H + K", WHITE)
+                (self.hint("Record   H + K", "Record   R1 + Circle"), WHITE)
             } else {
-                ("Play   H      Record   H + K", WHITE)
+                (self.hint("Play   H      Record   H + K", "Play   R1      Record   R1 + Circle"), WHITE)
             };
             self.body(1234., 862., 30., Align::Right, color, hint);
         } else if t.mode == Defensive && !f.drill.choices.is_empty() {
-            self.body(1234., 876., 31., Align::Right, WHITE, if f.drill.running { "Stop   H" } else { "Play   H" });
+            let text =
+                if f.drill.running { self.hint("Stop   H", "Stop   R1") } else { self.hint("Play   H", "Play   R1") };
+            self.body(1234., 876., 31., Align::Right, WHITE, text);
         }
     }
 }

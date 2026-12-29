@@ -756,6 +756,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "ok_tekken4_converter"
+version = "0.1.0"
+source = "git+https://github.com/openkumite/ok_tekken4_converter?branch=main#a8a2bda510f7e3553dba74d6a48208037a0d17e0"
+dependencies = [
+ "anyhow",
+ "filmcraft-mpeg2v",
+ "image",
+ "ok_converter_common",
+ "png",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ok_tekken5_converter"
 version = "0.1.0"
 source = "git+https://github.com/openkumite/ok_tekken5_converter?branch=main#34a921f01fa636ec35f5de9a3204c842fe6cc2dd"
@@ -768,13 +782,15 @@ dependencies = [
 
 [[package]]
 name = "ok_tekken5_pak_builder"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
+ "glam",
  "image",
  "kumite_pak",
  "ok_converter_common",
  "ok_pak_common",
+ "ok_tekken4_converter",
  "ok_tekken5_converter",
  "postcard",
  "serde",
@@ -1019,7 +1035,7 @@ dependencies = [
 
 [[package]]
 name = "tekken5_pak"
-version = "0.7.0"
+version = "0.8.0"
 dependencies = [
  "anyhow",
  "bytemuck",

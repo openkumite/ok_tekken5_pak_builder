@@ -2,7 +2,10 @@
 //! Offsets in its directory (0x180) and string pool are relative to 0x26c.
 //! A motion is a slot of the fighter's bank (0x4000) or file 18 (0x8000).
 //! The converter writes a GLB clip only for the first slot at each offset.
-use crate::book::{Body, Book, Combat, Command, Cue, Link, Reaction, Recording, Sequence, Strike, Throw, Wall};
+use crate::book::{
+    BACK, Body, Book, Cling, Combat, Command, Cue, FRONT, LEFT_SIDE, Link, RIGHT_SIDE, Rates, Reaction, Recording,
+    Sequence, Splat, Strike, Throw, Wall, WallExit, pose_at,
+};
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::Vfs;
 use ok_tekken5_converter::{
@@ -446,7 +449,173 @@ impl<'a> List<'a> {
             slide: (h(p, 0)?, h(p, 2)? as i16),
             knockdown,
             prone: matches!(terminal, 0x8008..=0x800e),
+            wall: if self.wall_exits(n)?.is_empty() { 0 } else { n },
         })
+    }
+    fn requirements(&self, id: usize) -> Result<Vec<(u16, u16)>> {
+        let mut out = vec![];
+        for r in self.table(1)?.as_chunks::<4>().0.iter().skip(id).take(32) {
+            if h(r, 0)? == 321 {
+                break;
+            }
+            out.push((h(r, 0)?, h(r, 2)?));
+        }
+        Ok(out)
+    }
+    // Requirement 133 tests the side of the body against the wall and 134
+    // only its first contact. 184 holds until the first wall hit of a
+    // combo. Codes with the top bit set are commands and always pass.
+    fn wall_exits(&self, id: u16) -> Result<Vec<WallExit>> {
+        let mut out = vec![];
+        for c in self.cancels(self.row(11, usize::from(id))?)? {
+            let to = h(c, 8)?;
+            if u32_at(c, 0)? != 0 || to >= 0x8000 {
+                continue;
+            }
+            let needs = self.requirements(index(c, 4)?)?;
+            let Some(&(_, side)) = needs.iter().find(|(code, _)| matches!(code, 133 | 134)) else { continue };
+            if !needs.iter().all(|(code, _)| *code & 0x8000 != 0 || matches!(code, 133 | 134 | 140 | 184)) {
+                continue;
+            }
+            let Some(to) = self.wall_move(to, side as u8)? else { continue };
+            let again = !needs.iter().any(|(code, _)| *code == 184);
+            out.push(WallExit { first: h(c, 16)?, last: h(c, 18)?, side: side as u8, again, to });
+        }
+        Ok(out)
+    }
+    // Paired throws and a few single moves use their own wall clips. Those
+    // depend on the partner, so use the common move for that side.
+    fn wall_move(&self, id: u16, side: u8) -> Result<Option<u16>> {
+        if self.splat(id)?.is_some() {
+            return Ok(Some(id));
+        }
+        let kind = if self.name(self.row(11, usize::from(id))?)?.contains("Gnd") { "Gnd" } else { "Air" };
+        let letter = match side {
+            FRONT => 'F',
+            BACK => 'B',
+            LEFT_SIDE => 'L',
+            RIGHT_SIDE => 'R',
+            _ => return Ok(None),
+        };
+        let name = format!("wDm_{kind}{letter}_00");
+        for (i, m) in self.table(11)?.as_chunks::<76>().0.iter().enumerate() {
+            if self.name(m)? == name {
+                let id = u16::try_from(i)?;
+                return Ok(self.splat(id)?.map(|_| id));
+            }
+        }
+        Ok(None)
+    }
+    // Timed command 0x8092 sets the clip's speed. 0x8001 means on entry
+    // and 0x4000 marks times that count poses of a continued move.
+    fn rates(&self, m: &[u8]) -> Result<Vec<(u16, u16)>> {
+        let start = index(m, 48)?;
+        let mut out = vec![];
+        if start == u32::MAX as usize {
+            return Ok(out);
+        }
+        for e in self.table(8)?.as_chunks::<8>().0.iter().skip(start).take(128) {
+            let (when, code) = (h(e, 0)?, h(e, 2)?);
+            if code == 0 {
+                break;
+            }
+            if code == 0x8092 {
+                out.push((if when == 0x8001 { 0 } else { when & 0x3fff }, h(e, 4)?));
+            }
+        }
+        Ok(out)
+    }
+    fn splat(&self, id: u16) -> Result<Option<Splat>> {
+        let m = self.row(11, usize::from(id))?;
+        let motion = h(m, 8)?;
+        if motion & 0x8000 == 0 {
+            return Ok(None);
+        }
+        let name = self.name(m)?;
+        let side =
+            ["wDm_Air", "wDm_Gnd", "wDm_Kao", "wDm_KAO"].iter().find_map(|p| name.strip_prefix(p)).map_or(0, |rest| {
+                match rest.as_bytes().first() {
+                    Some(b'F') => FRONT,
+                    Some(b'B') => BACK,
+                    Some(b'L') => LEFT_SIDE,
+                    Some(b'R') => RIGHT_SIDE,
+                    _ => 0,
+                }
+            });
+        let mut last = m;
+        let mut speeds = self.rates(m)?;
+        let mut cling = None;
+        for c in self.cancels(m)? {
+            let to = h(c, 8)?;
+            if u32_at(c, 0)? != 0 || to >= 0x8000 {
+                continue;
+            }
+            let needs = self.requirements(index(c, 4)?)?;
+            let next = self.row(11, usize::from(to))?;
+            if needs.iter().any(|(code, _)| matches!(code, 263 | 266)) {
+                // Requirements 263 and 266 test for the floor. Command
+                // 0x80bd shifts the body on impact. Only an upward shift
+                // leaves the feet clear of it.
+                let rates = pack(&speeds)?;
+                let rise = self.timed(m, 0x80bd)?.map_or(0, |v| v as i16);
+                if rise > 0 {
+                    // Command 0x80a3 releases the body at pose five.
+                    cling = Some(Cling { motion, rates, hold: tick_of(&rates, 5), rise });
+                }
+                speeds = self.rates(next)?;
+                last = next;
+                break;
+            }
+            // Half of a wall slump runs at double speed. The second half
+            // continues the same clip at its normal rate.
+            if needs.iter().all(|(code, _)| *code == 0) && h(next, 8)? == motion && h(c, 20)? > 0 {
+                let seam = h(c, 20)?;
+                speeds.retain(|(at, _)| *at < seam);
+                speeds.push((seam, 4096));
+                speeds.extend(self.rates(next)?.into_iter().filter(|(at, _)| *at > seam));
+                last = next;
+                break;
+            }
+        }
+        let motion = h(last, 8)?;
+        let cancels = self.cancels(last)?;
+        let end = cancels.last().context("wall move without an exit")?;
+        let (terminal, pose) = (h(end, 8)?, h(end, 20)?);
+        if motion & 0x8000 == 0 || pose == 0 || !(0x8001..=0x800e).contains(&terminal) {
+            return Ok(None);
+        }
+        let rates = pack(&speeds)?;
+        let mut tech = None;
+        for c in &cancels {
+            if u32_at(c, 0)? == 0x1003_0000 {
+                tech = Some((tick_of(&rates, h(c, 16)?), tick_of(&rates, h(c, 20)?)));
+                break;
+            }
+        }
+        Ok(Some(Splat {
+            side,
+            motion,
+            frames: tick_of(&rates, pose),
+            rates,
+            cling,
+            tech,
+            fall: terminal >= 0x8004,
+            prone: terminal >= 0x8008,
+        }))
+    }
+    fn timed(&self, m: &[u8], code: u16) -> Result<Option<u16>> {
+        let start = index(m, 48)?;
+        if start == u32::MAX as usize {
+            return Ok(None);
+        }
+        for e in self.table(8)?.as_chunks::<8>().0.iter().skip(start).take(128) {
+            match h(e, 2)? {
+                0 => break,
+                c if c == code => return Ok(Some(h(e, 4)?)),
+                _ => {}
+            }
+        }
+        Ok(None)
     }
     // A hit list can begin with conditional (e.g. airborne) records.
     // 321 terminates a requirement list; use the normal standing record.
@@ -548,6 +717,17 @@ impl<'a> List<'a> {
         }
         Ok(commands)
     }
+}
+
+fn tick_of(rates: &Rates, pose: u16) -> u16 {
+    (0..2000).find(|&t| pose_at(rates, t) >= pose).unwrap_or(2000)
+}
+
+fn pack(speeds: &[(u16, u16)]) -> Result<Rates> {
+    let mut rates = Rates::default();
+    ensure!(speeds.len() <= rates.len(), "too many speed changes in a wall move");
+    rates[..speeds.len()].copy_from_slice(speeds);
+    Ok(rates)
 }
 
 // Numbered variants may end in e.g. _00n. Some _n tracks carry
@@ -1232,7 +1412,17 @@ impl Source<'_> {
         } else {
             None
         };
-        let mut reactions = BTreeMap::new();
+        let mut wanted = Vec::new();
+        let mut exits = BTreeMap::new();
+        let mut splats = BTreeMap::new();
+        let mut tumble = 0;
+        for (i, m) in l.table(11)?.as_chunks::<76>().0.iter().enumerate() {
+            let id = u16::try_from(i)?;
+            if h(m, 8)? == 0x8140 && !l.wall_exits(id)?.is_empty() {
+                tumble = id;
+                break;
+            }
+        }
         for attack in strikes.values() {
             for r in [
                 attack.hit,
@@ -1247,14 +1437,38 @@ impl Source<'_> {
             .chain(attack.airborne)
             .chain(attack.clean.map(|c| c.hit))
             {
-                let shared = r.motion & 0x8000 != 0;
-                if r.motion & 0xc000 == 0 || reactions.contains_key(&r.motion) {
+                wanted.push((r.motion, None));
+                for wall in [r.wall, tumble] {
+                    if wall == 0 || exits.contains_key(&wall) {
+                        continue;
+                    }
+                    let list = l.wall_exits(wall)?;
+                    for exit in &list {
+                        let splat = l.splat(exit.to)?.context("missing wall move")?;
+                        wanted.push((splat.motion, Some(splat)));
+                        splats.insert(exit.to, splat);
+                    }
+                    exits.insert(wall, list);
+                }
+            }
+        }
+        let mut reactions = BTreeMap::new();
+        {
+            for (id, wall) in wanted {
+                let shared = id & 0x8000 != 0;
+                if id & 0xc000 == 0 || reactions.contains_key(&id) {
                     continue;
                 }
-                let (bank, slot) =
-                    if shared { (self.common, r.motion & 0x7fff) } else { (&self.own, r.motion & 0x3fff) };
+                let (bank, slot) = if shared { (self.common, id & 0x7fff) } else { (&self.own, id & 0x3fff) };
                 let off = bank.offsets.get(usize::from(slot)).context("invalid reaction index")?;
-                let frames = bank.decode(*off)?;
+                let mut frames = bank.decode(*off)?;
+                // Wall moves change speed. Bake their clock into the path.
+                if let Some(splat) = wall {
+                    frames = (1..=splat.frames)
+                        .map(|t| usize::from(pose_at(&splat.rates, t)).clamp(1, frames.len()) - 1)
+                        .map(|i| frames[i])
+                        .collect();
+                }
                 let start = motion::pose(frames.first().context("empty reaction")?, self.scale).0;
                 // Model::place strips horizontal root travel. Preserve it
                 // for the simulation even when the shared bank draws the pose.
@@ -1282,23 +1496,28 @@ impl Source<'_> {
                     // The first pose of a flinch is displaced relative to
                     // the impact origin. Apply it on the same tick as the
                     // first impulse. Large lateral steps keep their own base.
-                    let origin = [
-                        if end[0].abs() < start[0].abs() { 0. } else { start[0] },
-                        0.,
-                        if end[2].abs() < start[2].abs() { 0. } else { start[2].max(0.) },
-                    ];
+                    // A wall clip starts with the body already in contact.
+                    let origin = if wall.is_some() {
+                        start
+                    } else {
+                        [
+                            if end[0].abs() < start[0].abs() { 0. } else { start[0] },
+                            0.,
+                            if end[2].abs() < start[2].abs() { 0. } else { start[2].max(0.) },
+                        ]
+                    };
                     let prev = previous.replace(pos).unwrap_or(origin);
                     travel.push([(pos[0] - prev[0]).round() as i16, (pos[2] - prev[2]).round() as i16]);
                     // Root heights above a standing hip signal a launcher.
                     // Ignore the small rebound already on the floor.
                     let height = pos[1] / self.scale;
                     peak = peak.max(height);
-                    if peak > 1250. && height >= 500. {
+                    if (peak > 1250. || wall.is_some_and(|s| s.fall)) && height >= 500. {
                         lift = Some(tick as u16);
                     }
                 }
                 let frames = if shared { Vec::new() } else { frames };
-                reactions.insert(r.motion, crate::book::Receiver { body: shapes, frames, travel, lift, heights });
+                reactions.insert(id, crate::book::Receiver { body: shapes, frames, travel, lift, heights });
             }
         }
         // The neutral face-up wake-up switches clips without restarting
@@ -1327,6 +1546,9 @@ impl Source<'_> {
             win: special("_Win_A")?,
             intro: special("_Start_A")?,
             reactions,
+            exits,
+            splats,
+            tumble,
             throws,
             positional,
             techniques,
@@ -1402,6 +1624,7 @@ pub fn add(
     locked: bool,
     mut arcade: serde_json::Value,
     within: serde_json::Value,
+    levels: Vec<crate::arenas4::Level>,
 ) -> Result<()> {
     let bytes = file(disc, 18)?;
     let common = Bank::parse(&bytes)?;
@@ -1413,15 +1636,27 @@ pub fn add(
         scenes.push(actor);
     }
     let mut arenas = vec![];
+    let mut props = vec![];
     for i in 0..arena::ARENAS {
         let stage = file(disc, 1113 + i * 4)?;
         let s = sections(&stage)?;
         let wall = s.get(15).context("no collision section")?;
         arenas.push(if s.get(16) == Some(wall) { vec![] } else { walls(wall)? });
+        let glb = files.read(&format!("t5/arenas/{i:02}.glb"))?;
+        props.push(crate::props::read(i as usize, &glb).with_context(|| format!("reading props of arena {i}"))?);
     }
-    let combat = Combat { fighters, arenas, common: bytes };
-    files.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
     let mut index: serde_json::Value = serde_json::from_slice(&files.read("manifest.json")?)?;
+    let stages = index["stages"].as_array_mut().context("no arena list")?;
+    ensure!(stages.len() == arenas.len(), "arena list and walls differ");
+    let mut solid = vec![vec![]; arenas.len()];
+    for level in levels {
+        stages.push(level.entry);
+        arenas.push(level.ring);
+        solid.push(level.solid);
+        props.push(level.props);
+    }
+    let combat = Combat { fighters, arenas, solid, props, common: bytes };
+    files.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
     crate::cloth::add(disc, &mut index)?;
     arcade["scenes"] = serde_json::json!(scenes);
     index["arcade"] = arcade;

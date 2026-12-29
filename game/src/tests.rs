@@ -35,7 +35,7 @@ fn example() -> Rc<Combat> {
             cues: vec![1, 0, 1, 0],
         }],
     });
-    Rc::new(Combat { fighters: vec![b], arenas: vec![vec![]], common: vec![] })
+    Rc::new(Combat { fighters: vec![b], arenas: vec![vec![]], ..Default::default() })
 }
 fn close(mode: Mode) -> Fight {
     let mut f = Fight::new(mode, [0, 0], example(), 0);
@@ -107,6 +107,65 @@ fn entrances_skip_and_guard_covers_followups() {
     assert_eq!(f.players[0].combo, 0);
 }
 #[test]
+fn closing_the_practice_menu_does_not_attack() {
+    // A pad or touch button stays down after the press that closes the menu.
+    for (row, button) in [(1, 2), (1, 3), (0, 0), (0, 1)] {
+        let mut f = close(Mode::Practice);
+        f.paused = true;
+        f.training.cursor = row;
+        let held = pads(1 << button, 0);
+        f.tick(&Input { keys: vec![(0, Key::Button(button))], ..held.clone() });
+        assert!(!f.paused, "row {row}, button {button}");
+        for _ in 0..12 {
+            f.tick(&held);
+            assert_eq!(f.players[0].action, Action::Idle, "row {row}, button {button}");
+        }
+        f.tick(&Input::default());
+        f.tick(&held);
+        assert!(matches!(f.players[0].action, Action::Attack(_)), "a fresh press still attacks");
+    }
+}
+#[test]
+fn a_knockout_on_the_last_tick_is_not_a_timeout() {
+    for ticks in [1, 2] {
+        let mut f = close(Mode::Versus);
+        f.time = ticks;
+        f.players[1].hp = 0;
+        f.tick(&Input::default());
+        assert!(matches!(f.phase, Phase::Result(_)));
+        assert_eq!((f.time, f.winner(), f.wins), (1, Some(0), [1, 0]));
+    }
+    let mut f = close(Mode::Versus);
+    f.time = 1;
+    f.players[1].hp -= 1;
+    f.tick(&Input::default());
+    assert!(matches!(f.phase, Phase::Result(_)));
+    assert_eq!((f.time, f.winner()), (0, Some(0)));
+}
+#[test]
+fn hit_marks_follow_the_lens_on_any_screen() {
+    let f = close(Mode::Practice);
+    let h = fight::Impact {
+        drift: Default::default(),
+        point: glam::Vec2::new(0.4, 0.),
+        height: 1.5,
+        blocked: false,
+        age: 0,
+    };
+    // Offsets from the centre in pixels of a screen 960 high.
+    let offset = |aspect: f32| {
+        let (x, y) = f.marker(h, aspect);
+        ((x - 640.) * 960. * aspect / 1280., 480. - y)
+    };
+    let (x, y) = offset(4. / 3.);
+    assert!(x > 50. && y > 50.);
+    let (wide, tall) = offset(20. / 9.);
+    assert!((wide - x).abs() < 0.1 && (tall - y).abs() < 0.1, "{wide}, {tall}");
+    // The lens widens on a narrower screen to keep the same width in view.
+    let (narrow, short) = offset(1.);
+    assert!((narrow - x * 0.75).abs() < 0.1 && (short - y * 0.75).abs() < 0.1, "{narrow}, {short}");
+}
+#[test]
 fn practice_heals_and_focus_loss_pauses() {
     let mut f = close(Mode::Practice);
     for _ in 0..30 {
@@ -136,7 +195,7 @@ fn local_pause_freezes_battle_and_never_restarts_on_confirm() {
         let ticks = f.ticks;
         f.tick(&key(Key::Start));
         assert!(f.paused);
-        assert_eq!(f.pause_items().len(), 4);
+        assert_eq!(f.pause_items().len(), 5);
         for k in [Key::Down, Key::Button(2), Key::Button(2), Key::Back] {
             assert_eq!(f.tick(&key(k)), Event::None);
         }
@@ -150,6 +209,8 @@ fn local_pause_freezes_battle_and_never_restarts_on_confirm() {
         assert!(!matches!(f.players[0].action, Action::Attack(_)));
         f.tick(&Input { blurred: true, ..Default::default() });
         assert!(f.paused && f.menu.row == 0);
+        // Exit Game is the last row, Return to Mode Select the one above.
+        f.tick(&key(Key::Up));
         f.tick(&key(Key::Up));
         f.tick(&key(Key::Button(2)));
         assert_eq!((f.menu.row, f.menu.confirm), (3, Some(false)));
@@ -159,6 +220,48 @@ fn local_pause_freezes_battle_and_never_restarts_on_confirm() {
         f.tick(&key(Key::Right));
         assert_eq!(f.tick(&key(Key::Button(2))), Event::Leave);
     }
+}
+
+#[test]
+fn exit_game_leaves_from_the_menu_and_asks_first_in_a_fight() {
+    let exits = Rc::new(std::cell::Cell::new(0));
+    let count = exits.clone();
+    sdk::set_handler(move |call| {
+        if let Call::Exit(_) = call {
+            count.set(count.get() + 1);
+        }
+        Some(vec![])
+    });
+    let data = menu_catalog(false);
+    let mut g = Session::default();
+    g.tick(&data, &key(Key::Up));
+    assert_eq!((g.cursor, MENU[g.cursor]), (EXIT_GAME, "EXIT GAME"));
+    assert_eq!(exits.get(), 0);
+    g.tick(&data, &key(Key::Start));
+    assert_eq!(exits.get(), 1);
+
+    let mut f = close(Mode::Versus);
+    // No is the answer until the player changes it.
+    for k in [Key::Start, Key::Up, Key::Button(2), Key::Button(2)] {
+        f.tick(&key(k));
+    }
+    assert!(f.paused && exits.get() == 1);
+    for k in [Key::Button(2), Key::Right, Key::Button(2)] {
+        f.tick(&key(k));
+    }
+    assert_eq!(exits.get(), 2);
+}
+
+#[test]
+fn every_menu_row_is_reachable_once() {
+    let data = menu_catalog(false);
+    let mut g = Session::default();
+    let mut seen = vec![];
+    for _ in 0..MENU.len() {
+        seen.push(g.cursor);
+        g.tick(&data, &key(Key::Down));
+    }
+    assert_eq!((seen.as_slice(), g.cursor), (&ROWS[..], 0));
 }
 
 #[test]
@@ -853,7 +956,10 @@ fn disc_roster_and_commands() -> Result<()> {
             assert!(f.players[0].pos.distance(f.players[1].pos) > 0.769);
         }
     }
-    assert_eq!(data.arenas.iter().filter(|a| !a.is_empty()).count(), 12);
+    let (own, borrowed) = data.arenas.split_at(crate::ARENAS);
+    assert_eq!(own.iter().filter(|a| !a.is_empty()).count(), 12);
+    // The optional second disc adds only arenas with a ring.
+    assert!(borrowed.iter().all(|a| !a.is_empty()));
     let mut runs = 0;
     let mut setups = 0;
     let mut drills = 0;
@@ -1668,7 +1774,7 @@ fn load_every_stage_and_costume() -> Result<()> {
     app.session.go(Page::Stage);
     app.draw(size)?;
     app.session.go(Page::Gallery);
-    for i in 0..18 {
+    for i in 0..app.data.stages.len() {
         eprintln!("Stage {i}");
         app.session.arena = i;
         app.session.time = 37;
@@ -1814,12 +1920,44 @@ fn menu_catalog(locked: bool) -> Catalog {
             stance: String::new(),
             clips: vec![(String::new(), 1)],
         }],
-        stages: (0..18).map(|_| Stage { name: String::new(), file: String::new() }).collect(),
+        stages: (0..18).map(|_| Stage::default()).collect(),
         items: vec![],
         music: vec![],
         combat_index: None,
         roster: (0..33).map(|_| Person { name: String::new(), first: 0, count: 2 }).collect(),
         combat: example(),
+    }
+}
+
+#[test]
+fn pause_menus_keep_their_shape_on_wide_screens() {
+    sdk::set_handler(|_| Some(vec![]));
+    let data = menu_catalog(false);
+    // The first row's picture in a menu, and the shade behind it.
+    let draws = |mode, size| {
+        let mut f = close(mode);
+        f.paused = true;
+        ui::draw(&data, &Session { page: Page::Battle, game: Some(f), ..Default::default() }, size)
+    };
+    let images = |list: &[sdk::Draw]| -> Vec<[f32; 4]> {
+        list.iter().filter_map(|d| if let sdk::Draw::Image { at, .. } = d { Some(*at) } else { None }).collect()
+    };
+    for mode in [Mode::Practice, Mode::Versus] {
+        let normal = images(&draws(mode, [1280., 960.]));
+        let wide = draws(mode, [2400., 1080.]);
+        let scaled = images(&wide);
+        assert!(!normal.is_empty() && normal.len() == scaled.len());
+        for (a, b) in normal.iter().zip(scaled) {
+            let want = [480. + a[0] * 1.125, a[1] * 1.125, a[2] * 1.125, a[3] * 1.125];
+            assert!(want.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01), "{want:?}, {b:?}");
+        }
+        // Nothing hides the fight beside the menu, and the bands reach the edges.
+        for d in &wide {
+            if let sdk::Draw::Rect { at, color, .. } = d {
+                assert!(color[3] < 255 || at[2] < 480.);
+                assert!(at[0] != 480. || at[2] < 1440., "{at:?}");
+            }
+        }
     }
 }
 
@@ -1952,7 +2090,7 @@ fn menu_cues_follow_accepted_actions() {
         Some(vec![])
     });
     let data = menu_catalog(false);
-    let mut g = Session { cursor: 5, ..Default::default() };
+    let mut g = Session { cursor: NETWORK, ..Default::default() };
     for k in [Key::Left, Key::Down, Key::Start, Key::Down, Key::Right, Key::Right, Key::Button(2), Key::Back] {
         g.tick(&data, &key(k));
     }
@@ -2220,6 +2358,8 @@ fn arcade_catalog() -> Catalog {
     data.combat = Rc::new(Combat {
         fighters: (0..33).map(|_| Rc::get_mut(&mut example()).unwrap().fighters.pop().unwrap()).collect(),
         arenas: vec![vec![]; 18],
+        solid: vec![],
+        props: vec![],
         common: vec![],
     });
     data
@@ -3251,3 +3391,384 @@ fn story_result_replaces_stock_victory_and_starts_each_voice_once() {
     assert_eq!(*calls.borrow(), vec![("assets/voice_1".to_owned(), Some(6)), ("assets/voice_2".to_owned(), Some(7))]);
     assert_eq!((g.bout, g.page), (1, Page::Versus(Mode::Arcade)));
 }
+
+/// Drive whole sessions with random input. Set OK_T5_SOAK to a number of
+/// ticks for a longer run and OK_T5_SEED to repeat or vary it.
+#[test]
+fn random_sessions_keep_a_valid_state() -> Result<()> {
+    use std::{cell::RefCell, collections::HashSet};
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let number = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u32>().ok());
+    let ticks = number("OK_T5_SOAK").unwrap_or(6000);
+    let mut seed = number("OK_T5_SEED").unwrap_or(1).wrapping_mul(0x9e37_79b9) | 1;
+    let mut random = move |n: u32| {
+        seed ^= seed << 13;
+        seed ^= seed >> 17;
+        seed ^= seed << 5;
+        (seed >> 3) % n
+    };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let pictures = Rc::new(RefCell::new(HashSet::new()));
+    let loaded = pictures.clone();
+    let left = Rc::new(std::cell::Cell::new(false));
+    let exit = left.clone();
+    sdk::set_handler(move |call| match call {
+        Call::FileSize(name) => postcard::to_allocvec(&pak.size(name)?).ok(),
+        Call::FileRead { path, from, len } => pak.read_part(path, from, len).ok(),
+        Call::Texture { id, .. } => {
+            loaded.borrow_mut().insert(id);
+            Some(vec![])
+        }
+        Call::Draw(list) => {
+            for draw in list {
+                if let sdk::Draw::Image { texture, at, from, .. } = draw {
+                    assert!(loaded.borrow().contains(&texture), "picture {texture} is not loaded");
+                    assert!(at.iter().chain(&from).all(|v| v.is_finite()), "picture {texture} at {at:?}");
+                }
+            }
+            Some(vec![])
+        }
+        Call::Scene(Some(s)) => {
+            assert!(s.eye.iter().chain(&s.target).all(|v| v.is_finite()) && s.fov > 0. && s.fov < 3.1);
+            Some(vec![])
+        }
+        Call::SoundFile(s) => {
+            assert!(pak.size(s.path).is_some(), "missing sound {}", s.path);
+            Some(vec![])
+        }
+        Call::MusicFile(m) => {
+            assert!(pak.size(m.path).is_some(), "missing music {}", m.path);
+            Some(vec![])
+        }
+        Call::Exit("") => {
+            exit.set(true);
+            Some(vec![])
+        }
+        Call::Exit(e) | Call::Log(e) => panic!("{e}"),
+        _ => Some(vec![]),
+    });
+    let mut app = Player::open()?;
+    let mut pads = [0u16; 2];
+    let mut visited = HashSet::new();
+    let directions = [button::UP, button::DOWN, button::LEFT, button::RIGHT];
+    for t in 0..ticks {
+        let before = pads;
+        for pad in &mut pads {
+            if random(5) == 0 {
+                *pad = if random(3) == 0 { 0 } else { directions[random(4) as usize] };
+                if random(4) == 0 {
+                    *pad |= directions[random(4) as usize];
+                }
+                if random(2) == 0 {
+                    *pad |= 1 << random(4);
+                }
+                if random(6) == 0 {
+                    *pad |= 1 << random(4);
+                }
+                if random(12) == 0 {
+                    *pad |= [button::TAG, button::TARGET, button::SHOULDERS[random(4) as usize]][random(3) as usize];
+                }
+            }
+        }
+        let mut keys = vec![];
+        for (player, (pad, old)) in pads.iter().zip(before).enumerate() {
+            let press = pad & !old;
+            for (bit, k) in directions.into_iter().zip([Key::Up, Key::Down, Key::Left, Key::Right]) {
+                if press & bit != 0 {
+                    keys.push((player as u8, k));
+                }
+            }
+            for i in 0..4 {
+                if press & (1 << i) != 0 {
+                    keys.push((player as u8, Key::Button(i)));
+                }
+            }
+        }
+        if random(90) == 0 {
+            keys.push((0, Key::Start));
+        }
+        if random(2500) == 0 {
+            keys.push((0, Key::Back));
+        }
+        // Visit every mode and bring matches to a decision.
+        if t % 1500 == 0 {
+            app.session.go(Page::Menu);
+            app.session.cursor = random(EXIT_GAME as u32) as usize;
+            keys.push((0, Key::Start));
+        }
+        if random(500) == 0
+            && let Some(f) = &mut app.session.game
+        {
+            f.players[random(3).min(1) as usize].hp = 1;
+        }
+        let input = Input { pads: [pads[0], pads[1], 0, 0], keys, blurred: random(3000) == 0, ..Default::default() };
+        app.session.tick(&app.data, &input);
+        if left.take() {
+            app.session.go(Page::Menu);
+        }
+        let g = &app.session;
+        visited.insert((g.cursor, std::mem::discriminant(&g.page)));
+        if let Some(f) = &g.game {
+            for p in &f.players {
+                assert!(p.pos.is_finite() && p.hp <= LIFE, "tick {t}: {:?} {}", p.action, p.hp);
+            }
+            let gap = f.players[0].pos.distance(f.players[1].pos);
+            assert!(gap < 8., "tick {t}: the fighters are {gap} m apart");
+        }
+        let size = [[960., 720.], [2400., 1080.], [1080., 2400.]][(t / 997 % 3) as usize];
+        if t % 37 == 0 {
+            app.draw(size)?;
+        } else if t % 5 == 0 && !matches!(app.session.page, Page::Ending | Page::Prologue(_)) {
+            sdk::draw(ui::draw(&app.data, &app.session, size));
+        }
+    }
+    eprintln!("{} pages in {ticks} ticks", visited.len());
+    Ok(())
+}
+
+// A receiver between the attacker and a wall one metre behind.
+fn cornered(motion: u16, exits: Vec<crate::book::WallExit>, splat: crate::book::Splat) -> Fight {
+    use crate::book::{Prop, Receiver};
+    let mut f = close(Mode::Versus);
+    let data = Rc::get_mut(&mut f.data).unwrap();
+    data.arenas[0].push(Wall { a: [0.8, -4.], b: [0.8, 4.], normal: [-1., 0.] });
+    data.props = vec![vec![
+        Prop { min: [0.9, -0.5], max: [1.5, 0.5], height: 1., intact: vec![450], broken: vec![451], pieces: vec![] },
+        Prop { min: [0.9, 2.], max: [1.5, 3.], height: 1., intact: vec![550], broken: vec![551], pieces: vec![] },
+    ]];
+    let book = &mut data.fighters[0];
+    let clip = |travel: i16, frames: usize| Receiver {
+        body: vec![],
+        heights: vec![1040; frames],
+        lift: Some(20),
+        frames: vec![],
+        travel: vec![[0, travel]; frames],
+    };
+    book.reactions.insert(motion, clip(0, 60));
+    book.reactions.insert(splat.motion, clip(-10, usize::from(splat.frames)));
+    book.exits.insert(7, exits);
+    book.splats.insert(9, splat);
+    // An idle fighter guards everything but this level.
+    let strike = book.strikes.get_mut(&1).unwrap();
+    strike.level = 7;
+    strike.hit =
+        crate::book::Reaction { motion, frames: 50, knockdown: true, slide: (30, 60), wall: 7, ..Default::default() };
+    f
+}
+
+fn slump() -> crate::book::Splat {
+    crate::book::Splat {
+        side: crate::book::BACK,
+        motion: 0x8321,
+        frames: 44,
+        rates: [(0, 4096), (15, 8192), (0, 0), (0, 0)],
+        cling: None,
+        tech: Some((24, 30)),
+        fall: true,
+        prone: false,
+    }
+}
+
+#[test]
+fn a_launch_into_the_wall_changes_the_fall_and_breaks_one_prop() {
+    use crate::book::{BACK, WallExit};
+    let exit = WallExit { first: 1, last: 37, side: BACK, again: false, to: 9 };
+    let mut f = cornered(0x8140, vec![exit], slump());
+    let mut hp = 0;
+    for t in 0..200 {
+        f.tick(&pads(u16::from(t == 0), 0));
+        if f.players[1].stuck.is_some() {
+            break;
+        }
+        hp = f.players[1].hp;
+    }
+    let p = f.players[1];
+    assert_eq!(p.action, Action::Stun(0x8321, 44, true));
+    assert_eq!((p.hp, p.frame), (hp, 1), "the wall itself deals no damage");
+    assert!((p.pos.x - 0.52).abs() < 0.01 && p.facing(glam::Vec2::X).x < -0.99);
+    assert_eq!(f.broken, 1);
+    assert_eq!(f.thud.unwrap().prop, Some(0));
+    // The clip leads away from the wall and ends on the back. Its clock
+    // reaches pose 57 on tick 36 at double speed from pose 15.
+    for _ in 1..36 {
+        f.tick(&Input::default());
+    }
+    assert_eq!(f.players[1].motion(f.book(1)), (0x8321, 56, true));
+    assert!(f.players[1].pos.x < 0.52 - 0.3);
+    f.next_round();
+    assert_eq!((f.broken, f.thud), (1, None), "props stay broken in the next round");
+}
+
+#[test]
+fn an_edge_of_the_ring_without_a_wall_has_no_wall_hit() {
+    use crate::book::{BACK, WallExit};
+    for (wall, hit) in [([0.9, -4., 0.9, 4.], true), ([0.9, 3., 0.9, 4.], false), ([2.5, -4., 2.5, 4.], false)] {
+        let exit = WallExit { first: 1, last: 37, side: BACK, again: false, to: 9 };
+        let mut f = cornered(0x8140, vec![exit], slump());
+        Rc::get_mut(&mut f.data).unwrap().solid = vec![vec![wall]];
+        let mut stuck = false;
+        for t in 0..200 {
+            f.tick(&pads(u16::from(t == 0), 0));
+            stuck |= f.players[1].stuck.is_some();
+            assert!(f.players[1].pos.x < 0.54, "the edge still holds the fighters");
+        }
+        assert_eq!((stuck, f.thud.is_some(), f.broken), (hit, hit, u32::from(hit)));
+    }
+}
+
+#[test]
+fn borrowed_arenas_follow_the_first_disc_and_are_never_locked() {
+    let mut data = menu_catalog(false);
+    assert_eq!(data.next_stage(17, 1), 0);
+    data.stages.extend((0..13).map(|_| Stage { game: Some("Tekken 4".into()), ..Default::default() }));
+    data.locked = true;
+    assert_eq!((data.next_stage(13, 1), data.next_stage(18, 1), data.next_stage(30, 1)), (18, 19, 0));
+    assert_eq!((data.next_stage(0, -1), data.next_stage(18, -1)), (30, 13));
+}
+
+#[test]
+fn wall_hits_follow_the_window_side_and_combo_rules() {
+    use crate::book::{BACK, FRONT, WallExit};
+    let hit = |exit: WallExit, walled: bool| {
+        let mut f = cornered(0x8140, vec![exit], slump());
+        for t in 0..60 {
+            if walled {
+                f.players[1].mark_walled();
+            }
+            f.tick(&pads(u16::from(t == 0), 0));
+            if f.players[1].stuck.is_some() {
+                return true;
+            }
+        }
+        false
+    };
+    let exit = WallExit { first: 1, last: 37, side: BACK, again: false, to: 9 };
+    assert!(hit(exit, false));
+    assert!(!hit(WallExit { side: FRONT, ..exit }, false));
+    assert!(!hit(WallExit { first: 60, last: 70, ..exit }, false), "the stagger ends before the window");
+    assert!(!hit(exit, true), "one wall hit per combo");
+    assert!(hit(WallExit { again: true, ..exit }, true));
+}
+
+#[test]
+fn a_high_body_sticks_to_the_wall_then_falls() {
+    use crate::book::{BACK, Cling, WallExit};
+    let rates = [(0, 655), (5, 2048), (0, 0), (0, 0)];
+    let cling = Some(Cling { motion: 0x8305, rates, hold: 32, rise: 500 });
+    let exit = WallExit { first: 1, last: 37, side: BACK, again: false, to: 9 };
+    let mut f = cornered(0x8140, vec![exit], crate::book::Splat { cling, ..slump() });
+    let (mut held, mut fall) = (0, vec![]);
+    for t in 0..200 {
+        f.tick(&pads(u16::from(t == 0), 0));
+        let p = f.players[1];
+        let Some(s) = p.stuck else { continue };
+        if !s.clinging {
+            break;
+        }
+        assert_eq!(p.motion(f.book(1)).0, 0x8305);
+        if (p.raise() - 1.54).abs() < 0.001 { held += 1 } else { fall.push(p.raise()) }
+    }
+    assert_eq!(held, 32);
+    // 6 mm per tick squared from half a metre: 3 n (n + 1) mm.
+    assert_eq!(fall.len(), 12);
+    assert!((fall[0] - 1.534).abs() < 0.001 && (fall[11] - (1.54 - 0.468)).abs() < 0.001);
+    assert_eq!(f.players[1].action, Action::Stun(0x8321, 44, true));
+    assert_eq!(f.players[1].raise(), 0.);
+}
+
+#[test]
+fn a_press_in_the_window_rolls_off_the_wall() {
+    use crate::book::{BACK, WallExit};
+    for (press, rolls) in [(10, false), (26, true)] {
+        let exit = WallExit { first: 1, last: 37, side: BACK, again: false, to: 9 };
+        let mut f = cornered(0x8140, vec![exit], slump());
+        for t in 0..60 {
+            f.tick(&pads(u16::from(t == 0), 0));
+            if f.players[1].stuck.is_some() {
+                break;
+            }
+        }
+        for frame in 2..=31 {
+            f.tick(&pads(0, u16::from(frame == press)));
+        }
+        assert_eq!(matches!(f.players[1].action, Action::Roll(_)), rolls, "press at {press}");
+    }
+}
+
+#[test]
+fn disc_wall_hits_work_for_every_fighter_and_arena() -> Result<()> {
+    use crate::book::{BACK, FRONT, LEFT_SIDE, RIGHT_SIDE};
+    use glam::Vec2;
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let count: Vec<_> = data.props.iter().map(Vec::len).collect();
+    println!("props {count:?}");
+    assert_eq!(data.props.len(), data.arenas.len());
+    assert_eq!([0, 1, 2, 6, 8, 11, 13].map(|i| count[i]), [16, 7, 6, 12, 2, 14, 4]);
+    let mut kinds = std::collections::BTreeSet::new();
+    for (i, book) in data.fighters.iter().enumerate() {
+        assert!(book.exits.contains_key(&book.tumble), "fighter {i} has no juggle exits");
+        for (id, s) in &book.splats {
+            let clip = &book.reactions[&s.motion];
+            assert!(s.frames >= 20 && s.frames <= 120, "fighter {i} move {id}: {s:?}");
+            assert!(clip.travel.len() >= usize::from(s.frames) || clip.travel.len() >= 20);
+            if let Some((first, at)) = s.tech {
+                assert!(first < at && at < s.frames, "{s:?}");
+            }
+            kinds.insert((s.side, s.motion, s.frames, s.tech, s.cling.map(|c| (c.motion, c.hold, c.rise)), s.prone));
+        }
+    }
+    for k in &kinds {
+        println!("{k:x?}");
+    }
+    let (mut hits, mut open, mut broken) = (0, 0, vec![0_u32; data.arenas.len()]);
+    for (arena, walls) in data.arenas.iter().enumerate().filter(|(_, w)| !w.is_empty()) {
+        for (n, w) in walls.iter().enumerate() {
+            let (a, b, normal) = (Vec2::from(w.a), Vec2::from(w.b), Vec2::from(w.normal));
+            for (k, side) in [BACK, FRONT, LEFT_SIDE, RIGHT_SIDE].into_iter().enumerate() {
+                let fighter = (n * 4 + k + arena) % 33;
+                let mut f = Fight::new(Mode::Versus, [fighter, 0], data.clone(), arena);
+                f.phase = Phase::Play;
+                let facing = match side {
+                    BACK => normal,
+                    FRONT => -normal,
+                    LEFT_SIDE => normal.perp(),
+                    _ => -normal.perp(),
+                };
+                let at = a.lerp(b, 0.5) + normal * 0.3;
+                f.players[0].pos = at + normal * 1.2;
+                f.players[1].pos = at;
+                f.launch_for_test(facing);
+                let mut worst = 0_f32;
+                for _ in 0..200 {
+                    f.tick(&Input::default());
+                    for e in walls {
+                        worst = worst.max(0.2799 - (f.players[1].pos - Vec2::from(e.a)).dot(Vec2::from(e.normal)));
+                    }
+                }
+                let Some(t) = f.thud else {
+                    // Only a borrowed ring has edges without scenery.
+                    let bare =
+                        arena >= crate::ARENAS && !crate::fight::walls::at_wall(a.lerp(b, 0.5), &data.solid[arena]);
+                    assert!(bare && worst < 0.001, "no wall hit in arena {arena}, wall {n}, side {side}");
+                    open += 1;
+                    continue;
+                };
+                assert!(worst < 0.001 && t.point.distance(at) < 1.);
+                assert!(!matches!(f.players[1].action, Action::Stun(..)), "still falling: {:?}", f.players[1].action);
+                hits += 1;
+                broken[arena] |= f.broken;
+            }
+        }
+    }
+    println!(
+        "{hits} wall hits, {open} open edges, props reached {:?}",
+        broken.iter().map(|b| b.count_ones()).collect::<Vec<_>>()
+    );
+    assert!(hits > 1000);
+    Ok(())
+}
+
+#[path = "group_tests.rs"]
+mod group;

@@ -51,6 +51,7 @@ pub enum Item {
     Difficulty,
     Controller,
     Exit,
+    Quit,
 }
 
 #[derive(Clone, Copy)]
@@ -60,6 +61,8 @@ pub struct Frame {
     pub totals: [u32; 2],
     pub pair: Option<Pair>,
     pub impact: Option<Impact>,
+    pub thud: Option<walls::Thud>,
+    pub broken: u32,
     pub swapped: bool,
     settle: Option<(Vec2, u32)>,
     tracking: Option<Tracking>,
@@ -155,37 +158,10 @@ impl Fight {
             self.land_throw(pair);
         }
         for i in 0..2 {
-            let opponent = &self.data.fighters[self.players[1 - i].fighter];
-            let p = &mut self.players[i];
-            p.frame = p.frame.saturating_add(1);
-            match p.action {
-                Action::Stun(slot, duration, fall) => {
-                    if p.frame <= duration {
-                        p.recoil(opponent, slot);
-                    }
-                    // A standing flinch normally ends in recovery. A KO
-                    // instead carries that initial impulse into a fall.
-                    if !fall && p.frame >= duration.min(8) {
-                        p.set(Action::Down);
-                    }
-                }
-                Action::Attack(id) => {
-                    let m = &self.data.fighters[p.fighter].strikes[&id];
-                    p.strike_travel(m);
-                    if p.frame >= m.end {
-                        p.set(Action::Idle);
-                    }
-                }
-                Action::Ground(landing) => {
-                    if !matches!(landing, Landing::Throw(hand) if p.follow_landing(&opponent.throws[hand])) {
-                        p.frame -= 1;
-                    }
-                }
-                _ if p.hp == 0 => p.set(Action::Down),
-                _ => p.set(Action::Idle),
-            }
+            self.settle_body(i);
         }
         self.space();
+        self.hit_walls();
         self.track_camera();
     }
 
@@ -283,6 +259,8 @@ impl Fight {
         f.tracking = sample.tracking;
         f.pair = sample.pair;
         f.impact = sample.impact;
+        f.thud = sample.thud;
+        f.broken = sample.broken;
         Some(f)
     }
     pub fn frame(&self) -> Frame {
@@ -292,6 +270,8 @@ impl Fight {
             totals: self.totals,
             pair: self.pair,
             impact: self.impact,
+            thud: self.thud,
+            broken: self.broken,
             swapped: self.swapped,
             settle: self.settle,
             tracking: self.tracking,
@@ -304,9 +284,12 @@ impl Fight {
     pub fn pause_items(&self) -> &'static [Item] {
         use Item::*;
         if self.ranked.is_some() {
-            &[Resume, Commands, Difficulty, Controller, Exit]
+            &[Resume, Commands, Difficulty, Controller, Exit, Quit]
+        } else if self.melee {
+            // The command list shows one fighter at a time.
+            &[Resume, Controller, Exit, Quit]
         } else {
-            &[Resume, Commands, Controller, Exit]
+            &[Resume, Commands, Controller, Exit, Quit]
         }
     }
 
@@ -368,6 +351,7 @@ impl Fight {
         if let Some(yes) = m.confirm {
             match key {
                 Key::Left | Key::Right => m.confirm = Some(!yes),
+                _ if accept && yes && item == Item::Quit => kumite_sdk::exit(""),
                 _ if accept && yes => return Event::Leave,
                 _ if cancel || accept || key == Key::Start => m.confirm = None,
                 _ => {}
@@ -394,7 +378,7 @@ impl Fight {
                     self.list = Some(self.selected[0])
                 }
                 _ if accept && item == Item::Controller => m.controller = Some([0; 2]),
-                _ if accept && item == Item::Exit => m.confirm = Some(false),
+                _ if accept && matches!(item, Item::Exit | Item::Quit) => m.confirm = Some(false),
                 _ => {}
             }
         }

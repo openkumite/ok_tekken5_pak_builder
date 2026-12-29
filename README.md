@@ -2,9 +2,10 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Rebuild your pak from the disc for version 0.7.0.** The builder still uses pak data version 4. A fresh conversion pairs the updated logic with combat format 11, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
+**Rebuild your pak from the disc for version 0.8.0.** The builder now uses pak data version 6, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 13, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
 
-- Devil Within has a playable opening encounter and a free camera for all five stages. See [controls and room list](#tekken-devil-within).
+- An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects and music. See [arenas from Tekken 4](#arenas-from-tekken-4).
+- Devil Within has a playable opening encounter for one to four players and a free camera for all five stages. See [controls and room list](#tekken-devil-within).
 - VS Battle plays disc camera, face, hand, speech and subtitle tracks for both entrances. The camera follows launches and lateral movement, fighters track their opponent, and loose clothing moves during fights, Story scenes and gallery playback.
 - Combat format 11 adds Hwoarang’s right stance and follow-ups. Press both kicks together to switch stances. Hold back through a forward right kick to stay in left stance.
 - Arcade Battle uses opponent names, ranks and costume palettes. Story Battle includes rival routes, narrated prologues, animated encounters and character endings. The [combat notes](docs/combat.md) cover PCSX2 comparisons and remaining differences.
@@ -22,6 +23,16 @@ cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso"
 openkumite out/t5.pak
 ```
 
+### Arenas from Tekken 4
+
+A second disc is optional. **Tekken 4** for PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328), adds its 13 arenas to every mode where you choose an arena: VS and Team Battle, Practice, Four players and Network play. It adds arenas only. Fighters, movies and modes come from the Tekken 5 disc, which is complete without it.
+
+```sh
+cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso" --t4 "/path/to/Tekken 4.iso"
+```
+
+Add `--without t4/music` to leave out its music. For a network match, build the pak on both devices from the same discs. The [combat notes](docs/combat.md#arenas-from-tekken-4) list what differs from the original.
+
 **All 33 fighters and 18 arenas are unlocked by default.** For the starting selection from a fresh USA save, turn off **Unlock all characters and arenas** in the builder or add `--without t5/unlocks` to the conversion command. This leaves 20 fighters and 13 arenas selectable. The restriction applies to both players, Team Battle and the gallery. Arcade opponents and stage assignments stay intact. The selection is fixed when you build the pak. Arcade rank changes leave these unlock settings alone.
 
 The full pak takes about 4.1 GB. Add `--without t5/music` to omit the 42 music tracks and save about 524 MB. Voices, sound effects and the stereo audio in ending movies remain available. Conversion uses temporary files next to the pak. An archive needs another 4.5 GB for the unpacked image. A failed conversion leaves an existing finished pak intact.
@@ -30,15 +41,17 @@ The full pak takes about 4.1 GB. Add `--without t5/music` to omit the 42 music t
 
 Open the finished pak in OpenKumite. You can add it in **Game data** or pass the pak directly to your existing engine with `openkumite /path/to/t5.pak`. The latter leaves your saved main game unchanged.
 
-On first launch, choose a difficulty with Up or Down and press **Enter**. The game saves the level locally. Later launches open at **Mode Select**. Move with the arrows and confirm with **Enter**, **J** or **K**. **Esc** goes back. Choose **Exit Game** below Options and press **Enter**, **J** or **K** to leave Tekken 5. Press **J** at fighter selection for the second outfit, or **U / I** to browse costumes and Enter to choose one. The first fighter, second fighter and stage have 30, 20 and 10 second timers.
+On first launch, choose a difficulty with Up or Down and press **Enter**. The game saves the level locally. Later launches open at **Mode Select**. Move with the arrows and confirm with **Enter**, **J** or **K**. **Esc** goes back. Choose **Exit Game** at the bottom and press **Enter**, **J** or **K** to leave Tekken 5. Press **J** at fighter selection for the second outfit, or **U / I** to browse costumes and Enter to choose one. The first fighter, second fighter and stage have 30, 20 and 10 second timers.
 
 - **Story Battle** has nine fights per run. The disc sets each fighter’s rivals, their outfits and key arenas. Other matchups vary between runs.
 - **Arcade Battle** runs a series of ranked CPU matches. Choose the next opponent during the victory pose. After a loss, press Enter during the countdown to change fighters and retry the same stage.
 - **Time Attack** tracks fighting time on the ladder. **Survival** carries health between single-round bouts, restoring up to 28 points per win.
 - **VS Battle** starts with two local players. Use Left or Right on the menu row to switch to the CPU. Choose both fighters and the arena. Win two rounds by knockout or leading on health when time runs out.
 - **Team Battle** takes three picks per side. The losing side sends in its next fighter after each round.
+- **4 Players** puts four fighters in one arena, two against two or everyone for themselves. See [Four players](#four-players).
+- **Network Play** runs a 1 VS 1, 2 VS 2 or Free for All match, or Devil Within, between devices. See [Network play](#network-play).
 - **Practice** starts in Freestyle. See the controls below.
-- **Tekken Devil Within** starts in Laboratory A. Use Left or Right on its menu row to switch between Play and five stage previews.
+- **Tekken Devil Within** starts in Laboratory A. Use Left or Right on its menu row to switch between Play, Co-op and five stage previews.
 - **Customize** opens the motion gallery. Orbit and zoom with the arrows. U / I step through clips, K changes arena and J pauses. While paused, U / I jump ten clips and K cycles through accessories. Enter returns to fighter selection.
 - **Options** sets CPU difficulty. **Arcade History** is still unavailable.
 
@@ -46,9 +59,18 @@ On the first row, hold **H** and press **K** for a quick fight or **J** for a CP
 
 ### Tekken Devil Within
 
+#### Play together
+
+The original is for one player, so the rules for a group are our own. Choose **Co-op** with Left or Right and press **Enter**, or pick **Devil Within** as the mode in **4 Players** or **Network Play**. Everybody plays Jin, each in another shade. On one device every seat is a player with a controller, the CPU or empty. In a network game free seats stay empty.
+
+- Each player beyond the first brings one more guard. Guards go for the closest player. Blows pass through partners.
+- Whoever loses all life stays down until a partner stands beside him for two seconds. The game is over when nobody stands.
+- On one device all players share a picture that follows player one, or the next one standing. Whoever stays behind for a second returns to the leader. In a network game each player has a camera of their own.
+- Start on any controller pauses on one device. Nobody can pause a network game.
+
 #### Explore the stages
 
-Highlight **Tekken Devil Within**, press **Left** or **Right** to choose **Stage 1** through **Stage 5**, then press **Enter**. Each preview starts at the player entrance. The free camera can pass through doors and walls. Only **Play** runs the opening encounter.
+Highlight **Tekken Devil Within**, press **Left** or **Right** to choose **Stage 1** through **Stage 5**, then press **Enter**. Each preview starts at the player entrance. The free camera can pass through doors and walls. Only **Play** and **Co-op** run the opening encounter.
 
 | Stage | Location | Rooms |
 | --- | --- | ---: |
@@ -104,6 +126,20 @@ Game Over leads to the Time Attack, Greatest Survivors and Character Usage table
 
 The engine saves each fighter's rank and match record locally, along with the gold total. Gold has no shop integration. Opponent selection, prize calculations, rank scoring and CPU decisions are approximations. See the [Arcade comparison](docs/combat.md#arcade-battle) for the recorded match and remaining differences.
 
+### Four players
+
+Tekken 5 has no such mode, so its rules are our own. The pages follow the original ones. Choose **2 vs 2** or **Free for all** in the list. Left and Right set the number of players there. Then come the fighters, the stage and the VS screen. The first player chooses for every seat, as in VS Battle. A press on controllers two to four while the fighters are chosen gives that seat a cursor of its own, and **Back** returns it to the CPU. Seats one and three form the red team, two and four the blue. The first two have the life gauges of the disc, the others the same ones in a smaller size.
+
+Every fighter faces the closest living enemy and turns to another when it comes clearly closer. Moves hit every enemy in reach and pass through partners. A guard covers the front only. Others cannot interrupt a throw. The last team standing takes the round, and two rounds win the match. When time runs out, the side with more fighters standing wins, then the side with more life.
+
+### Network play
+
+One player chooses **Host a Game** and the others enter the address of that device, which its Wi-Fi settings show. All devices need the same version of the pak. On the **Address** row press a button, change digits with Up and Down, move with Left and Right, and press a button again. The game remembers the address. The host picks the mode and the arena and starts the match. The CPU plays the free seats in the modes for four.
+
+The game connects devices on the same network directly over UDP port 47650. Over the internet, the host has to forward that port, or everybody joins one VPN. There is no public server and no search for opponents. Each device plays one seat.
+
+Every device simulates the whole match and only the buttons travel, so a slow connection delays both sides alike. The host sets the input delay from the measured connection, between 3 and 14 ticks. Nobody can pause an online match. **Back** leaves it.
+
 ### Practice
 
 Press **Enter** to pause or resume. Use Up and Down to move, Left and Right to change a value, and J or K to confirm. The top row switches between three modes.
@@ -140,7 +176,7 @@ In Freestyle and VS CPU Training, Up and Down move one command and Left and Righ
 
 For two players on one keyboard, use WASD and F, G, V, B for player one. Player two uses the arrows and the semicolon, quote, period and slash keys. Two gamepads work too.
 
-In VS Battle, pause with **Enter** or **Start**. Both players can scroll their own half of **Command List**. In **Controller Setup**, hold the button to reassign and press Left or Right. Each player has separate bindings and vibration settings. Select **Return to Mode Select**, switch **No** to **Yes**, and confirm to leave the match.
+In VS Battle, pause with **Enter** or **Start**. Both players can scroll their own half of **Command List**. In **Controller Setup**, hold the button to reassign and press Left or Right. Each player has separate bindings and vibration settings. Select **Return to Mode Select**, switch **No** to **Yes**, and confirm to leave the match. **Exit Game** below it closes Tekken 5 in the same way.
 
 ## What to try
 
@@ -163,7 +199,7 @@ Devil Within gameplay ends on the first walkway. The remaining rooms are availab
 
 ## Development
 
-- `src/` implements the [shared PakBuilder interface](https://github.com/openkumite/ok_pak_common), CLI, installable module, effects and combat conversion. The builder stages files before writing the pak. The engine manifest and `logic.wasm` are at the root. The converter index is at `assets/manifest.json`, with files under `assets/t5/`.
+- `src/` implements the [shared PakBuilder interface](https://github.com/openkumite/ok_pak_common), CLI, installable module, effects and combat conversion. The builder stages files before writing the pak. The engine manifest and `logic.wasm` are at the root. The converter index is at `assets/manifest.json`, with files under `assets/t5/`. The arenas of the second disc are under `assets/t4/`.
 - `game/` contains the game logic, renderer, controls and menus. Run `sh build_logic.sh` to rebuild the WebAssembly alone.
 - To create the installable module with a sibling checkout of `ok_pak_common`, run `CARGO_ARGS=--locked sh ../ok_pak_common/build_module.sh . out`. The output is `out/tekken5.builder`.
 
@@ -171,6 +207,7 @@ Run `sh check.sh` for formatting, Clippy and tests. The optional variables below
 
 ```sh
 T5_DISC="/path/to/Tekken 5 (USA).iso" \
+T4_DISC="/path/to/Tekken 4.iso" \
 OK_T5_PAK="$PWD/out/t5.pak" \
 OPENKUMITE="$PWD/out/openkumite" sh check.sh
 ```

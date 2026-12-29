@@ -260,6 +260,11 @@ impl Fight {
                 _ => {}
             }
         }
+        if !self.paused {
+            // The engine releases the keyboard only. The pad or touch button
+            // that closed the menu is still down and must not attack.
+            self.previous[0] = input.pads[0];
+        }
         Event::None
     }
 

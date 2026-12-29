@@ -3,6 +3,8 @@
 mod cabinet;
 #[path = "front.rs"]
 mod front;
+#[path = "group.rs"]
+mod group;
 #[path = "letters.rs"]
 mod letters;
 #[path = "standings.rs"]
@@ -49,6 +51,7 @@ pub const LEVEL: u32 = 450;
 pub const TITLE: u32 = 50;
 pub const BACK: u32 = 51;
 pub const STORY: u32 = 770;
+pub const CARD: u32 = 771;
 pub const WITHIN: u32 = 780;
 
 struct Screen {
@@ -57,8 +60,27 @@ struct Screen {
     sy: f32,
     left: f32,
     top: f32,
+    touch: bool,
+}
+// Where a life gauge is and what belongs to it.
+struct Gauge {
+    flip: bool,
+    size: f32,
+    top: f32,
+    lightning: bool,
+    // The name stays clear of the buttons on a touch screen.
+    indent: f32,
+    // The lamps for the rounds of a match.
+    lamps: Option<u8>,
+    wins: u8,
+    name: bool,
+    tint: Color,
 }
 impl Screen {
+    // The keyboard's keys, or the names of the buttons on a touch screen.
+    fn hint(&self, keys: &'static str, pad: &'static str) -> &'static str {
+        if self.touch { pad } else { keys }
+    }
     fn xy(&self, x: f32, y: f32) -> [f32; 2] {
         [self.left + x * self.scale, self.top + y * self.sy]
     }
@@ -67,7 +89,17 @@ impl Screen {
         [x, y, w * self.scale, h * self.sy]
     }
     fn bar(&mut self, r: [f32; 4], color: Color) {
-        self.out.push(Draw::Rect { at: self.rect(r), round: 0., color });
+        let mut at = self.rect(r);
+        // A band across the picture reaches the edges of a wider screen.
+        if r[0] == 0. && r[2] == 1280. {
+            at[0] = 0.;
+            at[2] += 2. * self.left;
+        }
+        if r[1] == 0. && r[3] == 960. {
+            at[1] = 0.;
+            at[3] += 2. * self.top;
+        }
+        self.out.push(Draw::Rect { at, round: 0., color });
     }
     fn slash(&mut self, [x, y, w, h]: [f32; 4], bias: f32, color: Color) {
         let corners = vec![self.xy(x + bias, y), self.xy(x + w + bias, y), self.xy(x + w, y + h), self.xy(x, y + h)];
@@ -100,30 +132,31 @@ impl Screen {
     }
     fn laboratory(&mut self, r: &crate::within::Run) {
         use crate::within::{FLOOR, LIFE, State};
+        let me = r.me();
         self.pic(WITHIN + 15, [0., 22., 564., 172.]);
-        let life = f32::from(r.jin.hp) / f32::from(LIFE);
+        let life = f32::from(me.jin.hp) / f32::from(LIFE);
         if life > 0. {
             self.image(WITHIN + 12, [139., 61., 402. * life, 25.], [0., 0., life, 1.], WHITE);
         }
         self.pic(WITHIN + 41, [235., 134., 48., 48.]);
         self.pic(WITHIN + 45, [280., 146., 23., 23.]);
-        for (i, b) in format!("{:06}", r.score.min(999999)).bytes().enumerate() {
+        for (i, b) in format!("{:06}", r.room.score.min(999999)).bytes().enumerate() {
             self.pic(WITHIN + 40 - u32::from(b - b'0'), [307. + 29. * i as f32, 144., 32., 28.]);
         }
-        if r.hits >= 2 {
+        if me.hits >= 2 {
             self.image(WITHIN + 16, [976., 12., 296., 300.], FULL, [255, 255, 255, 100]);
-            for (i, b) in r.hits.to_string().bytes().rev().enumerate() {
+            for (i, b) in me.hits.to_string().bytes().rev().enumerate() {
                 self.pic(WITHIN + 26 - u32::from(b - b'0'), [1090. - 42. * i as f32, 104., 74., 108.]);
             }
             self.pic(WITHIN + 27, [1150., 143., 87., 58.]);
         }
-        if let Some(i) = r.locked {
+        if let Some(i) = me.locked {
             use glam::Vec3;
             let (eye, at, fov) = r.lens();
             let forward = (Vec3::from(at) - Vec3::from(eye)).normalize();
             let right = forward.cross(Vec3::Y).normalize();
             let up = right.cross(forward);
-            let p = r.soldiers[i].pos;
+            let p = r.room.soldiers[i].pos;
             let d = Vec3::new(p.x, FLOOR + 1.17, p.y) - Vec3::from(eye);
             let target = Vec3::new(d.dot(right), d.dot(up), -d.dot(forward));
             if target.z < -0.1 {
@@ -140,13 +173,18 @@ impl Screen {
             let [l, t] = map(x, z);
             self.bar([l, t, w * 4.2, d * 4.2], [210, 214, 220, 86]);
         }
-        let [x, y] = map(r.jin.pos.x, r.jin.pos.y);
-        let dir = r.jin.facing;
-        let corners = [dir * 12., -dir * 8. + dir.perp() * 8., -dir * 8. - dir.perp() * 8.]
-            .into_iter()
-            .map(|p| self.xy(x + p.x, y + p.y))
-            .collect();
-        self.out.push(Draw::Polygon { corners, color: [238, 50, 27, 255] });
+        for h in &r.heroes {
+            let [x, y] = map(h.jin.pos.x, h.jin.pos.y);
+            let dir = h.jin.facing;
+            let corners = [dir * 12., -dir * 8. + dir.perp() * 8., -dir * 8. - dir.perp() * 8.]
+                .into_iter()
+                .map(|p| self.xy(x + p.x, y + p.y))
+                .collect();
+            self.out.push(Draw::Polygon { corners, color: group::SOLO[h.seat] });
+        }
+        if r.heroes.len() > 1 {
+            self.partners(r);
+        }
         let (title, action) = match r.state {
             State::Play => return,
             State::Paused => ("PAUSE", "RESUME"),
@@ -156,18 +194,49 @@ impl Screen {
         self.bar([0., 0., 1280., 960.], [0, 0, 0, 110]);
         self.bar([0., 392., 1280., 172.], INK);
         self.center(453., 54., GOLD, title);
-        self.center(524., 24., WHITE, format!("START   {action}           BACK   MODE SELECT"));
+        self.center(
+            524.,
+            24.,
+            WHITE,
+            format!("START   {action}           {}   MODE SELECT", if self.touch { "SELECT" } else { "BACK" }),
+        );
     }
 
     fn gauge(&mut self, f: &crate::fight::Fight, i: usize) {
-        let p = f.players[i];
-        let flip = i == 1;
+        self.life(
+            &f.players[i],
+            &Gauge {
+                flip: i == 1,
+                size: 1.,
+                top: 40.5,
+                lightning: f.ranked.is_none(),
+                indent: 0.,
+                lamps: (f.mode != Mode::Practice).then_some(f.goal),
+                wins: f.wins[i],
+                name: f.ranked.as_ref().is_none_or(|s| s.story),
+                tint: HUD_TINT,
+            },
+        );
+    }
+
+    fn life(&mut self, p: &crate::fight::Player, g: &Gauge) {
+        let flip = g.flip;
+        // A smaller gauge keeps its outer end at the same distance.
+        let at = |[x, y, w, h]: [f32; 4]| {
+            let end = if flip { 1262. } else { 18. };
+            [end + (x - end) * g.size, g.top + (y - 40.5) * g.size, w * g.size, h * g.size]
+        };
         let uv = if flip { [1., 0., -1., 1.] } else { FULL };
         let x = if flip { 702. } else { 18. };
-        if f.ranked.is_none() {
-            self.image(HUD + 20 + i as u32, [if flip { 1084. } else { -16. }, 99., 212., 87.], FULL, HUD_TINT);
+        let below = |r: [f32; 4]| {
+            let [x, y, w, h] = at(r);
+            [if flip { x - g.indent } else { x + g.indent }, y, w, h]
+        };
+        if g.lightning {
+            let r = [if flip { 1084. } else { -16. }, 99., 212., 87.];
+            self.image(HUD + 20 + u32::from(flip), below(r), FULL, g.tint);
         }
-        self.image(HUD + 11, [x, 40.5, 560., 69.], uv, HUD_TINT);
+        self.image(HUD + 11, at([x, 40.5, 560., 69.]), uv, HUD_TINT);
         // The two fills have different transparent borders. Keep the
         // texture fixed relative to the clock and clip at the outside edge.
         let mut fill = |slot, inner: f32, outer: f32, [u, v, du, dv]: [f32; 4], tint| {
@@ -179,7 +248,7 @@ impl Screen {
             let span = du * width / 518.;
             let (left, uv) =
                 if flip { (714. + inner, [start, v, -span, dv]) } else { (566. - outer, [start - span, v, span, dv]) };
-            self.image(HUD + slot, [left, 65., width, 34.], uv, tint);
+            self.image(HUD + slot, at([left, 65., width, 34.]), uv, tint);
         };
         let hp = life_width(f32::from(p.hp));
         if let Some((edge, t)) = p.trail() {
@@ -189,15 +258,16 @@ impl Screen {
             fill(12, hp, life_width(edge) - 2., [5. / 264., 0., 259. / 264., 1.], [228, green, 228, alpha]);
         }
         fill(13, 0., hp, [3. / 264., 3.5 / 24., 257. / 264., 15.4 / 24.], HUD_TINT);
-        if f.mode != Mode::Practice {
-            let w = 176. + 32. * f32::from(f.goal - 1);
-            self.image(HUD + 13 + u32::from(f.goal), [if flip { 707. } else { 573. - w }, 104., w, 52.], uv, HUD_TINT);
+        if let Some(goal) = g.lamps {
+            let w = 176. + 32. * f32::from(goal - 1);
+            let r = [if flip { 707. } else { 573. - w }, 104., w, 52.];
+            self.image(HUD + 13 + u32::from(goal), at(r), uv, HUD_TINT);
         }
-        for n in 0..f.wins[i] {
+        for n in 0..g.wins {
             let x = if flip { 701. + 32. * f32::from(n) } else { 527. - 32. * f32::from(n) };
-            self.image(HUD + 19, [x, 103., 48., 52.], FULL, HUD_TINT);
+            self.image(HUD + 19, at([x, 103., 48., 52.]), FULL, HUD_TINT);
         }
-        if f.ranked.as_ref().is_some_and(|s| !s.story) {
+        if !g.name {
             return;
         }
         // Eddy follows Mokujin in the gauge file.
@@ -214,10 +284,20 @@ impl Screen {
         let w = widths[n] as f32 * 2.;
         self.image(
             HUD + 22 + n as u32,
-            [if flip { 1239. - w } else { 45. }, if tall { 104. } else { 112.5 }, w, if tall { 54. } else { 36. }],
+            below([
+                if flip { 1239. - w } else { 45. },
+                if tall { 104. } else { 112.5 },
+                w,
+                if tall { 54. } else { 36. },
+            ]),
             FULL,
-            HUD_TINT,
+            g.tint,
         );
+    }
+    fn continue_hint(&mut self) {
+        let text = self
+            .hint("Enter    Continue          Esc    Mode Select", "START    Continue          SELECT    Mode Select");
+        self.body(640., 894., 25., Align::Center, WHITE, text);
     }
     fn announce(&mut self, id: u32, w: f32, h: f32, t: f32) {
         let z = 1. + (1. - (t / 7.).min(1.)).powi(2) * 0.7;
@@ -284,6 +364,7 @@ impl Screen {
         }
     }
     fn battle(&mut self, data: &Catalog, g: &Session) {
+        self.waiting(g);
         let Some(f) = &g.game else { return };
         if f.arena == 5 && f.preview().is_none() {
             // The original night scene has a blue haze in front of the actors.
@@ -329,7 +410,7 @@ impl Screen {
                 self.victory(f, side);
             }
             if t >= clip.frames && f.mode != Mode::Demo {
-                self.body(640., 894., 25., Align::Center, WHITE, "Enter    Continue          Esc    Mode Select");
+                self.continue_hint();
             }
             return;
         }
@@ -383,7 +464,7 @@ impl Screen {
             Phase::Play | Phase::Intro(_) => {}
         }
         if f.finished() && matches!(f.phase, Phase::Result(45..)) {
-            self.body(640., 894., 25., Align::Center, WHITE, "Enter    Continue          Esc    Mode Select");
+            self.continue_hint();
         } else if f.mode == Mode::Demo {
             self.body(640., 906., 24., Align::Center, GOLD, "DEMO");
         } else if let Some(row) = f.preview() {
@@ -400,14 +481,19 @@ impl Screen {
 }
 
 pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
+    let touch = g.touch;
     let scale = (w / 1280.).min(h / 720.);
+    // The pause menus and the command list keep their shape over the fight. The
+    // meters span the screen.
+    let menu = g.page == Page::Battle && g.game.as_ref().is_some_and(|f| f.paused || f.list.is_some())
+        || g.page == Page::Melee && g.party.melee.as_ref().is_some_and(|m| m.f.paused);
     let mut s = if g.page == Page::Gallery || g.page == Page::Clear {
-        Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 720.) * 0.5 }
-    } else if matches!(g.page, Page::Battle | Page::Continue | Page::GameOver | Page::Rankings) {
-        Screen { out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0. }
+        Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 720.) * 0.5, touch }
+    } else if !menu && matches!(g.page, Page::Battle | Page::Melee | Page::Continue | Page::GameOver | Page::Rankings) {
+        Screen { out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0., touch }
     } else {
         let scale = (w / 1280.).min(h / 960.);
-        Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 960.) * 0.5 }
+        Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 960.) * 0.5, touch }
     };
     match g.page {
         Page::Title => {
@@ -439,11 +525,15 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
             let length = frames.saturating_sub(1).max(1);
             s.bar([0., 656., 1280. * (g.time % length) as f32 / length as f32, 6.], GOLD);
             if g.paused {
-                s.footer("PAUSED       /       U  I    Skip 10 clips       /       J    Play       /       K    Item       /       Enter    Back");
+                let text = s.hint("PAUSED       /       U  I    Skip 10 clips       /       J    Play       /       K    Item       /       Enter    Back", "PAUSED       /       Square  Triangle    Skip 10 clips       /       Cross    Play       /       Circle    Item       /       START    Back");
+                s.footer(text);
             } else {
-                s.footer("Arrows    Camera       /       U  I    Motion       /       J    Pause       /       K    Arena       /       Enter    Back");
+                let text = s.hint("Arrows    Camera       /       U  I    Motion       /       J    Pause       /       K    Arena       /       Enter    Back", "D-pad    Camera       /       Square  Triangle    Motion       /       Cross    Pause       /       Circle    Arena       /       START    Back");
+                s.footer(text);
             }
         }
+        Page::Party | Page::Network => s.party(data, g),
+        Page::Melee => s.melee(data, g, w / h.max(1.)),
         Page::Prologue(_) | Page::Dialogue(_) => s.story(data, g),
         Page::Within => {
             if let (Some(t), Some(assets)) = (&g.tour, &data.within) {
@@ -466,20 +556,23 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
                     ),
                 );
                 s.bar([32., 852., 1216., 76.], INK);
-                s.center(
-                    875.,
-                    22.,
-                    WHITE,
-                    "Arrows   Move / turn       H + arrows   Look / strafe       J / K   Descend / rise",
-                );
-                s.center(
-                    905.,
-                    22.,
-                    GOLD,
-                    "U / I   Previous / next room       Enter   Reset view       Esc   Mode Select",
-                );
+                {
+                    let text = s.hint(
+                        "Arrows   Move / turn       H + arrows   Look / strafe       J / K   Descend / rise",
+                        "D-pad   Move / turn       R1 + D-pad   Look / strafe       Cross / Circle   Descend / rise",
+                    );
+                    s.center(875., 22., WHITE, text);
+                }
+                {
+                    let text = s.hint(
+                        "U / I   Previous / next room       Enter   Reset view       Esc   Mode Select",
+                        "Square / Triangle   Previous / next room       START   Reset view       SELECT   Mode Select",
+                    );
+                    s.center(905., 22., GOLD, text);
+                }
             } else {
                 s.laboratory(&g.within);
+                s.waiting(g);
             }
         }
         Page::Battle => s.battle(data, g),
@@ -506,11 +599,14 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
                 WHITE,
                 data.roster[g.picks[usize::from(g.cursor == 4 && g.team[0] >= 3)].id].name.to_uppercase(),
             );
-            s.footer("Enter    Return to main menu");
+            {
+                let text = s.hint("Enter    Return to main menu", "START    Return to main menu");
+                s.footer(text);
+            }
         }
     }
     // Large portraits extend beyond the virtual screen. Mask them at its edge.
-    if s.left > 0. || s.top > 0. {
+    if !menu && (s.left > 0. || s.top > 0.) {
         for at in [[0., 0., s.left, h], [w - s.left, 0., s.left, h], [0., 0., w, s.top], [0., h - s.top, w, s.top]] {
             if at[2] > 0. && at[3] > 0. {
                 s.out.push(Draw::Rect { at, round: 0., color: [0, 0, 0, 255] });

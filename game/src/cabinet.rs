@@ -280,6 +280,7 @@ impl Screen {
                 }
                 Item::Controller => ("CONTROLLER SETUP", "Adjust controller setting."),
                 Item::Exit => ("RETURN TO MODE SELECT", "End game and return to Mode Select Screen."),
+                Item::Quit => ("EXIT GAME", "Exit Tekken 5."),
             };
             self.image(MODE + 2, [80., y - 34., 1200., 69.], FULL, [255, 255, 255, 200]);
             let color = if i == menu.row {
@@ -300,10 +301,12 @@ impl Screen {
         if let Some(yes) = menu.confirm {
             let y = 102. + 55.7 * menu.row as f32;
             self.letters(1221., y, if yes { "YES" } else { "NO" }, [255, 138, 0, 255], Align::Right);
-            let help = if yes {
-                "End game and return to Mode Select Screen? [Yes]."
-            } else {
-                "End game and return to Mode Select Screen? [No]."
+            let quit = f.pause_items()[menu.row] == Item::Quit;
+            let help = match (quit, yes) {
+                (false, true) => "End game and return to Mode Select Screen? [Yes].",
+                (false, false) => "End game and return to Mode Select Screen? [No].",
+                (true, true) => "Exit Tekken 5? [Yes].",
+                (true, false) => "Exit Tekken 5? [No].",
             };
             self.body(43., 813., 31., Align::Left, WHITE, help);
             let mut cues = usize::MAX;

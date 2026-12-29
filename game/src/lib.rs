@@ -6,7 +6,10 @@ mod drape;
 mod ending;
 mod fight;
 mod glb;
+mod lineup;
 mod moves;
+mod online;
+mod party;
 mod script;
 mod story;
 mod ui;
@@ -16,10 +19,10 @@ mod within;
 use anyhow::{Context, Result, ensure};
 use fight::{Event, Fight, Mode};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
-const MENU: [&str; 12] = [
+const MENU: [&str; 14] = [
     "STORY BATTLE",
     "ARCADE BATTLE",
     "TIME ATTACK",
@@ -31,8 +34,14 @@ const MENU: [&str; 12] = [
     "ARCADE HISTORY",
     "CUSTOMIZE",
     "OPTIONS",
+    "4 PLAYERS",
+    "NETWORK PLAY",
     "EXIT GAME",
 ];
+// Rows of the menu from the top.
+const ROWS: [usize; MENU.len()] = [0, 1, 2, 3, 4, 5, FOUR_PLAYERS, NETWORK, 6, 7, 8, 9, 10, EXIT_GAME];
+const FOUR_PLAYERS: usize = 11;
+const NETWORK: usize = 12;
 const EXIT_GAME: usize = MENU.len() - 1;
 const GRID: [usize; 33] = [
     9, 27, 23, 25, 22, 20, 28, 24, 12, 29, 13, 19, 1, 6, 3, 30, 32, 26, 31, 8, 0, 21, 2, 5, 18, 7, 16, 15, 10, 17, 11,
@@ -43,6 +52,7 @@ const COLUMNS: usize = 11;
 const DIFFICULTIES: [&str; 5] = ["EASY", "MEDIUM", "HARD", "VERY HARD", "ULTRA HARD"];
 const VS_TICKS: u32 = 105;
 const LEVEL_SAVE: &str = "difficulty";
+const JIN: usize = 10;
 const FIRST_STAGE: usize = 9; // Acid Rain
 fn grid_index(id: usize) -> usize {
     GRID.iter().position(|&i| i == id).unwrap_or(15)
@@ -94,11 +104,33 @@ struct Costume {
     stance: String,
     clips: Vec<(String, u32)>,
 }
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct Stage {
     name: String,
     file: String,
+    // The rest is there only for arenas of another disc.
+    game: Option<String>,
+    picture: Option<String>,
+    music: Option<String>,
+    loop_start: Option<f64>,
+    air: Option<Air>,
 }
+// The light on the fighters and the fog of a borrowed arena.
+#[derive(Deserialize)]
+struct Air {
+    ambient: [f32; 3],
+    lights: [Lamp; 3],
+    shadow: [f32; 3],
+    dark: f32,
+    fog: Option<([f32; 3], [f32; 3])>,
+}
+#[derive(Deserialize)]
+struct Lamp {
+    color: [f32; 3],
+    toward: [f32; 3],
+}
+// Arenas of the Tekken 5 disc. Those of a second disc follow them.
+const ARENAS: usize = 18;
 #[derive(Deserialize)]
 struct Song {
     id: usize,
@@ -111,7 +143,7 @@ impl Catalog {
         let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
         let mut data: Self = serde_json::from_slice(&bytes)?;
         ensure!(
-            data.pack == "t5" && data.format == 1 && data.stages.len() == 18 && data.fighters.len() == 80,
+            data.pack == "t5" && data.format == 1 && data.stages.len() >= ARENAS && data.fighters.len() == 80,
             "Rebuild this pak from the Tekken 5 USA disc"
         );
         if let Some(assets) = &data.within {
@@ -143,7 +175,9 @@ impl Catalog {
             .context("Rebuild the pak with builder v0.6 or later for disc fight data")?;
         let combat: book::Combat = postcard::from_bytes(&bytes)?;
         ensure!(
-            data.roster.len() == 33 && combat.fighters.len() == 33 && combat.arenas.len() == 18,
+            data.roster.len() == 33
+                && combat.fighters.len() == 33
+                && [combat.arenas.len(), combat.solid.len(), combat.props.len()] == [data.stages.len(); 3],
             "Incomplete combat data"
         );
         data.combat = Rc::new(combat);
@@ -173,7 +207,7 @@ impl Catalog {
     fn next_stage(&self, mut arena: usize, delta: isize) -> usize {
         for _ in 0..self.stages.len() {
             arena = cycle(arena, delta, self.stages.len());
-            if !self.locked || matches!(arena, 0..=7 | 9..=13) {
+            if !self.locked || matches!(arena, 0..=7 | 9..=13 | ARENAS..) {
                 break;
             }
         }
@@ -191,7 +225,7 @@ impl Catalog {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Pick {
     id: usize,
     costume: usize,
@@ -210,14 +244,22 @@ enum Page {
     Dialogue(story::Moment),
     Ending,
     Battle,
+    Party,
+    Network,
+    Melee,
     Continue,
     GameOver,
     Rankings,
     Clear,
 }
 struct Session {
+    party: party::Party,
+    // The controls are on the screen. Name the pad's buttons in the hints.
+    touch: bool,
     within: within::Run,
     tour: Option<within::Tour>,
+    // The menu row starts Devil Within for several players.
+    coop: bool,
     story: Option<story::Run>,
     arcade: arcade::Arcade,
     page: Page,
@@ -252,7 +294,10 @@ fn cycle(n: usize, delta: isize, len: usize) -> usize {
 impl Default for Session {
     fn default() -> Self {
         Self {
+            party: Default::default(),
+            touch: false,
             within: Default::default(),
+            coop: false,
             tour: None,
             story: None,
             arcade: Default::default(),
@@ -303,15 +348,20 @@ impl Session {
             self.game = None;
             sdk::share_keyboard(false);
         }
+        if !matches!(page, Page::Party | Page::Network | Page::Melee | Page::Battle | Page::Within) {
+            self.close_party();
+        }
         sdk::duck(false);
         sdk::release_keys();
-        sdk::touch_menu(!matches!(page, Page::Battle | Page::Within));
     }
     fn music(&mut self, data: &Catalog) {
         // Disc IDs, including the alternate takes and stage-specific loops.
-        const TRACK: [usize; 18] = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 48, 49, 49, 30];
+        const BORROWED: usize = 1000;
+        const TRACK: [usize; ARENAS] = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 48, 49, 49, 30];
         let id = match self.page {
             Page::Menu | Page::Title | Page::Options => 60,
+            Page::Party if matches!(self.party.lineup.step, lineup::Step::Mode | lineup::Step::Crew) => 60,
+            Page::Party | Page::Network => 30,
             Page::Select(_) | Page::Stage | Page::Versus(_) => 30,
             Page::Continue => 62,
             Page::GameOver => 63,
@@ -338,12 +388,30 @@ impl Session {
                 return;
             }
             Page::Clear => 64,
-            _ => TRACK[self.arena],
+            _ => match TRACK.get(self.arena) {
+                Some(&id) => id,
+                // The songs of borrowed arenas are not in the list.
+                None => BORROWED + self.arena,
+            },
         };
         if self.track == Some(id) {
             return;
         }
         self.track = Some(id);
+        if let Some(stage) = id.checked_sub(BORROWED).and_then(|n| data.stages.get(n)) {
+            // Without its own music the arena plays that of the last one.
+            let file = stage.music.as_ref().or(data.music.iter().find(|s| s.id == 30).map(|s| &s.file));
+            if let Some(file) = file {
+                sdk::music_file(Some(MusicFile {
+                    path: &format!("assets/{file}"),
+                    gain: 0.45,
+                    looped: true,
+                    start: 0.,
+                    loop_at: stage.loop_start.filter(|_| stage.music.is_some()).unwrap_or_default(),
+                }));
+            }
+            return;
+        }
         if let Some(song) = data.music.iter().find(|song| song.id == id) {
             sdk::music_file(Some(MusicFile {
                 path: &format!("assets/{}", song.file),
@@ -429,7 +497,12 @@ impl Session {
         self.go(Page::Battle);
     }
     fn tick(&mut self, data: &Catalog, input: &Input) {
-        if self.page == Page::Within {
+        if matches!(self.page, Page::Party | Page::Network) {
+            self.party_tick(data, input);
+        } else if matches!(self.page, Page::Battle | Page::Melee | Page::Within) && self.online_tick(data, input) {
+        } else if self.page == Page::Melee {
+            self.melee_tick(data, input);
+        } else if self.page == Page::Within {
             if self.tour.is_some()
                 && let Some(assets) = &data.within
             {
@@ -456,7 +529,6 @@ impl Session {
                 self.elapsed = self.elapsed.saturating_add(1);
             }
             if was != f.paused || list != f.list.is_some() {
-                sdk::touch_menu(f.paused);
                 sdk::duck(f.paused);
                 sdk::release_keys();
             }
@@ -577,7 +649,9 @@ impl Session {
             Page::Menu => match key {
                 Key::Up | Key::Down => {
                     self.tour = None;
-                    self.cursor = cycle(self.cursor, delta, MENU.len());
+                    self.coop = false;
+                    let row = ROWS.iter().position(|&r| r == self.cursor).unwrap_or(0);
+                    self.cursor = ROWS[cycle(row, delta, ROWS.len())];
                     self.unavailable = false;
                 }
                 Key::Left | Key::Right if self.cursor == 7 => {
@@ -609,12 +683,21 @@ impl Session {
                     self.team = [0; 2];
                     self.team_slot = 0;
                     match self.cursor {
+                        7 if data.within.is_some() && self.coop => {
+                            self.party.raid = true;
+                            self.open_party(Page::Party);
+                        }
                         7 if data.within.is_some() => {
                             self.within = Default::default();
                             self.go(Page::Within);
                         }
                         7 | 8 => self.unavailable = true,
                         10 => self.go(Page::Options),
+                        FOUR_PLAYERS => {
+                            self.party.raid = false;
+                            self.open_party(Page::Party);
+                        }
+                        NETWORK => self.open_party(Page::Network),
                         _ => {
                             self.picks = [Pick { id: 30, costume: 0 }, Pick { id: 26, costume: 0 }];
                             self.go(Page::Select(0));
@@ -709,9 +792,27 @@ impl Session {
                 _ => {}
             },
             Page::Clear => self.go(Page::Menu),
-            Page::Within | Page::Battle | Page::Continue | Page::GameOver | Page::Rankings => {}
+            Page::Within
+            | Page::Battle
+            | Page::Party
+            | Page::Network
+            | Page::Melee
+            | Page::Continue
+            | Page::GameOver
+            | Page::Rankings => {}
         }
     }
+}
+
+// The menus take the same buttons as the fights, so the on-screen pad never
+// rests. Its two spare corners hold the shortcuts that need a shoulder button:
+// R1 is the H key: it records and locks on. R2 guards and changes the target.
+fn touch_pad() {
+    // Bits follow the engine's order of pad buttons.
+    const R1: u16 = 1 << 5;
+    const R2: u16 = 1 << 7;
+    let button = |place, label: &str, buttons| sdk::TouchButton { place, label: label.into(), buttons };
+    sdk::touch_pad(vec![button(sdk::TouchPlace::TopRight, "R1", R1), button(sdk::TouchPlace::BottomLeft, "R2", R2)]);
 }
 
 struct Player {
@@ -719,13 +820,18 @@ struct Player {
     session: Session,
     view: view::View,
     picture: Option<String>,
+    // The arena card of another disc in the texture slot.
+    card: Option<String>,
     movie: Option<Box<ending::Player>>,
+    // The versus screen is loading the fight.
+    staging: bool,
 }
 impl Player {
     fn open() -> Result<Self> {
         let data = Catalog::load()?;
         view::portraits(&data)?;
-        let mut session = Session::default();
+        let mut session = Session { touch: sdk::preferences().touch, ..Session::default() };
+        touch_pad();
         session.arcade.load();
         if let Some([level]) = sdk::saved(LEVEL_SAVE).as_deref()
             && usize::from(*level) < DIFFICULTIES.len()
@@ -737,7 +843,7 @@ impl Player {
             session.go(Page::Options);
         }
         session.music(&data);
-        Ok(Self { data, session, view: Default::default(), picture: None, movie: None })
+        Ok(Self { data, session, view: Default::default(), picture: None, card: None, movie: None, staging: false })
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let g = &self.session;
@@ -754,16 +860,37 @@ impl Player {
         if let Some(card) = g.card(&self.data)
             && self.picture.as_ref() != Some(&card.picture.file)
         {
-            view::story_picture(&card.picture.file)?;
+            view::picture(crate::ui::STORY, &card.picture.file)?;
             self.picture = Some(card.picture.file.clone());
         }
+        if let Some(arena) = g.stage_card()
+            && let Some(file) = &self.data.stages[arena].picture
+            && self.card.as_ref() != Some(file)
+        {
+            view::picture(crate::ui::CARD, file)?;
+            self.card = Some(file.clone());
+        }
         if g.performance(&self.data).is_some()
+            || g.page == Page::Melee
             || g.game.is_some() && !matches!(g.page, Page::Dialogue(_))
             || matches!(g.page, Page::Within | Page::Gallery | Page::Rankings)
         {
+            self.staging = false;
+            if !self.view.prepare(&self.data, g)? {
+                sdk::scene::show(None);
+                sdk::draw(vec![sdk::Draw::Rect { at: [0., 0., size[0], size[1]], round: 0., color: [0, 0, 0, 255] }]);
+                return Ok(());
+            }
             self.view.draw(&self.data, g, size[0] / size[1].max(1.))?;
         } else {
-            self.view = Default::default();
+            // Show the versus screen once, then load behind it.
+            if std::mem::replace(&mut self.staging, matches!(g.page, Page::Versus(_)) || g.party.set(g.page))
+                && self.staging
+            {
+                self.view.prepare(&self.data, g)?;
+            } else {
+                self.view = Default::default();
+            }
             sdk::scene::show(None);
         }
         sdk::draw(ui::draw(&self.data, g, size));

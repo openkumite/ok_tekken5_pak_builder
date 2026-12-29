@@ -1,5 +1,6 @@
 //! The CLI and OpenKumite's installable module share one disc-to-pak pipeline.
 mod arcade;
+mod arenas4;
 #[path = "../game/src/book.rs"]
 mod book;
 mod cloth;
@@ -9,11 +10,15 @@ mod combat;
 mod drape;
 mod effects;
 mod ending;
+mod glb;
+mod props;
+mod ring;
 #[path = "../game/src/script.rs"]
 mod script;
 mod story;
 mod within;
 use anyhow::{Context, Result, ensure};
+use ok_converter_common::io::Vfs;
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
 use ok_tekken5_converter::{archive::Disc, pack};
 
@@ -21,26 +26,42 @@ const LOGIC: &[u8] = include_bytes!("../logic/tekken5.wasm");
 const UNLOCKS: &str = "unlocks";
 const MUSIC_BYTES: u64 = 524_000_000;
 
+const ARENAS: &str = "t4";
+
 pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Tekken 5",
     version: env!("CARGO_PKG_VERSION"),
-    data: 4,
+    data: 6,
     stage: Some("ALPHA"),
-    inputs: &[Input {
-        id: pack::KIND,
-        name: "Tekken 5",
-        about: "PlayStation 2, USA (SLUS-21059). Story Battle, Arcade, local fights, practice, motion gallery and the opening of Devil Within and its five stages to explore.",
-        choose: "Choose the USA disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
-        required: true,
-        kind: InputKind::Image,
-        types: &[],
-        bytes: 4_050_000_000,
-        optional: &[
-            Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES },
-            Part { id: UNLOCKS, name: "Unlock all characters and arenas", bytes: 0 },
-        ],
-    }],
+    inputs: &[
+        Input {
+            id: pack::KIND,
+            name: "Tekken 5",
+            about: "PlayStation 2, USA (SLUS-21059). Story Battle, Arcade, local fights, practice, motion gallery and the opening of Devil Within and its five stages to explore.",
+            choose: "Choose the USA disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
+            required: true,
+            kind: InputKind::Image,
+            types: &[],
+            bytes: 4_050_000_000,
+            optional: &[
+                Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES },
+                Part { id: UNLOCKS, name: "Unlock all characters and arenas", bytes: 0 },
+            ],
+        },
+        Input {
+            id: ARENAS,
+            name: "Tekken 4",
+            about: "PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328). Adds only its 13 arenas with their crowds and breakable objects. Tekken 5 is complete without it.",
+            choose: "Choose the disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
+            required: false,
+            kind: InputKind::Image,
+            types: &[],
+            // The arenas pass through a pak of their own first.
+            bytes: 630_000_000,
+            optional: &[Part { id: "music", name: "Music", bytes: 200_000_000 }],
+        },
+    ],
 };
 
 pub struct Tekken5;
@@ -51,6 +72,25 @@ fn destination(path: &str) -> Option<String> {
     match path {
         "manifest.json" => Some(path.to_owned()),
         _ => path.strip_prefix("assets/").map(str::to_owned),
+    }
+}
+
+impl Tekken5 {
+    // The converter of the second disc has no switch for the arenas alone.
+    // Let it run, but keep nothing else of what it writes.
+    fn arenas(&self, from: &Sources, job: &Job, to: &dyn Vfs) -> Result<Vec<arenas4::Level>> {
+        let source = from.get(ARENAS).context("the t4 disc is missing")?;
+        let mut skip: Vec<_> = source.skip.iter().map(String::as_str).collect();
+        skip.push("movies");
+        let disc = job.disc(from, ARENAS)?;
+        let files = job.folder(ARENAS);
+        let dest = Renamed { to: &files, name: &arenas4::wanted };
+        (job.log)("[t4] Converting the Tekken 4 disc for its arenas. This takes a few minutes");
+        ok_tekken4_converter::pack::convert(&job.ctx(&dest), disc.data()?, &skip)?;
+        (job.log)("[t4] Preparing the arenas for Tekken 5");
+        let levels = arenas4::add(&files, to, || job.go())?;
+        files.remove_all("")?;
+        Ok(levels)
     }
 }
 
@@ -92,7 +132,8 @@ impl PakBuilder for Tekken5 {
         job.go()?;
         (job.log)("[t5] Converting all five Devil Within stages");
         let within = within::add(&disc, &files, || job.go())?;
-        combat::add(&disc, &files, locked, labels, within)?;
+        let levels = if from.contains_key(ARENAS) { self.arenas(from, job, &files)? } else { vec![] };
+        combat::add(&disc, &files, locked, labels, within, levels)?;
         (job.log)("[t5] Writing the OpenKumite pak");
         let pak = Pak::new(&GAME, LOGIC, job, out)?;
         pak.take(&files)?;

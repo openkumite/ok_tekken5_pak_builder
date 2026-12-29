@@ -1,6 +1,6 @@
 // Disc menu coordinates normalized to the 1280 by 960 emulator viewport.
 use super::*;
-use crate::{DIFFICULTIES, GRID, VS_TICKS, grid_index};
+use crate::{DIFFICULTIES, GRID, ROWS, VS_TICKS, grid_index};
 
 const FACES: [u32; 33] = [
     120, 114, 116, 112, 126, 119, 106, 125, 101, 0, 108, 110, 113, 0, 100, 105, 111, 115, 123, 117, 118, 107, 95, 96,
@@ -49,10 +49,12 @@ const CAPTION: [&str; MENU.len()] = [
     "Choose three fighters per side. The last team standing wins.",
     "Defeat as many opponents as you can with one life bar.",
     "Practice different moves and techniques.\nPress START during play to change various functions and settings.",
-    "Enter Laboratory A as Jin and fight your way past the guards.\nLeft or Right selects a stage to explore with a free camera.",
+    "Enter Laboratory A as Jin and fight your way past the guards.\nLeft or Right selects co-op or a stage to explore with a free camera.",
     "The original arcade games are unavailable in this build.",
     "View fighter costumes, accessories and animations.",
     "Set the computer opponent's difficulty.",
+    "Four fighters in one arena, in two teams or everyone for themselves.\nThe computer takes the seats without a controller.",
+    "Play with others over the network. One player hosts.\nThe others enter the address of that device.",
     "Exit Tekken 5.",
 ];
 pub(super) fn face(id: usize) -> u32 {
@@ -61,6 +63,10 @@ pub(super) fn face(id: usize) -> u32 {
         13 => PANDA,
         _ => SELECT + FACES[id],
     }
+}
+// The corner of a face on the page.
+pub(super) fn place(n: usize) -> [f32; 2] {
+    [104. + (n % COLUMNS) as f32 * 96., 529. + (n / COLUMNS) as f32 * 114.]
 }
 fn glyph(c: char) -> Option<(u16, u16, u16, u16)> {
     // Ink bounds within texture 12/2, excluding the outline.
@@ -164,7 +170,9 @@ impl Screen {
         }
     }
     pub(super) fn row(&mut self, i: usize, selected: bool, text: &str) {
-        let y = 102. + 55.7 * i as f32;
+        self.row_at(102. + 55.7 * i as f32, selected, text);
+    }
+    pub(super) fn row_at(&mut self, y: f32, selected: bool, text: &str) {
         self.image(MODE + 2, [80., y - 34., 1200., 69.], [0., 0., 1., 1.], [255, 255, 255, 200]);
         if selected {
             self.image(MODE + 4, [80., y - 50., 1200., 100.], [0., 0., 1., 1.], [255, 255, 255, 226]);
@@ -180,15 +188,24 @@ impl Screen {
             self.pic(MODE + 3, [12., -13., 400., 102.]);
         }
         let (rows, cursor): (&[&str], _) = if options { (&DIFFICULTIES, g.pending_level) } else { (&MENU, g.cursor) };
+        // The disc's menu has fewer rows. Move them closer together.
+        let height = |id: usize| 96. + 49.5 * ROWS.iter().position(|&r| r == id).unwrap_or(0) as f32;
         for (i, text) in rows.iter().enumerate() {
-            self.row(i, i == cursor, text);
+            if options {
+                self.row(i, i == cursor, text);
+            } else {
+                self.row_at(height(i), i == cursor, text);
+            }
         }
         if !options && g.cursor == 3 {
-            self.letters(1212., 269., if g.solo { "CPU" } else { "PLAYER" }, [52, 255, 22, 255], Align::Right);
+            self.letters(1212., height(3), if g.solo { "CPU" } else { "PLAYER" }, [52, 255, 22, 255], Align::Right);
         }
         if !options && cursor == 7 && data.within.as_ref().is_some_and(|a| !a.stages.is_empty()) {
-            let choice = g.tour.as_ref().map_or_else(|| "PLAY".to_owned(), |t| format!("STAGE {}", t.stage + 1));
-            self.letters(1212., 492., &choice, [52, 255, 22, 255], Align::Right);
+            let choice = g
+                .tour
+                .as_ref()
+                .map_or_else(|| if g.coop { "CO-OP" } else { "PLAY" }.to_owned(), |t| format!("STAGE {}", t.stage + 1));
+            self.letters(1212., height(7), &choice, [52, 255, 22, 255], Align::Right);
         }
         self.bar([0., 787., 1280., 173.], [0, 0, 0, 144]);
         self.bar([0., 786., 1280., 1.], [255, 255, 255, 55]);
@@ -199,7 +216,8 @@ impl Screen {
                 ["for beginners", "for intermediates", "for experienced players", "for experts", "maximum difficulty"]
                     [cursor];
             description = format!(
-                "Set CPU difficulty by pressing Up or Down.\nBegin game on {level} ({detail}).\nPress Enter to apply.\nYou can change this setting in Options."
+                "Set CPU difficulty by pressing Up or Down.\nBegin game on {level} ({detail}).\nPress {} to apply.\nYou can change this setting in Options.",
+                self.hint("Enter", "START")
             );
             description.as_str()
         } else if cursor == 7
@@ -212,6 +230,8 @@ impl Screen {
                 stage.rooms.len()
             );
             description.as_str()
+        } else if cursor == 7 && g.coop {
+            "Enter Laboratory A with up to four players or CPU partners.\nNetwork Play has this mode too."
         } else if cursor == 7 && g.unavailable {
             "Rebuild the pak from your disc to play Laboratory A."
         } else {
@@ -229,6 +249,87 @@ impl Screen {
                 if g.unavailable { GOLD } else { WHITE },
                 line,
             );
+        }
+    }
+    pub(super) fn stage_card(&mut self, data: &Catalog, n: usize, shift: f32) {
+        let frame = [shift + 173., 553., 304., 274.];
+        if let Some(game) = &data.stages[n].game {
+            self.bar(frame, [18, 20, 28, 255]);
+            if data.stages[n].picture.is_some() {
+                // A wider card than those of the first disc.
+                self.pic(CARD, [shift + 173., 590., 304., 171.]);
+            } else {
+                self.body(shift + 325., 675., 60., Align::Center, GOLD, "4");
+            }
+            self.body(shift + 325., 572., 22., Align::Center, GOLD, &game.to_uppercase());
+        } else if n < 15 {
+            self.pic(SELECT + 52 + n as u32, frame);
+        } else {
+            // The disc has a second Final Stage card. Keep its frame
+            // for the two extra arenas which have no selection card.
+            self.pic(SELECT + 94, frame);
+            if n == 17 {
+                self.bar([shift + 201., 575., 248., 226.], [30, 32, 42, 255]);
+                self.out.push(Draw::Polygon {
+                    corners: vec![
+                        self.xy(shift + 255., 663.),
+                        self.xy(shift + 395., 663.),
+                        self.xy(shift + 423., 731.),
+                        self.xy(shift + 227., 731.),
+                    ],
+                    color: [127, 125, 128, 255],
+                });
+            }
+        }
+        let (id, w) = match n {
+            0..=14 => (
+                [67, 69, 68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81][n],
+                [152., 136., 80., 112., 112., 152., 104., 112., 88., 88., 120., 88., 144., 72., 96.][n],
+            ),
+            _ => (93, 104.),
+        };
+        if n < 16 {
+            self.pic(SELECT + id, [shift + 325. - w, 756., w * 2., 68.]);
+        } else {
+            self.body(shift + 325., 792., 27., Align::Center, WHITE, &data.stages[n].name);
+        }
+        for (x, uv) in [(79., [1., 0., -1., 1.]), (485., [0., 0., 1., 1.])] {
+            self.image(SELECT + 89, [shift + x, 664., 80., 51.], uv, WHITE);
+        }
+    }
+    pub(super) fn faces(&mut self, data: &Catalog, chosen: &[usize]) {
+        for (n, &id) in GRID.iter().enumerate() {
+            if !data.selectable(n) && matches!(n, 0 | 10) {
+                continue;
+            }
+            let [x, y] = place(n);
+            let hidden = !data.selectable(n);
+            let tint = if chosen.contains(&n) { WHITE } else { [231, 231, 231, 255] };
+            self.image(if hidden { SELECT + 127 } else { face(id) }, [x, y, 112., 120.], [0., 0., 1., 1.], tint);
+        }
+    }
+    // The frame around a face: red, blue or the computer's.
+    pub(super) fn cursor(&mut self, n: usize, kind: usize, time: u32) {
+        let (frame, glow) = [(33, 36), (34, 37), (91, 92)][kind];
+        let [x, y] = place(n);
+        let r = [x, y - 34., 112., 154.];
+        self.pic(SELECT + frame, r);
+        self.image(
+            SELECT + glow,
+            r,
+            [0., 0., 1., 1.],
+            [255, 255, 255, (185. + 68. * (time as f32 * 0.125).sin()) as u8],
+        );
+    }
+    pub(super) fn nameplate(&mut self, id: usize, x: f32, y: f32, size: f32) {
+        let (texture, width) = NAMES[id];
+        let w = f32::from(width) * 2. * size;
+        self.pic(SELECT + texture, [x - w / 2., y + 34.5 * (1. - size), w, 69. * size]);
+    }
+    pub(super) fn countdown(&mut self, left: u32) {
+        self.pic(SELECT + 1, [400., 44., 480., 34.]);
+        for (x, n) in [(576., left / 10), (640., left % 10)] {
+            self.pic(SELECT + 2 + n, [x, 91., 64., 69.]);
         }
     }
     pub(super) fn roster(&mut self, data: &Catalog, g: &Session) {
@@ -315,85 +416,24 @@ impl Screen {
             self.credits(g.time);
             self.player_card(data, g, 403.);
         }
-        self.pic(SELECT + 1, [400., 44., 480., 34.]);
-        let time = (if stage {
-            10u32
-        } else if side == 1 {
-            20
-        } else {
-            30
-        })
-        .saturating_sub(g.time / 60);
-        for (x, n) in [(576., time / 10), (640., time % 10)] {
-            self.pic(SELECT + 2 + n, [x, 91., 64., 69.]);
-        }
+        self.countdown(
+            (if stage {
+                10u32
+            } else if side == 1 {
+                20
+            } else {
+                30
+            })
+            .saturating_sub(g.time / 60),
+        );
         if stage {
-            let n = g.arena;
-            let frame = [173., 553., 304., 274.];
-            if n < 15 {
-                self.pic(SELECT + 52 + n as u32, frame);
-            } else {
-                // The disc has a second Final Stage card. Keep its frame
-                // for the two extra arenas which have no selection card.
-                self.pic(SELECT + 94, frame);
-                if n == 17 {
-                    self.bar([201., 575., 248., 226.], [30, 32, 42, 255]);
-                    self.out.push(Draw::Polygon {
-                        corners: vec![
-                            self.xy(255., 663.),
-                            self.xy(395., 663.),
-                            self.xy(423., 731.),
-                            self.xy(227., 731.),
-                        ],
-                        color: [127, 125, 128, 255],
-                    });
-                }
-            }
-            let (id, w) = match n {
-                0..=14 => (
-                    [67, 69, 68, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81][n],
-                    [152., 136., 80., 112., 112., 152., 104., 112., 88., 88., 120., 88., 144., 72., 96.][n],
-                ),
-                _ => (93, 104.),
-            };
-            if n < 16 {
-                self.pic(SELECT + id, [325. - w, 756., w * 2., 68.]);
-            } else {
-                self.body(325., 792., 27., Align::Center, WHITE, &data.stages[n].name);
-            }
-            for (x, uv) in [(79., [1., 0., -1., 1.]), (485., [0., 0., 1., 1.])] {
-                self.image(SELECT + 89, [x, 664., 80., 51.], uv, WHITE);
-            }
+            self.stage_card(data, g.arena, 0.);
             return;
         }
-        let pos = |n: usize| (104. + (n % COLUMNS) as f32 * 96., 529. + (n / COLUMNS) as f32 * 114.);
         let cur = grid_index(g.picks[side].id);
-        for (n, &id) in GRID.iter().enumerate() {
-            if !data.selectable(n) && matches!(n, 0 | 10) {
-                continue;
-            }
-            let (x, y) = pos(n);
-            let hidden = !data.selectable(n);
-            let tint = if n == cur { WHITE } else { [231, 231, 231, 255] };
-            self.image(if hidden { SELECT + 127 } else { face(id) }, [x, y, 112., 120.], [0., 0., 1., 1.], tint);
-        }
-        let (x, y) = pos(cur);
+        self.faces(data, &[cur]);
         let cpu = side == 1 && (g.cursor == 6 || g.solo);
-        let (frame, glow) = if cpu {
-            (91, 92)
-        } else if side == 0 {
-            (33, 36)
-        } else {
-            (34, 37)
-        };
-        let r = [x, y - 34., 112., 154.];
-        self.pic(SELECT + frame, r);
-        self.image(
-            SELECT + glow,
-            r,
-            [0., 0., 1., 1.],
-            [255, 255, 255, (185. + 68. * (g.time as f32 * 0.125).sin()) as u8],
-        );
+        self.cursor(cur, if cpu { 2 } else { side }, g.time);
         let who = g.picks[side];
         if g.cursor == 4 || (!g.ranked() && who.costume > 0) {
             let info = if g.cursor == 4 {

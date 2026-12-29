@@ -85,10 +85,11 @@ impl Tour {
 
 impl Session {
     pub(crate) fn choose_within_stage(&mut self, assets: &Assets, delta: isize) {
-        // Slot zero remains the playable opening. The rest follow disc order.
-        let slot = self.tour.as_ref().map_or(0, |t| t.stage + 1);
-        let next = cycle(slot, delta, assets.stages.len() + 1);
-        self.tour = next.checked_sub(1).map(|stage| Tour::enter(assets, stage, 0));
+        // The playable opening, alone and together. The rest follow disc order.
+        let slot = self.tour.as_ref().map_or(usize::from(self.coop), |t| t.stage + 2);
+        let next = cycle(slot, delta, assets.stages.len() + 2);
+        self.coop = next == 1;
+        self.tour = next.checked_sub(2).map(|stage| Tour::enter(assets, stage, 0));
     }
 
     pub(crate) fn tour_tick(&mut self, assets: &Assets, input: &Input) {

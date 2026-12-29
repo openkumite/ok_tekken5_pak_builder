@@ -1,0 +1,456 @@
+//! Setup pages of the four-player fight and of network play, and the match
+//! that both run. Every seat has its own fighter.
+use crate::{
+    Catalog, DIFFICULTIES, FIRST_STAGE, Page, Pick, Session, audio, cycle,
+    fight::{
+        self, Event, Fight, Mode, Phase,
+        melee::{Melee, Rule, SEATS},
+    },
+    lineup::{Lineup, Step},
+    online::{Address, Kind, Link, Setup, State},
+    within::{self, Crew},
+};
+use kumite_sdk::{self as sdk, Input, Key};
+
+const ADDRESS_SAVE: &str = "address";
+// The result stays up this long before an online match returns to its room.
+const REST: u16 = 330;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Row {
+    Rule,
+    Fighter(usize),
+    Arena,
+    Fight,
+    Host,
+    Address,
+    Join,
+    Leave,
+}
+
+pub struct Party {
+    pub rule: Rule,
+    pub picks: [Pick; SEATS],
+    pub cpu: [bool; SEATS],
+    // Devil Within in place of a fight, and who plays there.
+    pub raid: bool,
+    pub lineup: Lineup,
+    pub crew: [Crew; SEATS],
+    pub arena: usize,
+    pub row: usize,
+    pub kind: Kind,
+    pub address: Address,
+    pub editing: bool,
+    pub link: Option<Link>,
+    pub notice: String,
+    // The online duel, or the fight of four.
+    pub melee: Option<Melee>,
+}
+impl Default for Party {
+    fn default() -> Self {
+        Self {
+            rule: Rule::Teams,
+            picks: [10, 16, 26, 30].map(|id| Pick { id, costume: 0 }),
+            cpu: [false, true, true, true],
+            raid: false,
+            lineup: Lineup::default(),
+            crew: [Crew::Player, Crew::Computer, Crew::Nobody, Crew::Nobody],
+            arena: FIRST_STAGE,
+            row: 0,
+            kind: Kind::Duel,
+            address: Address::default(),
+            editing: false,
+            link: None,
+            notice: String::new(),
+            melee: None,
+        }
+    }
+}
+
+impl Party {
+    /// The VS screen of four shows, and the models may load.
+    pub fn set(&self, page: Page) -> bool {
+        page == Page::Party && self.lineup.step == Step::Versus && self.melee.is_some()
+    }
+    pub fn rows(&self, page: Page) -> Vec<Row> {
+        if page == Page::Party {
+            return (0..SEATS).map(Row::Fighter).chain([Row::Fight]).collect();
+        }
+        match &self.link {
+            None => vec![Row::Fighter(0), Row::Host, Row::Address, Row::Join],
+            Some(l) if l.setup.kind == Kind::Within => {
+                if l.host {
+                    vec![Row::Rule, Row::Fight, Row::Leave]
+                } else {
+                    vec![Row::Leave]
+                }
+            }
+            Some(l) if l.host => vec![Row::Rule, Row::Fighter(0), Row::Arena, Row::Fight, Row::Leave],
+            Some(l) => vec![Row::Fighter(l.seat), Row::Leave],
+        }
+    }
+    fn setup(&self) -> Setup {
+        Setup {
+            kind: self.kind,
+            picks: self.picks,
+            human: [true, false, false, false],
+            arena: self.arena as u8,
+            seed: 0,
+            delay: 4,
+        }
+    }
+}
+
+// Both players must simulate the same moves.
+fn build(data: &Catalog) -> u64 {
+    let combat = sdk::file_size("assets/t5/combat.t5").unwrap_or(0);
+    combat << 16 | u64::from(crate::book::VERSION) << 8 | data.roster.len() as u64
+}
+
+impl Session {
+    pub(super) fn open_party(&mut self, page: Page) {
+        self.party.row = 0;
+        self.party.notice.clear();
+        self.party.editing = false;
+        if page == Page::Network
+            && let Some(a) = sdk::saved(ADDRESS_SAVE).as_deref().and_then(Address::read)
+        {
+            self.party.address = a;
+        }
+        self.lineup(if self.party.raid { Step::Crew } else { Step::Mode });
+        self.go(page);
+    }
+    // Ends an online connection too.
+    pub(super) fn close_party(&mut self) {
+        self.party.link = None;
+        self.party.melee = None;
+    }
+
+    fn drop_link(&mut self, why: String) {
+        self.close_party();
+        self.party.row = 0;
+        self.party.notice = why;
+        self.go(Page::Network);
+    }
+
+    pub(super) fn party_tick(&mut self, data: &Catalog, input: &Input) {
+        self.time = self.time.wrapping_add(1);
+        if let Some(link) = &mut self.party.link {
+            if let Err(why) = link.poll() {
+                return self.drop_link(why);
+            }
+            if !link.host && link.state == State::Lobby {
+                self.party.arena = usize::from(link.setup.arena);
+                self.party.kind = link.setup.kind;
+            }
+            if link.state == State::Playing {
+                return self.begin_online(data);
+            }
+        }
+        if self.page == Page::Party && self.party.lineup.step != Step::Crew {
+            return self.lineup_tick(data, input);
+        }
+        for &(player, key) in &input.keys {
+            if self.page != Page::Party && self.page != Page::Network {
+                break;
+            }
+            let player = usize::from(player);
+            // Another pad takes its seat with any key and then picks.
+            if self.page == Page::Party && player > 0 && player < SEATS {
+                self.party_guest(player, key);
+            } else {
+                self.party_key(data, key);
+            }
+        }
+    }
+
+    fn party_guest(&mut self, seat: usize, key: Key) {
+        let crew = &mut self.party.crew[seat];
+        match (*crew, key) {
+            (Crew::Player, Key::Back) => *crew = Crew::Nobody,
+            (Crew::Player, _) => return,
+            _ => *crew = Crew::Player,
+        }
+        audio::accept();
+    }
+
+    fn party_pick(&mut self, data: &Catalog, seat: usize, key: Key) {
+        let delta = if matches!(key, Key::Left | Key::Up) { -1 } else { 1 };
+        // Online this is the player's own fighter, whatever the seat.
+        let seat = if self.party.link.is_some() { 0 } else { seat };
+        let pick = &mut self.party.picks[seat];
+        // Left and right walk through the whole roster in reading order.
+        let mut slot = crate::grid_index(pick.id);
+        for _ in 0..crate::GRID.len() {
+            slot = cycle(slot, delta, crate::GRID.len());
+            if data.selectable(slot) {
+                break;
+            }
+        }
+        *pick = Pick { id: crate::GRID[slot], costume: 0 };
+        let pick = *pick;
+        if let Some(l) = &mut self.party.link {
+            l.choose(pick);
+        }
+    }
+
+    fn party_key(&mut self, data: &Catalog, key: Key) {
+        let page = self.page;
+        if self.party.editing {
+            let a = &mut self.party.address;
+            match key {
+                Key::Left => a.shift(-1),
+                Key::Right => a.shift(1),
+                Key::Up => a.turn(1),
+                Key::Down => a.turn(-1),
+                _ => {
+                    self.party.editing = false;
+                    sdk::save(ADDRESS_SAVE, &self.party.address.digits);
+                    audio::accept();
+                    return;
+                }
+            }
+            audio::step();
+            return;
+        }
+        let rows = self.party.rows(page);
+        self.party.row = self.party.row.min(rows.len() - 1);
+        let row = rows[self.party.row];
+        let delta = if matches!(key, Key::Left | Key::Up) { -1 } else { 1 };
+        match key {
+            Key::Up | Key::Down => {
+                self.party.row = cycle(self.party.row, delta, rows.len());
+                audio::step();
+            }
+            Key::Left | Key::Right => {
+                match row {
+                    Row::Rule => {
+                        let at = Kind::ALL.iter().position(|k| *k == self.party.kind).unwrap_or(0);
+                        let count = Kind::ALL.len() - usize::from(data.within.is_none());
+                        let kind = Kind::ALL[cycle(at, delta, count)];
+                        if let Some(l) = &mut self.party.link {
+                            l.set_kind(kind);
+                            self.party.kind = l.setup.kind;
+                        }
+                    }
+                    Row::Fighter(0) if page == Page::Party => return,
+                    Row::Fighter(seat) if page == Page::Party => {
+                        let crew = &mut self.party.crew[seat];
+                        let at = Crew::ALL.iter().position(|c| c == crew).unwrap_or(0);
+                        *crew = Crew::ALL[cycle(at, delta, Crew::ALL.len())];
+                    }
+                    Row::Fighter(seat) => self.party_pick(data, seat, key),
+                    Row::Arena => {
+                        self.party.arena = data.next_stage(self.party.arena, delta);
+                        if let Some(l) = &mut self.party.link {
+                            l.setup.arena = self.party.arena as u8;
+                        }
+                    }
+                    _ => return,
+                }
+                audio::step();
+            }
+            Key::Back => {
+                audio::cancel();
+                if self.party.link.is_some() {
+                    self.close_party();
+                    self.party.row = 0;
+                } else if page == Page::Party && !self.coop {
+                    self.party.row = 2;
+                    self.lineup(Step::Mode);
+                } else {
+                    self.go(Page::Menu);
+                }
+            }
+            Key::Start | Key::Button(_) => {
+                self.party.notice.clear();
+                match row {
+                    _ if page == Page::Party && key == Key::Start => self.begin_raid(),
+                    Row::Fight if page == Page::Party => self.begin_raid(),
+                    Row::Fight => {
+                        if let Some(l) = &mut self.party.link {
+                            if l.ready() {
+                                l.start(sdk::random() as u32);
+                            } else {
+                                self.party.notice = "NOBODY HAS JOINED YET".into();
+                            }
+                        }
+                    }
+                    Row::Fighter(seat) if page == Page::Party && seat > 0 => {
+                        let crew = &mut self.party.crew[seat];
+                        *crew = if *crew == Crew::Player { Crew::Computer } else { Crew::Player };
+                    }
+                    Row::Host => {
+                        let mut setup = self.party.setup();
+                        setup.kind = self.party.kind;
+                        match Link::host(setup, build(data)) {
+                            Ok(mut l) => {
+                                l.arenas = data.stages.len();
+                                self.party.link = Some(l);
+                            }
+                            Err(e) => self.party.notice = e.to_uppercase(),
+                        }
+                        self.party.row = 0;
+                    }
+                    Row::Join => {
+                        let (address, pick) = (self.party.address.text(), self.party.picks[0]);
+                        match Link::join(&address, pick, self.party.setup(), build(data)) {
+                            Ok(mut l) => {
+                                l.arenas = data.stages.len();
+                                self.party.link = Some(l);
+                            }
+                            Err(e) => self.party.notice = e.to_uppercase(),
+                        }
+                        self.party.row = 0;
+                    }
+                    Row::Address => self.party.editing = true,
+                    Row::Leave => {
+                        self.close_party();
+                        self.party.row = 0;
+                    }
+                    _ => return,
+                }
+                audio::accept();
+            }
+        }
+    }
+
+    fn begin_raid(&mut self) {
+        self.within = within::Run::group(self.party.crew);
+        self.tour = None;
+        self.go(Page::Within);
+        sdk::share_keyboard(self.party.crew[1] == Crew::Player);
+    }
+
+    // The match is ready before the VS screen, which loads its models.
+    pub(super) fn set_party(&mut self, data: &Catalog) {
+        let p = &mut self.party;
+        let ids = p.picks.map(|p| p.id);
+        let mut m = Melee::new(p.rule, ids, p.cpu, data.combat.clone(), p.arena);
+        for (seat, c) in m.seats.iter_mut().zip(self.controls) {
+            seat.controls = c;
+        }
+        m.f.controls = self.controls;
+        m.f.difficulty = self.difficulty.min(DIFFICULTIES.len() - 1) as u8;
+        self.arena = p.arena;
+        p.melee = Some(m);
+    }
+
+    pub(super) fn fight_party(&mut self) {
+        self.go(Page::Melee);
+        sdk::share_keyboard(!self.party.cpu[1]);
+    }
+
+    fn begin_online(&mut self, data: &Catalog) {
+        let Some(link) = &self.party.link else { return };
+        let setup = link.setup;
+        if setup.kind == Kind::Within {
+            self.within = within::Run::online(setup.human, link.seat);
+            self.tour = None;
+            return self.go(Page::Within);
+        }
+        self.arena = usize::from(setup.arena);
+        let ids = setup.picks.map(|p| p.id);
+        if setup.kind == Kind::Duel {
+            self.picks = [setup.picks[0], setup.picks[1]];
+            let mut f = Fight::new(Mode::Versus, [ids[0], ids[1]], data.combat.clone(), self.arena);
+            f.poses = self.picks.map(|p| data.arcade.poses(p.id, 0));
+            f.set_seed(setup.seed);
+            self.game = Some(f);
+            self.go(Page::Battle);
+        } else {
+            let rule = if setup.kind == Kind::Teams { Rule::Teams } else { Rule::All };
+            let mut m = Melee::new(rule, ids, setup.human.map(|h| !h), data.combat.clone(), self.arena);
+            m.f.set_seed(setup.seed);
+            m.online = true;
+            self.party.melee = Some(m);
+            self.go(Page::Melee);
+        }
+    }
+
+    // Advance the online match by the pads of everybody. True: the page
+    // handled this tick. Menus and the pause work on one computer only.
+    pub(super) fn online_tick(&mut self, data: &Catalog, input: &Input) -> bool {
+        let Some(link) = &mut self.party.link else { return false };
+        if let Err(why) = link.poll() {
+            self.drop_link(why);
+            return true;
+        }
+        if input.keys.iter().any(|(_, k)| *k == Key::Back) {
+            self.drop_link("YOU LEFT THE MATCH".into());
+            return true;
+        }
+        // The other side sees only the moves, never this player's buttons.
+        let raid = self.page == Page::Within;
+        let pad = match input.pads[0] {
+            _ if input.blurred => 0,
+            pad if raid => pad,
+            pad => self.controls[0].pad(pad),
+        };
+        link.press(pad);
+        for _ in 0..if link.behind() { 2 } else { 1 } {
+            let state = || match (&self.game, &self.party.melee) {
+                _ if raid => self.within.hash(),
+                (Some(f), _) => f.hash(),
+                (_, Some(m)) => m.hash(),
+                _ => 0,
+            };
+            let Some(link) = &mut self.party.link else { return true };
+            let Some(pads) = link.next(state) else { break };
+            let step = Input { pads, ..Default::default() };
+            let phase = if raid {
+                self.within.step(pads);
+                (self.within.over > 0).then_some(Phase::Result(self.within.over))
+            } else if let Some(f) = &mut self.game {
+                audio::tick(f, &step);
+                audio::speech(data, f);
+                f.finished().then_some(f.phase)
+            } else if let Some(m) = &mut self.party.melee {
+                audio::melee(m, &step);
+                m.finished().then_some(m.f.phase)
+            } else {
+                None
+            };
+            if matches!(phase, Some(Phase::Result(n)) if n >= REST) {
+                if let Some(l) = &mut self.party.link {
+                    l.back_to_lobby();
+                }
+                self.party.melee = None;
+                self.party.row = 0;
+                self.go(Page::Network);
+                break;
+            }
+        }
+        true
+    }
+
+    pub(super) fn melee_tick(&mut self, data: &Catalog, input: &Input) {
+        let Some(m) = &mut self.party.melee else { return self.go(Page::Menu) };
+        let paused = m.f.paused;
+        let event = audio::melee(m, input);
+        if paused != m.f.paused {
+            sdk::duck(m.f.paused);
+            sdk::release_keys();
+        }
+        match event {
+            Event::Leave => {
+                self.party.melee = None;
+                self.lineup(Step::Fighters);
+                self.go(Page::Party);
+            }
+            Event::Continue => {
+                self.set_party(data);
+                self.fight_party();
+            }
+            _ => {}
+        }
+    }
+}
+impl Fight {
+    // The two CPU seats of an online match must not repeat every time.
+    fn set_seed(&mut self, seed: u32) {
+        self.reseed(seed);
+        self.difficulty = 1;
+        self.controls = [fight::ranked::Settings::new(1); 2];
+    }
+}

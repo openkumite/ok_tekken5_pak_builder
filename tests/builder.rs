@@ -1,4 +1,5 @@
-//! No image or game data is required by CI. Set T5_DISC to test the real pipeline.
+//! No image or game data is required by CI. Set T5_DISC to test the real pipeline,
+//! and T4_DISC as well to add the arenas of the optional second disc.
 use anyhow::Result;
 use kumite_pak::Pak;
 use ok_pak_common::builder::{Files, InputKind, PakBuilder, Source, Sources};
@@ -14,10 +15,23 @@ use std::{
 };
 
 fn build(id: &str, path: Option<&Path>, dest: &Path, stop: bool, skip: &[&str]) -> Result<()> {
+    build_with(id, path, None, dest, stop, skip)
+}
+
+fn build_with(
+    id: &str,
+    path: Option<&Path>,
+    arenas: Option<&Path>,
+    dest: &Path,
+    stop: bool,
+    skip: &[&str],
+) -> Result<()> {
     let mut from = Sources::new();
-    if let Some(path) = path {
+    for (input, path) in [(GAME.id, path), ("t4", arenas)] {
+        let Some(path) = path else { continue };
+        let skip = if input == "t4" { &skip[..0] } else { skip };
         let files = Files::at(path, InputKind::Image)?;
-        from.insert(GAME.id.into(), Source { files, skip: skip.iter().map(|s| s.to_string()).collect() });
+        from.insert(input.into(), Source { files, skip: skip.iter().map(|s| s.to_string()).collect() });
     }
     build_file(&Tekken5, id, &from, dest, &|_| {}, &|| stop, &AtomicU64::default())
 }
@@ -25,10 +39,12 @@ fn build(id: &str, path: Option<&Path>, dest: &Path, stop: bool, skip: &[&str]) 
 #[test]
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
-    let [disc] = game.inputs else { panic!("expected one image") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 4, env!("CARGO_PKG_VERSION")));
+    let [disc, arenas] = game.inputs else { panic!("expected two images") };
+    assert_eq!((game.id, game.data, game.version), ("t5", 6, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "unlocks"]);
+    assert_eq!((arenas.id, arenas.required, arenas.kind), ("t4", false, InputKind::Image));
+    assert_eq!(arenas.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music"]);
     let wasm = Tekken5.logic();
     assert!(wasm.starts_with(b"\0asm"));
     for export in ["kumite_api", "kumite_start", "kumite_tick", "kumite_draw"] {
@@ -61,7 +77,7 @@ fn failure_and_cancellation_are_atomic() -> Result<()> {
     Ok(())
 }
 
-fn verify(path: &Path, music: bool, locked: Option<bool>) -> Result<()> {
+fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Result<()> {
     let mut pak = Pak::open(BufReader::new(File::open(path)?))?;
     pak.verify()?;
     assert_eq!(pak.manifest().id, GAME.id);
@@ -162,12 +178,12 @@ fn verify(path: &Path, music: bool, locked: Option<bool>) -> Result<()> {
     if let Some(locked) = locked {
         assert_eq!(index["locked"], locked);
     }
-    assert_eq!(index["combat"]["version"], 11);
+    assert_eq!(index["combat"]["version"], 13);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
     for (key, count) in [
-        ("stages", 18),
+        ("stages", if arenas { 31 } else { 18 }),
         ("fighters", 80),
         ("items", 693),
         ("pictures", 123),
@@ -175,6 +191,11 @@ fn verify(path: &Path, music: bool, locked: Option<bool>) -> Result<()> {
         ("music", if music { 42 } else { 0 }),
     ] {
         assert_eq!(index[key].as_array().unwrap().len(), count, "{key}");
+    }
+    for (id, stage) in index["stages"].as_array().unwrap().iter().enumerate() {
+        let file = stage["file"].as_str().unwrap();
+        assert_eq!(file.starts_with("t4/arenas/"), id >= 18, "{file}");
+        assert_eq!(stage["air"].is_object(), id >= 18, "{file}");
     }
     let cloth: Vec<_> = index["fighters"].as_array().unwrap().iter().filter_map(|c| c.get("cloth")).collect();
     assert_eq!(cloth.len(), 74);
@@ -194,10 +215,10 @@ fn verify(path: &Path, music: bool, locked: Option<bool>) -> Result<()> {
             Value::Array(list) => list.iter().for_each(|x| collect(x, paths)),
             Value::Object(map) => {
                 for (key, x) in map {
-                    if matches!(key.as_str(), "file" | "portrait" | "parts")
+                    if matches!(key.as_str(), "file" | "portrait" | "parts" | "picture" | "music")
                         && let Some(path) = x.as_str()
                     {
-                        assert!(path.starts_with("t5/"), "{path}");
+                        assert!(["t5/", "t4/", "pictures/t4/"].iter().any(|p| path.starts_with(p)), "{path}");
                         paths.insert(format!("assets/{path}"));
                     } else {
                         collect(x, paths);
@@ -241,9 +262,13 @@ fn optional_disc_builds() -> Result<()> {
     let out = tmp.path().join("t5.pak");
     for skip in [&["music", "unlocks"][..], &[]] {
         build(GAME.id, Some(Path::new(&disc)), &out, false, skip)?;
-        verify(&out, !skip.contains(&"music"), Some(skip.contains(&"unlocks")))?;
+        verify(&out, !skip.contains(&"music"), false, Some(skip.contains(&"unlocks")))?;
         // Release the temporary pak before staging the next disc conversion.
         fs::remove_file(&out)?;
+    }
+    if let Some(arenas) = std::env::var_os("T4_DISC") {
+        build_with(GAME.id, Some(Path::new(&disc)), Some(Path::new(&arenas)), &out, false, &["music"])?;
+        verify(&out, false, true, Some(false))?;
     }
     Ok(())
 }
@@ -253,7 +278,8 @@ fn local_pak() -> Result<()> {
     if let Some(path) = std::env::var_os("OK_T5_PAK") {
         let pak = Pak::open(BufReader::new(File::open(&path)?))?;
         let music = pak.size("assets/t5/music/30.flac").is_some();
-        verify(Path::new(&path), music, None)?;
+        let arenas = pak.names()?.iter().any(|n| n.starts_with("assets/t4/arenas/"));
+        verify(Path::new(&path), music, arenas, None)?;
     }
     Ok(())
 }
