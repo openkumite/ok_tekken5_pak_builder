@@ -46,7 +46,7 @@ pub struct Land {
     // The books of the soldiers follow those of the fighters from here.
     pub first: usize,
     pub force: Force,
-    pub scripts: Vec<Rc<Stage>>,
+    pub scripts: Vec<Arc<Stage>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -237,7 +237,7 @@ pub struct Raid {
     pub door: bool,
     pub rules: Rules,
     pub terrain: Terrain,
-    pub land: Rc<Land>,
+    pub land: Arc<Land>,
     pub stage: usize,
     pub scene: Scene,
     pub clock: u32,
@@ -275,7 +275,7 @@ fn openers(b: &Book) -> Vec<(u16, f32)> {
 }
 
 impl Raid {
-    pub fn new(heroes: &[usize], bosses: [usize; STAGES], data: Rc<Combat>, land: Rc<Land>, seed: u32) -> Self {
+    pub fn new(heroes: &[usize], bosses: [usize; STAGES], data: Arc<Combat>, land: Arc<Land>, seed: u32) -> Self {
         let arena = data.arenas.len() - 1;
         let mut f = Fight::new(Mode::Versus, [heroes[0]; 2], data.clone(), arena);
         f.melee = true;

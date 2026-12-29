@@ -13,7 +13,7 @@ const FAR: f32 = 1000.;
 const SETTLE: usize = 180;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Sample {
+pub(crate) struct Sample {
     pub tick: u32,
     pub slot: u16,
     pub frame: u16,
@@ -21,12 +21,13 @@ pub(super) struct Sample {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Playback {
+pub(crate) enum Playback {
     Live,
     Record,
     Replay,
 }
 
+#[derive(Clone)]
 struct Driver {
     bone: usize,
     bind: Mat4,
@@ -40,7 +41,8 @@ struct Swing {
     push: Vec3,
 }
 
-pub(super) struct Simulation {
+#[derive(Clone)]
+pub(crate) struct Simulation {
     world: Vec<Mat4>,
     drivers: Vec<Driver>,
     rest: Vec<Mat4>,
@@ -103,7 +105,7 @@ fn aim(rest: Mat4, target: Vec3, limits: Option<&Joint>) -> Mat4 {
 }
 
 impl Simulation {
-    pub(super) fn new(rig: &Rig, data: &ModelData) -> Result<Self> {
+    pub(crate) fn new(rig: &Rig, data: &ModelData) -> Result<Self> {
         let count = data.joints.len();
         ensure!(count == data.inverse_bind.len(), "incomplete cloth binding");
         let mut loose = vec![false; count];
@@ -148,7 +150,16 @@ impl Simulation {
         })
     }
 
-    pub(super) fn apply(
+    pub(crate) fn shift(&mut self, by: Vec3) {
+        for m in &mut self.world {
+            m.w_axis += by.extend(0.);
+        }
+        for s in &mut self.state {
+            s.last += by;
+        }
+    }
+
+    pub(crate) fn apply(
         &mut self,
         rig: &Rig,
         data: &ModelData,
@@ -464,7 +475,7 @@ mod tests {
 
     #[test]
     fn disc_throw_keeps_every_costume_attached() -> Result<()> {
-        use crate::view::{BattlePose, Model};
+        use crate::view::{BattlePose, Model, place};
         use crate::{Catalog, Pick};
         use glam::Vec2;
         use kumite_sdk::{self as sdk, Call};
@@ -499,12 +510,12 @@ mod tests {
                         victim: Some(&grab.victim),
                         acting: &Default::default(),
                     };
-                    let raw = actor.battle(&data.combat.fighters[id], &data.combat.common, pose)?;
+                    let raw = actor.poser.battle(&actor.data, &data.combat.fighters[id], &data.combat.common, pose)?;
                     let [x, z] = grab.path[t][1];
                     let pos = -Vec2::new(f32::from(z), f32::from(x)) * 0.001;
-                    let mut bones = actor.place(raw, pos, Vec2::X)?;
+                    let mut bones = place(&actor.data, raw, pos, Vec2::X)?;
                     let stamp = Sample { tick: t as u32, slot, frame, cinematic: false };
-                    actor.drape(c, &mut bones, stamp, Playback::Live)?;
+                    actor.poser.drape(&actor.data, c, &mut bones, stamp, Playback::Live)?;
                     for (j, previous) in rig.joints.iter().zip(&mut last) {
                         let m = bones[j.bone] * bind[j.bone];
                         let parent = bones[j.parent] * bind[j.parent];

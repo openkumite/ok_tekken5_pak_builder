@@ -1,10 +1,11 @@
 //! A motion gallery and experimental local matches for the player's disc.
+#![cfg_attr(not(feature = "game"), allow(dead_code))]
 mod arcade;
 mod audio;
-mod book;
+pub mod book;
 mod drape;
 mod ending;
-mod fight;
+pub mod fight;
 mod force;
 mod glb;
 mod lineup;
@@ -16,7 +17,7 @@ mod script;
 mod story;
 mod terrain;
 mod ui;
-mod view;
+pub mod view;
 mod within;
 
 use anyhow::{Context, Result, ensure};
@@ -26,7 +27,7 @@ use fight::{
 };
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
 use serde::{Deserialize, Serialize};
-use std::rc::Rc;
+use std::sync::Arc;
 
 const MENU: [&str; 15] = [
     "STORY BATTLE",
@@ -81,7 +82,7 @@ struct CombatIndex {
     version: u32,
 }
 #[derive(Deserialize)]
-struct Catalog {
+pub struct Catalog {
     pack: String,
     format: u32,
     #[serde(default)]
@@ -102,9 +103,9 @@ struct Catalog {
     #[serde(skip)]
     roster: Vec<Person>,
     #[serde(skip)]
-    combat: Rc<book::Combat>,
+    combat: Arc<book::Combat>,
     #[serde(skip)]
-    land: Option<Rc<fight::raid::Land>>,
+    land: Option<Arc<fight::raid::Land>>,
 }
 #[derive(Deserialize)]
 struct ForceIndex {
@@ -167,7 +168,7 @@ struct Item {
     code: String,
     hides: Vec<String>,
 }
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Costume {
     cloth: Option<drape::Rig>,
     // That of the fighters of Tekken Tag Tournament.
@@ -226,7 +227,7 @@ impl ForceIndex {
                 && self.sounds.len() == 6,
             "Incomplete Tekken Force data"
         );
-        let scripts = self.stages.iter().map(|s| Ok(Rc::new(serde_json::from_slice(&read(&s.script)?)?)));
+        let scripts = self.stages.iter().map(|s| Ok(Arc::new(serde_json::from_slice(&read(&s.script)?)?)));
         let scripts = scripts.collect::<Result<_>>()?;
         // Their blows count on the health of Tekken 4.
         for m in force.soldiers.iter_mut().flat_map(|b| b.strikes.values_mut()).filter(|m| m.damage > 0) {
@@ -242,9 +243,9 @@ impl ForceIndex {
 }
 
 impl Catalog {
-    fn load() -> Result<Self> {
-        let bytes = sdk::file("assets/manifest.json").context("Missing converter manifest")?;
-        let mut data: Self = serde_json::from_slice(&bytes)?;
+    /// Reads what the converter lists.
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let mut data: Self = serde_json::from_slice(bytes)?;
         ensure!(
             data.pack == "t5" && data.format == 1 && data.stages.len() >= ARENAS && data.fighters.len() >= COSTUMES,
             "Rebuild this pak from the Tekken 5 USA disc"
@@ -274,6 +275,10 @@ impl Catalog {
             data.combat_index.as_ref().is_some_and(|c| c.version == book::VERSION),
             "Rebuild the pak from the disc for the new combat data"
         );
+        Ok(data)
+    }
+    fn load() -> Result<Self> {
+        let mut data = Self::parse(&sdk::file("assets/manifest.json").context("Missing converter manifest")?)?;
         let bytes = sdk::file("assets/t5/combat.t5")
             .context("Rebuild the pak with builder v0.6 or later for disc fight data")?;
         let mut combat: book::Combat = postcard::from_bytes(&bytes)?;
@@ -292,9 +297,9 @@ impl Catalog {
             data.roster[ROGER].count += usize::from(g.alex.is_some());
         }
         if let Some(index) = &data.force {
-            data.land = Some(Rc::new(index.load(&mut combat)?));
+            data.land = Some(Arc::new(index.load(&mut combat)?));
         }
-        data.combat = Rc::new(combat);
+        data.combat = Arc::new(combat);
         Ok(data)
     }
     // These positions are unavailable on a fresh USA save. Use the same
@@ -500,6 +505,9 @@ impl Default for Session {
         }
     }
 }
+// Disc IDs, including the alternate takes and stage-specific loops.
+const TRACK: [usize; ARENAS] = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 48, 49, 49, 30];
+
 impl Session {
     fn next_vs_streak(&self, side: usize) -> (usize, u16) {
         let previous = self.vs_streak.filter(|&(winner, _)| winner == side).map_or(0, |(_, count)| count);
@@ -526,10 +534,8 @@ impl Session {
         sdk::release_keys();
     }
     fn music(&mut self, data: &Catalog) {
-        // Disc IDs, including the alternate takes and stage-specific loops.
         const BORROWED: usize = 1000;
         const FORCED: usize = 2000;
-        const TRACK: [usize; ARENAS] = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 48, 49, 49, 30];
         let id = match self.page {
             Page::Menu | Page::Title | Page::Options => 60,
             Page::Party if matches!(self.party.lineup.step, lineup::Step::Mode | lineup::Step::Crew) => 60,
@@ -1175,6 +1181,7 @@ impl Game for App {
         }
     }
 }
+#[cfg(feature = "game")]
 sdk::game!(App);
 
 #[cfg(test)]

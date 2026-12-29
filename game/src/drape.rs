@@ -2,13 +2,13 @@
 //! in 60 Hz ticks, and angles in radians. Joint order is parent first.
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Rig {
     pub joints: Vec<Joint>,
     pub shapes: Vec<Shape>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Joint {
     pub bone: usize,
     pub parent: usize,
@@ -21,7 +21,7 @@ pub struct Joint {
     pub shapes: Vec<usize>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Shape {
     pub kind: u32,
     // Body bone, or the index of the other cloth joint for a string.
@@ -32,7 +32,7 @@ pub struct Shape {
 
 /// What moves the further bones of a fighter of Tekken Tag Tournament.
 /// Turns are quaternions, matrices have columns.
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Loose {
     pub strands: Vec<Strand>,
     pub bodies: Vec<Push>,
@@ -45,7 +45,7 @@ pub struct Loose {
 }
 
 /// Hair, belts, cloth and tails, parents first.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Strand {
     pub bone: usize,
     pub parent: usize,
@@ -64,7 +64,7 @@ pub struct Strand {
 }
 
 /// What a strand cannot go through.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Push {
     pub kind: u32,
     pub bone: usize,
@@ -72,14 +72,14 @@ pub struct Push {
     pub size: [f32; 3],
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Wings {
     pub bones: Vec<[usize; 2]>,
     // A turn and a size for each bone.
     pub frames: Vec<Vec<[f32; 7]>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Shade {
     pub bone: usize,
     pub parent: usize,

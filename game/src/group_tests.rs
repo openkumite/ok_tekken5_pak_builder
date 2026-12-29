@@ -342,10 +342,10 @@ fn an_address_never_leaves_its_range() {
     assert_eq!(Address::read(&[1; 5]), None);
 }
 
-fn disc_combat() -> Result<Option<Rc<Combat>>> {
+fn disc_combat() -> Result<Option<Arc<Combat>>> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(None) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    Ok(Some(Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?)))
+    Ok(Some(Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?)))
 }
 
 #[test]
@@ -398,7 +398,7 @@ fn borrowed_arenas_finish_every_four_player_match() -> Result<()> {
     if all == crate::ARENAS { Ok(()) } else { finish(data, crate::ARENAS..all) }
 }
 
-fn finish(data: Rc<Combat>, arenas: std::ops::Range<usize>) -> Result<()> {
+fn finish(data: Arc<Combat>, arenas: std::ops::Range<usize>) -> Result<()> {
     let (mut throws, mut walls, mut kos, mut longest) = (0, 0, 0, 0);
     for arena in arenas {
         for rule in [Rule::Teams, Rule::All] {

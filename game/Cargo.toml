@@ -10,7 +10,13 @@ publish.workspace = true
 crate-type = ["cdylib", "rlib"]
 doctest = false
 
+[features]
+default = ["game"]
+# the pak itself: without it, a part of another pak
+game = []
+
 [dependencies]
+ok_pak_common = { git = "https://github.com/openkumite/ok_pak_common", branch = "main" }
 ok_tekken5_converter = { git = "https://github.com/openkumite/ok_tekken5_converter", branch = "main", default-features = false }
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 anyhow.workspace = true

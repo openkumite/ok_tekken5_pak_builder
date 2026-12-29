@@ -4,7 +4,7 @@ use super::*;
 use crate::{book::Prop, fight::walls::Thud};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum State {
+pub(crate) enum State {
     Always,
     Intact(u8),
     Broken(u8),
@@ -66,7 +66,7 @@ pub(super) fn state(file: &str, name: &str, props: &[Prop], doors: &[Vec<u16>]) 
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Wear {
+pub struct Wear {
     pub broken: u32,
     // The place, direction and age in ticks of flying pieces.
     pub burst: Option<(Vec3, Vec2, u32)>,
@@ -82,7 +82,7 @@ impl Wear {
         let prop = f.thud.and_then(|t| t.prop).unwrap_or_default();
         Self { broken: f.broken, burst: burst.filter(|b| b.2 < FLIGHT), prop }
     }
-    pub(super) fn shows(&self, state: State) -> bool {
+    pub(crate) fn shows(&self, state: State) -> bool {
         match state {
             State::Always | State::Door(_) => true,
             State::Intact(k) => self.broken & (1 << k) == 0,

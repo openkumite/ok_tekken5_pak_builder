@@ -1174,6 +1174,7 @@ dependencies = [
  "kumite_assets",
  "kumite_pak",
  "kumite_sdk",
+ "ok_pak_common",
  "ok_tekken5_converter",
  "postcard",
  "serde",

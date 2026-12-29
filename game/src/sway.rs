@@ -11,6 +11,7 @@ const SETTLE: usize = 90;
 const OPEN: usize = 16;
 const BEAT: usize = 18;
 
+#[derive(Clone)]
 pub(super) struct Simulation {
     // Where every bone rests on its parent, and is in the world. In
     // millimetres.

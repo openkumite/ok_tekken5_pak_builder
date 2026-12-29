@@ -75,6 +75,7 @@ pub enum Cut {
     Victory(u16),
 }
 
+#[derive(Clone)]
 pub struct Ranked {
     pub story: bool,
     // Winner-indexed. A scripted result replaces the stock victory pose.

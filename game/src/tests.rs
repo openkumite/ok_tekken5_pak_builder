@@ -2,6 +2,7 @@ use super::*;
 use crate::book::{Book, Combat, Command, Link, Recording, Strike, Wall};
 use crate::fight::{Action, LIFE, Phase, PracticeMode};
 use sdk::Call;
+use std::rc::Rc;
 use std::{fs::File, io::BufReader};
 
 fn key(k: Key) -> Input {
@@ -13,7 +14,7 @@ fn pads(a: u16, b: u16) -> Input {
 fn mirror_pad(pad: u16) -> u16 {
     (pad & !(button::LEFT | button::RIGHT)) | ((pad & button::LEFT) << 1) | ((pad & button::RIGHT) >> 1)
 }
-fn example() -> Rc<Combat> {
+fn example() -> Arc<Combat> {
     let mut b = Book::default();
     for (id, buttons, directions, level, damage) in
         [(1, 1, 32, 5, 8), (2, 2, 32, 5, 12), (3, 4, 32, 2, 15), (4, 4, 14, 1, 13), (5, 8, 32, 2, 19)]
@@ -35,7 +36,7 @@ fn example() -> Rc<Combat> {
             cues: vec![1, 0, 1, 0],
         }],
     });
-    Rc::new(Combat { fighters: vec![b], arenas: vec![vec![]], ..Default::default() })
+    Arc::new(Combat { fighters: vec![b], arenas: vec![vec![]], ..Default::default() })
 }
 fn close(mode: Mode) -> Fight {
     let mut f = Fight::new(mode, [0, 0], example(), 0);
@@ -49,7 +50,7 @@ fn clean_hit_uses_the_close_record_only_in_range() {
     for (gap, expected) in [(1.04, (12, 150)), (1.14, (8, 100))] {
         let mut f = close(Mode::Practice);
         f.players[1].pos.x = f.players[0].pos.x + gap;
-        let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        let b = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0];
         b.strikes.get_mut(&1).unwrap().clean =
             Some(crate::book::CleanHit { distance: 1100, damage: 12, hit: Default::default() });
         f.tick(&pads(1, 0));
@@ -413,7 +414,7 @@ fn freestyle_guard_levels_and_quick_rolls() {
     for dummy in [6, 7] {
         let mut f = close(Mode::Practice);
         f.training.dummy = dummy;
-        let hit = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
+        let hit = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
         hit.knockdown = true;
         hit.frames = 12;
         for _ in 0..40 {
@@ -478,7 +479,7 @@ fn capture_replays_hit_stop_and_ignores_menu_controls() {
 fn defensive_drill_waits_for_select_and_mirrors_input() {
     use button::*;
     let mut f = close(Mode::Practice);
-    let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+    let b = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0];
     b.commands.push(Command {
         name: "Step".into(),
         notation: String::new(),
@@ -564,7 +565,7 @@ fn timeout_starts_only_the_winners_clip_after_follow_through() {
 #[test]
 fn long_knockout_recoil_finishes_before_victory() {
     let mut f = close(Mode::Versus);
-    let r = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
+    let r = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
     r.knockdown = true;
     r.frames = 50;
     r.slide = (48, 25);
@@ -625,7 +626,7 @@ fn practice_plays_button_sequence() {
 fn automatic_hit_keeps_time_and_buffered_input_takes_priority() {
     for (branch, second_frame, damage) in [(false, 15, 15), (true, 8, 12)] {
         let mut f = close(Mode::Practice);
-        let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        let b = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0];
         b.strikes.get_mut(&1).unwrap().automatic =
             Some(Link { buttons: 0, directions: 0, first: 8, last: 8, switch: 8, to: 3 });
         let m = b.strikes.get_mut(&3).unwrap();
@@ -657,7 +658,7 @@ fn automatic_hit_keeps_time_and_buffered_input_takes_priority() {
 #[test]
 fn knockdown_slides_and_plays_a_get_up_before_control_returns() {
     let mut f = close(Mode::Practice);
-    let r = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
+    let r = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().hit;
     r.knockdown = true;
     r.frames = 12;
     r.slide = (10, 70);
@@ -680,7 +681,7 @@ fn crouch_guard_counter_and_normal_hit_use_their_own_reactions() {
         (3, button::DOWN | 4, false, Action::Guard(0x8269, 15, true)),
     ] {
         let mut f = close(Mode::Practice);
-        let book = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        let book = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0];
         let reaction = |motion, frames| crate::book::Reaction { motion, frames, ..Default::default() };
         let mid = book.strikes.get_mut(&3).unwrap();
         mid.hit = reaction(0x8292, 12);
@@ -702,7 +703,7 @@ fn crouch_guard_counter_and_normal_hit_use_their_own_reactions() {
 fn grounded_hits_keep_the_landing_side_and_full_impulse() {
     for prone in [false, true] {
         let mut f = close(Mode::Practice);
-        let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+        let b = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0];
         let jab = b.strikes.get_mut(&1).unwrap();
         jab.hit = crate::book::Reaction { motion: 0x8049, frames: 16, knockdown: true, prone, ..Default::default() };
         let low = b.strikes.get_mut(&4).unwrap();
@@ -736,7 +737,7 @@ fn grounded_hits_keep_the_landing_side_and_full_impulse() {
 #[test]
 fn air_followup_selects_the_attacks_tumble() {
     let mut f = close(Mode::Practice);
-    let b = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0];
+    let b = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0];
     let m = b.strikes.get_mut(&1).unwrap();
     m.airborne = Some(crate::book::Reaction { motion: 0x8007, frames: 44, knockdown: true, ..Default::default() });
     f.players[1].action = Action::Jump(0);
@@ -772,7 +773,7 @@ fn relative_inputs_and_stage_geometry() {
     assert_eq!(moves::direction(button::DOWN | button::LEFT, 1), 8);
     assert_eq!(moves::direction(button::DOWN | button::LEFT, 0), 2);
     let mut f = close(Mode::Versus);
-    Rc::get_mut(&mut f.data).unwrap().arenas[0].push(Wall { a: [2., -4.], b: [2., 4.], normal: [-1., 0.] });
+    Arc::get_mut(&mut f.data).unwrap().arenas[0].push(Wall { a: [2., -4.], b: [2., 4.], normal: [-1., 0.] });
     for _ in 0..130 {
         f.tick(&pads(0, button::RIGHT));
     }
@@ -786,7 +787,7 @@ fn relative_inputs_and_stage_geometry() {
 fn neutral_recovery_finishes_the_clip_but_accepts_a_new_command() {
     for interrupt in [false, true] {
         let mut f = close(Mode::Practice);
-        let m = Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap();
+        let m = Arc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap();
         m.motion = 55;
         m.travel = vec![[0, 0]; 31];
         m.travel[26] = [0, 30];
@@ -815,7 +816,7 @@ fn neutral_recovery_finishes_the_clip_but_accepts_a_new_command() {
 fn deflected_hits_move_the_receiver_after_contact_on_either_side() {
     for side in 0..2 {
         let mut f = close(Mode::Versus);
-        let r = &mut Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&4).unwrap().hit;
+        let r = &mut Arc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&4).unwrap().hit;
         r.motion = 0x8292;
         r.frames = 10;
         r.push[0] = 200;
@@ -842,7 +843,7 @@ fn deflected_hits_move_the_receiver_after_contact_on_either_side() {
 fn disc_impact_clocks_spacing_and_face_up_recovery() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let jin = &data.fighters[10];
     let hook = &jin.strikes[&369];
     assert!(jin.strikes[&368].links.iter().any(|l| l.to == 369 && l.switch == 13));
@@ -930,7 +931,7 @@ fn disc_impact_clocks_spacing_and_face_up_recovery() -> Result<()> {
 fn disc_roster_and_commands() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let bank = ok_tekken5_converter::motion::Bank::parse(&data.common)?;
     // Every wall supporting the ring has the entire rest of the ring on
     // its inner side. One pair of end points has a 4mm seam on the disc.
@@ -2033,7 +2034,7 @@ fn roster_and_arena_selection_respect_the_builder_flag() {
 fn damage_trail_runs_through_hit_stop_and_stops_on_pause() {
     for damage in [25, 80] {
         let mut f = close(Mode::Practice);
-        Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().damage = damage;
+        Arc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&1).unwrap().damage = damage;
         for _ in 0..15 {
             f.tick(&pads(1, 0));
             if f.players[1].hp != LIFE {
@@ -2225,7 +2226,7 @@ fn versus_uses_both_disc_entrances_and_stops_skipped_dialogue() -> Result<()> {
 fn move_cues_are_present_and_whiffs_play_once_at_the_active_frame() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let manifest: Catalog = serde_json::from_slice(&pak.read("assets/manifest.json")?)?;
     for (id, book) in data.fighters.iter().enumerate() {
         // The fighters of the Tekken Tag disc have no scenes, and their voices
@@ -2283,7 +2284,7 @@ fn move_cues_are_present_and_whiffs_play_once_at_the_active_frame() -> Result<()
 fn guard_retains_the_move_contact_sound_on_either_side() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
     let sounds = calls.clone();
     sdk::set_handler(move |call| {
@@ -2330,7 +2331,7 @@ fn guard_retains_the_move_contact_sound_on_either_side() -> Result<()> {
 fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let sounds = Rc::new(std::cell::RefCell::new(vec![]));
     let calls = sounds.clone();
     sdk::set_handler(move |call| {
@@ -2369,8 +2370,8 @@ fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
 
 fn arcade_catalog() -> Catalog {
     let mut data = menu_catalog(false);
-    data.combat = Rc::new(Combat {
-        fighters: (0..33).map(|_| Rc::get_mut(&mut example()).unwrap().fighters.pop().unwrap()).collect(),
+    data.combat = Arc::new(Combat {
+        fighters: (0..33).map(|_| Arc::get_mut(&mut example()).unwrap().fighters.pop().unwrap()).collect(),
         arenas: vec![vec![]; 18],
         solid: vec![],
         props: vec![],
@@ -2575,7 +2576,7 @@ fn arcade_ko_preserves_hit_stop_recoil_and_a_single_decision() {
     f.enable_arcade(Settings::new(1));
     f.phase = Phase::Play;
     f.players[1].hp = 1;
-    let m = Rc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&4).unwrap();
+    let m = Arc::get_mut(&mut f.data).unwrap().fighters[0].strikes.get_mut(&4).unwrap();
     m.hit =
         crate::book::Reaction { motion: 0x8140, frames: 50, knockdown: true, slide: (24, 20), ..Default::default() };
     m.travel = vec![[0, 0]; 26];
@@ -2615,7 +2616,7 @@ fn arcade_finishing_throw_follows_both_paths_without_scoring_later_hits() {
     f.enable_arcade(fight::ranked::Settings::new(1));
     f.phase = Phase::Play;
     f.players[1].hp = 10;
-    Rc::get_mut(&mut f.data).unwrap().fighters[0].throws.push(Throw {
+    Arc::get_mut(&mut f.data).unwrap().fighters[0].throws.push(Throw {
         command: Sequence {
             states: vec![],
             prefix: vec![],
@@ -2782,7 +2783,7 @@ fn arcade_countdown_skips_zero_and_allows_a_last_digit_retry() {
 fn large_knockbacks_slide_on_closed_walls_and_transfer_blocked_spacing() {
     use glam::Vec2;
     let mut f = close(Mode::Versus);
-    Rc::get_mut(&mut f.data).unwrap().arenas[0] = vec![
+    Arc::get_mut(&mut f.data).unwrap().arenas[0] = vec![
         Wall { a: [2., -2.], b: [2., 2.], normal: [-1., 0.] },
         Wall { a: [2., 2.], b: [-2., 2.], normal: [0., -1.] },
     ];
@@ -2806,7 +2807,7 @@ fn large_knockbacks_slide_on_closed_walls_and_transfer_blocked_spacing() {
 fn throw_against_a_wall_uses_one_correction_for_both_fighters() {
     use crate::book::{Sequence, Throw};
     let mut f = close(Mode::Versus);
-    let data = Rc::get_mut(&mut f.data).unwrap();
+    let data = Arc::get_mut(&mut f.data).unwrap();
     data.arenas[0].push(Wall { a: [1., -4.], b: [1., 4.], normal: [-1., 0.] });
     data.fighters[0].throws.push(Throw {
         command: Sequence {
@@ -2984,7 +2985,7 @@ fn disc_hwoarang_reactions_and_kick_recoveries() -> Result<()> {
     use button::*;
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     // PCSX2, Hwoarang vs Feng at a 1.24 m gap. The four standing
     // strikes use two flinch motions with different pushback curves.
     for (pad, contact, motion, damage, sample, gap) in [
@@ -3041,7 +3042,7 @@ fn disc_hwoarang_right_stance_punches_and_kicks() -> Result<()> {
     use button::*;
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let book = &data.fighters[6];
     let right = book.alternate.as_ref().unwrap();
     assert_eq!((right.state, right.stand), (464, 175));
@@ -3092,7 +3093,7 @@ fn disc_hwoarang_direction_at_the_end_of_a_kick() -> Result<()> {
     use button::*;
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     // A held back direction bypasses the stance. Back pressed after
     // tick 28 moves away in stance. Forward loops until release.
     for (direction, start, release, checkpoints, gap) in [
@@ -3134,7 +3135,7 @@ fn disc_hwoarang_direction_at_the_end_of_a_kick() -> Result<()> {
 fn disc_hwoarang_stance_switch_on_either_controller() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     for side in 0..2 {
         for (key, id) in [(1, 536), (2, 538), (4, 542), (8, 546), (12, 479)] {
             let mut ids = [31; 2];
@@ -3209,7 +3210,7 @@ fn camera_tracks_retreat_and_does_not_overshoot_a_turn() {
 fn disc_jump_camera_follows_the_hips_and_settles_after_landing() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let mut f = Fight::new(Mode::Practice, [10, 16], data, 5);
     // PCSX2, Moonlit Wilderness. Align by the pose of motion 0x813f,
     // then continue tracking after control has returned to the player.
@@ -3314,7 +3315,7 @@ fn bevelled_wall_keeps_the_nearest_corner_in_either_mesh_order() {
     let corner = Vec2::new(1.72, 3. - 1.72 - 0.28 * std::f32::consts::SQRT_2);
     for _ in 0..2 {
         let mut f = close(Mode::Versus);
-        Rc::get_mut(&mut f.data).unwrap().arenas[0] = walls.clone();
+        Arc::get_mut(&mut f.data).unwrap().arenas[0] = walls.clone();
         f.players[0].pos = Vec2::ZERO;
         f.players[1].pos = corner + Vec2::new(2., 1.);
         f.space();
@@ -3550,7 +3551,7 @@ fn random_sessions_keep_a_valid_state() -> Result<()> {
 fn cornered(motion: u16, exits: Vec<crate::book::WallExit>, splat: crate::book::Splat) -> Fight {
     use crate::book::{Prop, Receiver};
     let mut f = close(Mode::Versus);
-    let data = Rc::get_mut(&mut f.data).unwrap();
+    let data = Arc::get_mut(&mut f.data).unwrap();
     data.arenas[0].push(Wall { a: [0.8, -4.], b: [0.8, 4.], normal: [-1., 0.] });
     data.props = vec![vec![
         Prop { min: [0.9, -0.5], max: [1.5, 0.5], height: 1., intact: vec![450], broken: vec![451], pieces: vec![] },
@@ -3625,7 +3626,7 @@ fn an_edge_of_the_ring_without_a_wall_has_no_wall_hit() {
     for (wall, hit) in [([0.9, -4., 0.9, 4.], true), ([0.9, 3., 0.9, 4.], false), ([2.5, -4., 2.5, 4.], false)] {
         let exit = WallExit { first: 1, last: 37, side: BACK, again: false, to: 9 };
         let mut f = cornered(0x8140, vec![exit], slump());
-        Rc::get_mut(&mut f.data).unwrap().solid = vec![vec![wall]];
+        Arc::get_mut(&mut f.data).unwrap().solid = vec![vec![wall]];
         let mut stuck = false;
         for t in 0..200 {
             f.tick(&pads(u16::from(t == 0), 0));
@@ -3721,7 +3722,7 @@ fn disc_wall_hits_work_for_every_fighter_and_arena() -> Result<()> {
     use glam::Vec2;
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let count: Vec<_> = data.props.iter().map(Vec::len).collect();
     println!("props {count:?}");
     assert_eq!(data.props.len(), data.arenas.len());
@@ -3797,7 +3798,7 @@ pub mod group;
 fn devil_fires_from_a_quiet_stand() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     // Only a pak with the Tekken Tag disc has this fighter.
     let fires = |b: &Book| b.techniques.iter().any(|t| t.input.to == 5209);
     let Some(devil) = data.fighters.iter().position(fires) else { return Ok(()) };
@@ -3831,7 +3832,7 @@ fn devil_fires_from_a_quiet_stand() -> Result<()> {
 fn a_round_on_the_floor() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     // Only a pak with the Tekken 3 disc has this fighter.
     let lies = |b: &Book| b.alternate.as_ref().is_some_and(|s| s.lies);
     let Some(id) = data.fighters.iter().position(lies) else { return Ok(()) };
@@ -3878,7 +3879,7 @@ fn a_round_on_the_floor() -> Result<()> {
 fn the_flights_answer_to_their_buttons() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
-    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     let mut seen = [0; crate::book::FLIGHTS.len()];
     for (id, b) in data.fighters.iter().enumerate().skip(FIGHTERS) {
         for (pad, mode) in [

@@ -2,7 +2,7 @@
 //! Fighter vertices have up to four joint influences. Crowd members each
 //! have their own skeleton, and share geometry in the original GLB.
 #[path = "acting.rs"]
-mod acting;
+pub(crate) mod acting;
 #[path = "batch.rs"]
 mod batch;
 #[path = "borrowed.rs"]
@@ -10,11 +10,11 @@ mod borrowed;
 #[path = "brawl.rs"]
 mod brawl;
 #[path = "cloth.rs"]
-mod cloth;
+pub(crate) mod cloth;
 #[path = "flight.rs"]
 mod flight;
 #[path = "gaze.rs"]
-mod gaze;
+pub(crate) mod gaze;
 #[path = "herd.rs"]
 mod herd;
 #[path = "layers.rs"]
@@ -46,7 +46,9 @@ use kumite_sdk::{
 };
 use ok_tekken5_converter::{helpers, math, motion, skeleton};
 pub use raid_view::{raid_lens, raid_shows};
-use scenery::{State, Wear};
+use scenery::State;
+pub use scenery::Wear;
+use std::sync::Arc;
 
 const PIRATES_COVE: &str = "arenas/06.glb";
 const POLAR_PARADISE: &str = "arenas/10.glb";
@@ -91,13 +93,14 @@ fn smooth(t: f32) -> f32 {
     t * t * (3. - 2. * t)
 }
 
-fn read(file: &str) -> Result<Vec<u8>> {
+pub(crate) fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
 }
 
 // Keep the impact materials outside the five model slots.
 const IMPACT: u32 = 5 * 4096;
-fn sparks(scene: &mut Scene, hit: crate::fight::Impact, knockout: bool) {
+/// The sprites of a hit, towards the camera, and which picture of the bank they show.
+pub fn burst(eye: Vec3, target: Vec3, hit: crate::fight::Impact, knockout: bool) -> (u32, Vec<Vertex>) {
     let age = f32::from(hit.age);
     let spray = !hit.blocked && !knockout;
     let radius = if spray {
@@ -107,7 +110,7 @@ fn sparks(scene: &mut Scene, hit: crate::fight::Impact, knockout: bool) {
     } else {
         0.22 + 0.073 * age.min(5.)
     };
-    let normal = (Vec3::from(scene.eye) - Vec3::from(scene.target)).normalize();
+    let normal = (eye - target).normalize();
     let right = Vec3::Y.cross(normal).normalize();
     let up = normal.cross(right);
     // Put the effect just in front of the contact, clear of the fist.
@@ -132,18 +135,23 @@ fn sparks(scene: &mut Scene, hit: crate::fight::Impact, knockout: bool) {
         if age < 10. {
             sprite(0.68, [1.5, 2.35, 1.9, alpha], 0.502, 0.998);
         }
-        IMPACT + 34 + u32::from(hit.age.min(14))
+        34 + u32::from(hit.age.min(14))
     } else {
         sprite(radius, color, 0.002, 0.998);
         // The red burst grows for about twenty frames. Play the last
         // four scattered frames at full speed as it dissipates.
         if hit.blocked {
-            IMPACT + 17 + u32::from(hit.age.min(15))
+            17 + u32::from(hit.age.min(15))
         } else {
-            IMPACT + u32::from(if hit.age < 22 { hit.age / 2 } else { hit.age - 10 }.min(15))
+            u32::from(if hit.age < 22 { hit.age / 2 } else { hit.age - 10 }.min(15))
         }
     };
-    scene.sparks = Some((texture, bytemuck::cast_slice(&vertices).to_vec()));
+    (texture, vertices)
+}
+fn sparks(scene: &mut Scene, hit: crate::fight::Impact, knockout: bool) {
+    let (picture, vertices) = burst(scene.eye.into(), scene.target.into(), hit, knockout);
+    scene.sparks = Some((IMPACT + picture, bytemuck::cast_slice(&vertices).to_vec()));
+    let age = f32::from(hit.age);
     // OpenKumite consumes (light color, world position), in that order.
     let light = if hit.blocked {
         [0.3, 0.6, 1.]
@@ -371,12 +379,18 @@ fn apply_palette(map: &crate::book::Swatch, shades: [u8; 3], rgba: &mut [u8]) ->
     Ok(())
 }
 
-struct Part {
+pub struct Part {
     id: u32,
     node: usize,
+    /// Index of its picture in the model.
+    pub image: usize,
+    pub surface: Surface,
+    pub dynamic: bool,
+    /// Its vertices are others than those of the last picture.
+    pub moved: bool,
     // A dynamic mesh has one source index per uploaded vertex.
-    source: Vec<usize>,
-    vertices: Vec<Vertex>,
+    pub source: Vec<usize>,
+    pub vertices: Vec<Vertex>,
     scroll: Vec2,
     layer: layers::Layer,
     skin: Option<usize>,
@@ -386,9 +400,9 @@ struct Part {
     // Centre of an above-ground scenery part. The camera can move
     // outside the ring, leaving fences and pillars in the foreground.
     obstacle: Option<Vec2>,
-    state: State,
-    // An actor's triangles, for its shadow on the floor sheets.
-    triangles: Vec<u32>,
+    pub(crate) state: State,
+    // The engine has them. An actor's stay for its shadow on the floor sheets.
+    pub indices: Vec<u32>,
     // The level triangles of a translucent mesh at the fighters' feet.
     sheet: Vec<[shade::Corner; 3]>,
     // How a door or a flying piece is moved in the vertices now.
@@ -404,13 +418,37 @@ struct Part {
     owners: Vec<usize>,
 }
 
-struct BattlePose<'a> {
-    receiving: bool,
-    slot: u16,
-    frame: u16,
-    looped: bool,
-    victim: Option<&'a [motion::Frame]>,
-    acting: &'a acting::Acting,
+impl Part {
+    /// It moves, or is not always seen.
+    pub fn changes(&self) -> bool {
+        self.dynamic || self.film || self.obstacle.is_some()
+    }
+}
+
+/// Where the camera looks at an arena from: from `toward` the point `mid` between the fighters.
+#[derive(Clone, Copy)]
+pub struct Front {
+    pub mid: Vec2,
+    pub toward: Vec2,
+    /// Leaves out what stands farther than this before them.
+    pub open: Option<f32>,
+}
+
+/// A picture and how it is sampled.
+pub struct Picture {
+    pub index: usize,
+    pub size: [u32; 2],
+    pub rgba: Vec<u8>,
+    pub filter: Filter,
+}
+
+pub(crate) struct BattlePose<'a> {
+    pub receiving: bool,
+    pub slot: u16,
+    pub frame: u16,
+    pub looped: bool,
+    pub victim: Option<&'a [motion::Frame]>,
+    pub acting: &'a acting::Acting,
 }
 
 struct Shared {
@@ -426,32 +464,52 @@ enum PoseId {
     Within(&'static str),
 }
 
+#[derive(Clone)]
 struct Blend {
     frame: u16,
     cinematic: bool,
     slot: PoseId,
-    from: Vec<model::Node>,
-    current: Vec<model::Node>,
+    // Turn and place of each node. Replays copy this on every tick.
+    from: Vec<(Quat, Vec3)>,
+    current: Vec<(Quat, Vec3)>,
 }
 
-struct Model {
-    shades: Option<[u8; 3]>,
-    shared: Option<Shared>,
+#[cfg(test)]
+impl Blend {
+    fn globals(&self, data: &ModelData) -> Vec<Mat4> {
+        let mut nodes = data.nodes.clone();
+        for (n, &(r, t)) in nodes.iter_mut().zip(&self.current) {
+            (n.r, n.t) = (r, t);
+        }
+        model::rest_globals(&nodes)
+    }
+}
+
+/// What a fighter's pose carries over from one tick to the next.
+#[derive(Clone, Default)]
+pub(crate) struct Poser {
+    shared: Option<Arc<Shared>>,
     blend: Option<Blend>,
     cloth: Option<cloth::Simulation>,
     sway: Option<sway::Simulation>,
+    facing: Vec2,
+    pub gaze: gaze::Tracker,
+}
+
+pub struct Model {
+    shades: Option<[u8; 3]>,
+    poser: Poser,
     shine: Vec<[f32; 4]>,
-    facing: std::cell::Cell<Vec2>,
-    gaze: gaze::Tracker,
     file: String,
-    data: ModelData,
-    parts: Vec<Part>,
+    pub data: ModelData,
+    pub parts: Vec<Part>,
+    pub pictures: Vec<Picture>,
     batches: Vec<batch::Batch>,
     materials: Vec<u32>,
     skins: Vec<Vec<(usize, Mat4)>>,
     herd: herd::Herd,
-    // Half the distance between the fighters.
-    half: f32,
+    /// Half the distance between the fighters.
+    pub half: f32,
     // Where the doors of a Tekken Force stage are. None: broken.
     doors: Vec<Option<Mat4>>,
     // The lens of the next picture, if nothing moves it after the arena.
@@ -459,6 +517,10 @@ struct Model {
 }
 impl Drop for Model {
     fn drop(&mut self) {
+        // The engine never got it.
+        if self.materials.is_empty() {
+            return;
+        }
         for part in &self.parts {
             scene::mesh(part.id, 0, Surface::Scenery, false, &[], &[]);
         }
@@ -468,6 +530,192 @@ impl Drop for Model {
         for &id in &self.materials {
             scene::material(id, [0, 0], Filter::Smooth, &[]);
         }
+    }
+}
+
+pub(crate) fn place(data: &ModelData, mut bones: Vec<Mat4>, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
+    // Remove root travel in the fight plane. Simulation controls spacing.
+    let hip = (*bones.first().context("missing hips")? * data.inverse_bind[0].inverse()).w_axis;
+    let place = Mat4::from_translation(Vec3::new(pos.x, 0., pos.y))
+        * Mat4::from_rotation_y(facing.x.atan2(facing.y))
+        * Mat4::from_translation(Vec3::new(-hip.x, 0., -hip.z));
+    for bone in &mut bones {
+        *bone = place * *bone;
+    }
+    Ok(bones)
+}
+
+impl Poser {
+    fn sample_clip(data: &ModelData, nodes: &mut [model::Node], name: &str, frame: u32, looped: bool) -> Result<()> {
+        let c = data.clips.get(name).with_context(|| format!("Missing {name}"))?;
+        let t = frame as f32 / 60.;
+        let t = if looped && c.duration > 0. { t % c.duration } else { t.min(c.duration) };
+        for ch in &c.channels {
+            let (a, b, f) = model::sample_index(&ch.times, t);
+            let n = &mut nodes[ch.node];
+            match &ch.track {
+                Track::T(v) => n.t = v[a].lerp(v[b], f),
+                Track::R(v) => n.r = v[a].slerp(v[b], f),
+                Track::S(v) => n.s = v[a].lerp(v[b], f),
+            }
+        }
+
+        Ok(())
+    }
+
+    fn within(&mut self, data: &ModelData, body: &crate::within::Body, hero: bool) -> Result<Vec<Mat4>> {
+        let (name, tick, looped) = body.motion(hero);
+        let mut nodes = data.nodes.clone();
+        Self::sample_clip(data, &mut nodes, name, tick, looped)?;
+        // Jump11 carries the jump in its hip channel. Remove the gameplay
+        // displacement before crossfading into an aerial attack, then add
+        // it once to the placed skeleton, including on the landing tick.
+        if name == "naco_jump11" {
+            let root = data.joints[2];
+            nodes[root].t.y -= body.height() * 1000.;
+        }
+        let receiving = matches!(name, "Tco_y_kao100" | "Tco_y_hara" | "naco_gurd2hm");
+        let bones = self.finish_pose(
+            data,
+            nodes,
+            PoseId::Within(name),
+            body.frame.min(u16::MAX as u32) as u16,
+            looped,
+            receiving,
+            false,
+        );
+        let mut bones = self.place(data, bones, body.pos, body.facing)?;
+        for m in &mut bones {
+            m.w_axis.y += crate::within::FLOOR + body.height();
+        }
+        Ok(bones)
+    }
+
+    // The common motions have no copies in the costume GLBs. Decode one
+    // clip on demand, then apply its local rotations to this fighter's rig.
+    pub fn battle(&mut self, data: &ModelData, book: &Book, common: &[u8], pose: BattlePose<'_>) -> Result<Vec<Mat4>> {
+        let BattlePose { slot, frame, looped, victim, acting, receiving } = pose;
+        let mut nodes = data.nodes.clone();
+        if slot & 0x8000 != 0 || victim.is_some() {
+            if self.shared.as_ref().is_none_or(|c| c.slot != slot) {
+                let bank = motion::Bank::parse(common)?;
+                let frames = if victim.is_some() {
+                    vec![]
+                } else {
+                    let offset = bank.offsets.get((slot & 0x7fff) as usize).context("unknown common motion")?;
+                    bank.decode(*offset)?
+                };
+                self.shared = Some(Arc::new(Shared {
+                    slot,
+                    frames,
+                    rig: skeleton::parse(&book.skeleton)?,
+                    scale: skeleton::scale(&book.skeleton)?,
+                }));
+            }
+            let c = self.shared.as_ref().context("missing shared clip")?;
+            let frames = victim.unwrap_or(&c.frames);
+            let count = frames.len();
+            let i = if looped { usize::from(frame) % count } else { usize::from(frame).min(count - 1) };
+            let (place, mut rot) = motion::pose(&frames[i], c.scale);
+            // The guests have none. Their further bones are clothes and hair.
+            if book.helpers != [0.; 5] {
+                rot.extend(helpers::turns_for(&c.rig, &rot, &book.helpers));
+            }
+            for (j, r) in rot {
+                if let Some(&k) = data.joints.get(j) {
+                    nodes[k].r = Quat::from_array(math::quat(r)).normalize();
+                }
+            }
+            nodes[data.joints[0]].t = place.into();
+        } else {
+            let name = format!("a_{slot:04}");
+            Self::sample_clip(data, &mut nodes, &name, u32::from(frame), looped)?;
+        }
+        if acting.shot.is_some() {
+            // Body export stores forward travel with the opposite sign.
+            // Cinematics use the unmodified stage-space root and lens.
+            nodes[data.joints[0]].t.z *= -1.;
+        }
+        acting.apply(&mut nodes, &data.joints);
+        Ok(self.finish_pose(data, nodes, PoseId::Battle(slot), frame, looped, receiving, acting.shot.is_some()))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_pose(
+        &mut self,
+        data: &ModelData,
+        mut nodes: Vec<model::Node>,
+        slot: PoseId,
+        frame: u16,
+        looped: bool,
+        receiving: bool,
+        cinematic: bool,
+    ) -> Vec<Mat4> {
+        // Blend joint-local poses before skinning so a switch never shortens
+        // a limb. During hit stop, repeated draws use the same source pose.
+        let history = self.blend.get_or_insert_with(|| Blend { frame, slot, cinematic, from: vec![], current: vec![] });
+        if cinematic || history.cinematic {
+            // A hard cut has no transition from the previous camera pose.
+            history.from.clear();
+            history.slot = slot;
+            history.cinematic = cinematic;
+        } else if history.slot != slot || (!looped && frame < history.frame) {
+            // Two consecutive impacts may restart the same reaction clip.
+            history.from = std::mem::take(&mut history.current);
+            history.slot = slot;
+        }
+        history.frame = frame;
+        if frame < 4 {
+            // The impact tick already held the previous pose. Apply
+            // the receiving hip height immediately and let the limbs
+            // reach the flinch over the first two ticks.
+            let t = ((frame + 1) as f32 * if receiving { 0.5 } else { 0.2 }).min(1.);
+            for (i, (n, prev)) in nodes.iter_mut().zip(&history.from).enumerate() {
+                n.r = prev.0.slerp(n.r, t);
+                if !receiving || i != data.joints[0] {
+                    n.t = prev.1.lerp(n.t, t);
+                }
+            }
+        }
+        history.current = nodes.iter().map(|n| (n.r, n.t)).collect();
+        let globals = model::rest_globals(&nodes);
+        data.joints.iter().zip(&data.inverse_bind).map(|(&j, ib)| globals[j] * *ib).collect()
+    }
+    pub fn place(&mut self, data: &ModelData, bones: Vec<Mat4>, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
+        self.facing = facing;
+        place(data, bones, pos, facing)
+    }
+    /// Everything went this far over the floor.
+    pub fn shift(&mut self, by: Vec3) {
+        if let Some(cloth) = &mut self.cloth {
+            cloth.shift(by * 1000.);
+        }
+    }
+    pub fn drape(
+        &mut self,
+        data: &ModelData,
+        costume: &crate::Costume,
+        bones: &mut [Mat4],
+        sample: Sample,
+        playback: Playback,
+    ) -> Result<()> {
+        if let Some(rig) = &costume.cloth {
+            if self.cloth.is_none() {
+                self.cloth = Some(cloth::Simulation::new(rig, data)?);
+            }
+            if let Some(sim) = &mut self.cloth {
+                sim.apply(rig, data, bones, sample, playback);
+            }
+        }
+        if let Some(rig) = &costume.loose {
+            if self.sway.is_none() {
+                self.sway = Some(sway::Simulation::new(rig, data)?);
+            }
+            if let Some(sim) = &mut self.sway {
+                sim.apply(rig, data, bones, sample, self.facing);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -569,25 +817,36 @@ impl Model {
             let bytes = read(path)?;
             maps = postcard::from_bytes(bytes.strip_prefix(b"T5CL").context("bad palette file")?)?;
         }
-        let mut bytes = read(file)?;
+        let outfit = outfit.map(|v| (v.0, &maps[..]));
+        let mut this = Self::parse(read(file)?, file, slot != 0, outfit, props, doors)?;
+        // The soldiers of Tekken Force share motions of their own.
+        let bare = matches!(slot, 0 | 3) || file.starts_with("t4/force/");
+        ensure!(bare || !this.data.clips.is_empty(), "Incomplete fighter {file}");
+        this.send(slot as u32 * 4096)?;
+        Ok(this)
+    }
+
+    /// Reads a model of the pak. `actor`: a fighter or an item one wears, not an arena.
+    pub(crate) fn parse(
+        mut bytes: Vec<u8>,
+        file: &str,
+        actor: bool,
+        outfit: Option<([u8; 3], &[crate::book::Swatch])>,
+        props: &[crate::book::Prop],
+        doors: &[Vec<u16>],
+    ) -> Result<Self> {
         let info = glb::prepare(&mut bytes)?;
         let data = ModelData::from_glb(&bytes).map_err(|e| anyhow!("{file}: {e}"))?;
         drop(bytes);
-        let actor = slot != 0;
         ensure!(!data.prims.is_empty() && data.prims.len() < 4096 && data.images.len() < 4096, "Invalid model {file}");
-        let base = slot as u32 * 4096;
         let mut this = Self {
             shades: outfit.map(|v| v.0),
-            shared: None,
-            blend: None,
-            cloth: None,
-            sway: None,
+            poser: Poser::default(),
             shine: vec![],
-            facing: std::cell::Cell::new(Vec2::Y),
-            gaze: Default::default(),
             file: file.into(),
             data,
             parts: vec![],
+            pictures: vec![],
             batches: vec![],
             materials: vec![],
             skins: vec![],
@@ -622,7 +881,7 @@ impl Model {
         let mut opacity = vec![0.; looks.len()];
         for (i, mut im) in m.images.drain(..).enumerate() {
             let Some(mat) = looks[i] else { continue };
-            if let Some((shades, _)) = outfit
+            if let Some((shades, maps)) = outfit
                 && let Some(name) = mat["name"].as_str().and_then(|s| s.strip_prefix("tex_"))
                 && let Ok(id) = u32::from_str_radix(name, 16)
                 && let Some(map) = maps
@@ -653,14 +912,12 @@ impl Model {
             if let Some((sheet, grid)) = films.remove(&i) {
                 (im, grids[i]) = (sheet, grid);
             }
-            let id = base + i as u32;
             if let Some(Some(span)) = spans.get(i).filter(|_| !fixed) {
                 let scroll_y = mat["extras"]["scroll"][1].as_f64().unwrap_or_default();
                 layers[i] = layers::Layer::prepare(&mut im, span.clone(), scroll_y != 0.);
             }
-            let filter = layers[i].filter();
-            ensure!(scene::material(id, [im.width, im.height], filter, &im.rgba), "Cannot load texture in {file}");
-            this.materials.push(id);
+            let (size, filter) = ([im.width, im.height], layers[i].filter());
+            this.pictures.push(Picture { index: i, size, rgba: im.rgba, filter });
         }
         if foreign {
             // How much of the light on the floor comes from the sheet. Black
@@ -691,14 +948,10 @@ impl Model {
                 this.skins.push(palette);
             }
         } else {
-            // The soldiers of Tekken Force share motions of their own.
-            let bare = slot == 3 || file.starts_with("t4/force/");
-            ensure!(!m.joints.is_empty() && (bare || !m.clips.is_empty()), "Incomplete fighter {file}");
+            ensure!(!m.joints.is_empty(), "Incomplete fighter {file}");
         }
         // One mesh for each texture of a fighter.
         let joined = if actor { garments(m)? } else { (0..m.prims.len()).map(|i| vec![i]).collect() };
-        // The pieces of the arena that can share a mesh.
-        let mut still = Vec::new();
         for (i, joined) in joined.iter().enumerate() {
             let p = &m.prims[joined[0]];
             let node = p.node as usize;
@@ -801,11 +1054,6 @@ impl Model {
                     v.color = [v.color[0] / most, v.color[1] / most, v.color[2] / most, v.color[3] * rules.gain];
                 }
             }
-            let id = base + i as u32;
-            ensure!(
-                scene::mesh(id, base + texture as u32, surface, dynamic, &vertices, &indices),
-                "Rejected mesh in {file}"
-            );
             let source = if dynamic { source } else { vec![] };
             // A crowd member stands where its bones are, not its mesh.
             let obstacle = if let Some(k) = skin.filter(|_| foreign) {
@@ -848,23 +1096,13 @@ impl Model {
                 let radius = vertices.iter().map(|v| at.distance(v.pos.into())).fold(0., f32::max);
                 Some(batch::Ball { at, radius })
             };
-            if !dynamic && surface == Surface::Scenery {
-                let points: Vec<_> = vertices.iter().map(|v| Vec3::from(v.pos)).collect();
-                // The camera hides what stands on its own side.
-                let side = obstacle.map(|c| (c.to_angle() * 4. / std::f32::consts::PI).floor() as i32);
-                let key = (state == State::Always && !film && rules.steady()).then_some((texture, side));
-                still.push((
-                    this.parts.len(),
-                    (key, batch::Shape::new(&points, &indices)),
-                    vertices.clone(),
-                    indices.clone(),
-                ));
-            }
-            let vertices = if dynamic { vertices } else { vec![] };
-            let triangles = if actor { indices } else { vec![] };
             this.parts.push(Part {
-                id,
+                id: i as u32,
                 node,
+                image: texture,
+                surface,
+                dynamic,
+                moved: false,
                 source,
                 vertices,
                 scroll,
@@ -875,7 +1113,7 @@ impl Model {
                 plant,
                 obstacle,
                 state,
-                triangles,
+                indices,
                 sheet,
                 pose: Mat4::IDENTITY,
                 away: false,
@@ -886,12 +1124,47 @@ impl Model {
                 owners,
             });
         }
-        let first = base + joined.len() as u32;
-        this.join(still, base, first);
-        let m = &mut this.data;
         m.indices.clear();
         m.prims.clear();
         Ok(this)
+    }
+
+    // Hand the parts and pictures to the engine. Only what is needed later
+    // stays here.
+    fn send(&mut self, base: u32) -> Result<()> {
+        for p in self.pictures.drain(..) {
+            let id = base + p.index as u32;
+            ensure!(scene::material(id, p.size, p.filter, &p.rgba), "Cannot load texture in {}", self.file);
+            self.materials.push(id);
+        }
+        // The pieces of the arena that can share a mesh.
+        let mut still = Vec::new();
+        for (i, p) in self.parts.iter_mut().enumerate() {
+            p.id += base;
+            ensure!(
+                scene::mesh(p.id, base + p.image as u32, p.surface, p.dynamic, &p.vertices, &p.indices),
+                "Rejected mesh in {}",
+                self.file
+            );
+            if p.surface == Surface::Actor {
+                continue;
+            }
+            let indices = std::mem::take(&mut p.indices);
+            if p.dynamic {
+                continue;
+            }
+            let vertices = std::mem::take(&mut p.vertices);
+            if p.surface == Surface::Scenery {
+                let points: Vec<_> = vertices.iter().map(|v| Vec3::from(v.pos)).collect();
+                // The camera hides what stands on its own side.
+                let side = p.obstacle.map(|c| (c.to_angle() * 4. / std::f32::consts::PI).floor() as i32);
+                let key = (p.state == State::Always && !p.film && p.rules.steady()).then_some((p.image, side));
+                still.push((i, (key, batch::Shape::new(&points, &indices)), vertices, indices));
+            }
+        }
+        let first = self.parts.last().map_or(base, |p| p.id + 1);
+        self.join(still, base, first);
+        Ok(())
     }
 
     // Give the engine the still pieces with the same texture as one mesh too.
@@ -926,157 +1199,22 @@ impl Model {
         }
     }
 
-    fn pose(&self, name: &str, frame: u32, looped: bool, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
+    fn pose(&mut self, name: &str, frame: u32, looped: bool, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
         let m = &self.data;
         let clip = m.clips.get(name).with_context(|| format!("Missing {name} in {}", self.file))?;
         let time = frame as f32 / 60.;
         let t = if looped && clip.duration > 0. { time % clip.duration } else { time.min(clip.duration) };
-        self.place(model::pose(m, Some(clip), t, false), pos, facing)
+        let bones = model::pose(m, Some(clip), t, false);
+        self.poser.place(m, bones, pos, facing)
     }
-    fn sample_clip(&self, nodes: &mut [model::Node], name: &str, frame: u32, looped: bool) -> Result<()> {
-        let c = self.data.clips.get(name).with_context(|| format!("Missing {name} in {}", self.file))?;
-        let t = frame as f32 / 60.;
-        let t = if looped && c.duration > 0. { t % c.duration } else { t.min(c.duration) };
-        for ch in &c.channels {
-            let (a, b, f) = model::sample_index(&ch.times, t);
-            let n = &mut nodes[ch.node];
-            match &ch.track {
-                Track::T(v) => n.t = v[a].lerp(v[b], f),
-                Track::R(v) => n.r = v[a].slerp(v[b], f),
-                Track::S(v) => n.s = v[a].lerp(v[b], f),
-            }
-        }
-
-        Ok(())
-    }
-
     fn within_pose(&mut self, body: &crate::within::Body, hero: bool) -> Result<Vec<Mat4>> {
-        let (name, tick, looped) = body.motion(hero);
-        let mut nodes = self.data.nodes.clone();
-        self.sample_clip(&mut nodes, name, tick, looped)?;
-        // Jump11 carries the jump in its hip channel. Remove the gameplay
-        // displacement before crossfading into an aerial attack, then add
-        // it once to the placed skeleton, including on the landing tick.
-        if name == "naco_jump11" {
-            let root = self.data.joints[2];
-            nodes[root].t.y -= body.height() * 1000.;
-        }
-        let receiving = matches!(name, "Tco_y_kao100" | "Tco_y_hara" | "naco_gurd2hm");
-        let bones = self.finish_pose(
-            nodes,
-            PoseId::Within(name),
-            body.frame.min(u16::MAX as u32) as u16,
-            looped,
-            receiving,
-            false,
-        );
-        let mut bones = self.place(bones, body.pos, body.facing)?;
-        for m in &mut bones {
-            m.w_axis.y += crate::within::FLOOR + body.height();
-        }
-        Ok(bones)
+        self.poser.within(&self.data, body, hero)
     }
-
-    // The common motions have no copies in the costume GLBs. Decode one
-    // clip on demand, then apply its local rotations to this fighter's rig.
     fn battle(&mut self, book: &Book, common: &[u8], pose: BattlePose<'_>) -> Result<Vec<Mat4>> {
-        let BattlePose { slot, frame, looped, victim, acting, receiving } = pose;
-        let mut nodes = self.data.nodes.clone();
-        if slot & 0x8000 != 0 || victim.is_some() {
-            if self.shared.as_ref().is_none_or(|c| c.slot != slot) {
-                let bank = motion::Bank::parse(common)?;
-                let frames = if victim.is_some() {
-                    vec![]
-                } else {
-                    let offset = bank.offsets.get((slot & 0x7fff) as usize).context("unknown common motion")?;
-                    bank.decode(*offset)?
-                };
-                self.shared = Some(Shared {
-                    slot,
-                    frames,
-                    rig: skeleton::parse(&book.skeleton)?,
-                    scale: skeleton::scale(&book.skeleton)?,
-                });
-            }
-            let c = self.shared.as_ref().context("missing shared clip")?;
-            let frames = victim.unwrap_or(&c.frames);
-            let count = frames.len();
-            let i = if looped { usize::from(frame) % count } else { usize::from(frame).min(count - 1) };
-            let (place, mut rot) = motion::pose(&frames[i], c.scale);
-            // The guests have none. Their further bones are clothes and hair.
-            if book.helpers != [0.; 5] {
-                rot.extend(helpers::turns_for(&c.rig, &rot, &book.helpers));
-            }
-            for (j, r) in rot {
-                if let Some(&k) = self.data.joints.get(j) {
-                    nodes[k].r = Quat::from_array(math::quat(r)).normalize();
-                }
-            }
-            nodes[self.data.joints[0]].t = place.into();
-        } else {
-            let name = format!("a_{slot:04}");
-            self.sample_clip(&mut nodes, &name, u32::from(frame), looped)?;
-        }
-        if acting.shot.is_some() {
-            // Body export stores forward travel with the opposite sign.
-            // Cinematics use the unmodified stage-space root and lens.
-            nodes[self.data.joints[0]].t.z *= -1.;
-        }
-        acting.apply(&mut nodes, &self.data.joints);
-        Ok(self.finish_pose(nodes, PoseId::Battle(slot), frame, looped, receiving, acting.shot.is_some()))
+        self.poser.battle(&self.data, book, common, pose)
     }
-
-    fn finish_pose(
-        &mut self,
-        mut nodes: Vec<model::Node>,
-        slot: PoseId,
-        frame: u16,
-        looped: bool,
-        receiving: bool,
-        cinematic: bool,
-    ) -> Vec<Mat4> {
-        // Blend joint-local poses before skinning so a switch never shortens
-        // a limb. During hit stop, repeated draws use the same source pose.
-        let history = self.blend.get_or_insert_with(|| Blend { frame, slot, cinematic, from: vec![], current: vec![] });
-        if cinematic || history.cinematic {
-            // A hard cut has no transition from the previous camera pose.
-            history.from.clear();
-            history.slot = slot;
-            history.cinematic = cinematic;
-        } else if history.slot != slot || (!looped && frame < history.frame) {
-            // Two consecutive impacts may restart the same reaction clip.
-            history.from = std::mem::take(&mut history.current);
-            history.slot = slot;
-        }
-        history.frame = frame;
-        if frame < 4 {
-            // The impact tick already held the previous pose. Apply
-            // the receiving hip height immediately and let the limbs
-            // reach the flinch over the first two ticks.
-            let t = ((frame + 1) as f32 * if receiving { 0.5 } else { 0.2 }).min(1.);
-            for (i, (n, prev)) in nodes.iter_mut().zip(&history.from).enumerate() {
-                n.r = prev.r.slerp(n.r, t);
-                if !receiving || i != self.data.joints[0] {
-                    n.t = prev.t.lerp(n.t, t);
-                }
-            }
-        }
-        history.current = nodes;
-        let globals = model::rest_globals(&history.current);
-        self.data.joints.iter().zip(&self.data.inverse_bind).map(|(&j, ib)| globals[j] * *ib).collect()
-    }
-    fn place(&self, mut bones: Vec<Mat4>, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
-        let m = &self.data;
-        self.facing.set(facing);
-        // Remove root travel in the fight plane. Simulation controls spacing.
-        let hip = (*bones.first().context("missing hips")? * m.inverse_bind[0].inverse()).w_axis;
-        let place = Mat4::from_translation(Vec3::new(pos.x, 0., pos.y))
-            * Mat4::from_rotation_y(facing.x.atan2(facing.y))
-            * Mat4::from_translation(Vec3::new(-hip.x, 0., -hip.z));
-        for bone in &mut bones {
-            *bone = place * *bone;
-        }
-        Ok(bones)
+    fn place(&mut self, bones: Vec<Mat4>, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
+        self.poser.place(&self.data, bones, pos, facing)
     }
     fn drape(
         &mut self,
@@ -1085,24 +1223,12 @@ impl Model {
         sample: Sample,
         playback: Playback,
     ) -> Result<()> {
-        if let Some(rig) = &costume.cloth {
-            if self.cloth.is_none() {
-                self.cloth = Some(cloth::Simulation::new(rig, &self.data)?);
-            }
-            if let Some(sim) = &mut self.cloth {
-                sim.apply(rig, &self.data, bones, sample, playback);
-            }
+        if let Some(rig) = &costume.loose
+            && self.shine != rig.shine
+        {
+            self.shine.clone_from(&rig.shine);
         }
-        if let Some(rig) = &costume.loose {
-            if self.sway.is_none() {
-                self.sway = Some(sway::Simulation::new(rig, &self.data)?);
-                self.shine.clone_from(&rig.shine);
-            }
-            if let Some(sim) = &mut self.sway {
-                sim.apply(rig, &self.data, bones, sample, self.facing.get());
-            }
-        }
-        Ok(())
+        self.poser.drape(&self.data, costume, bones, sample, playback)
     }
     fn animate(&mut self, s: &mut Scene, bones: &[Mat4], hidden: &[String], tint: Option<[f32; 3]>) -> Result<()> {
         let m = &self.data;
@@ -1141,6 +1267,29 @@ impl Model {
     }
 
     fn stage(&mut self, s: &mut Scene, plane: Option<(Vec2, Vec2)>, wear: Wear) -> Result<()> {
+        // The Cove has long side walls. Keep their visible ends until the
+        // lens approaches the wall itself, even when both fighters move left.
+        let foreign = borrowed::is(&self.file);
+        let near = if foreign { borrowed::NEAR } else { 0.04 };
+        let limit = if foreign || self.file.ends_with(PIRATES_COVE) {
+            let [x, _, z] = s.eye;
+            plane.map_or(0., |(mid, _)| ((Vec2::new(x, z) - mid).length() - s.clip[0] - 1.15).max(0.))
+        } else {
+            0.
+        };
+        let front = plane.map(|(mid, toward)| Front { mid, toward, open: (s.clip[0] > near).then_some(limit) });
+        for i in self.scenery(s, front, wear)? {
+            let p = &self.parts[i];
+            ensure!(!p.moved || scene::mesh_move(p.id, &p.vertices), "Cannot animate scenery");
+            s.meshes.push(p.id);
+        }
+        Ok(())
+    }
+
+    /// Moves an arena on to the tick of this picture. Returns which of its parts are seen, in the order to draw them.
+    pub fn scenery(&mut self, s: &Scene, front: Option<Front>, wear: Wear) -> Result<Vec<usize>> {
+        let plane = front.map(|f| (f.mid, f.toward));
+        let mut shown = vec![];
         let sight = self.sight.take();
         let m = &self.data;
         let mut nodes = m.nodes.clone();
@@ -1163,16 +1312,7 @@ impl Model {
             }
         }
         let globals = model::rest_globals(&nodes);
-        // The Cove has long side walls. Keep their visible ends until the
-        // lens approaches the wall itself, even when both fighters move left.
         let foreign = borrowed::is(&self.file);
-        let near = if foreign { borrowed::NEAR } else { 0.04 };
-        let limit = if foreign || self.file.ends_with(PIRATES_COVE) {
-            let [x, _, z] = s.eye;
-            plane.map_or(0., |(mid, _)| ((Vec2::new(x, z) - mid).length() - s.clip[0] - 1.15).max(0.))
-        } else {
-            0.
-        };
         let mut moved = vec![Vec3::ZERO; self.skins.len()];
         if let Some((mid, toward)) = plane.filter(|_| !foreign && self.file.ends_with(POLAR_PARADISE)) {
             let lens = (Vec2::new(s.eye[0], s.eye[2]) - mid).length();
@@ -1187,7 +1327,8 @@ impl Model {
         }
         let eye = Vec3::from(s.eye);
         let mut sheets = vec![];
-        for p in &mut self.parts {
+        for (n, p) in self.parts.iter_mut().enumerate() {
+            p.moved = false;
             if !wear.shows(p.state) {
                 continue;
             }
@@ -1195,8 +1336,7 @@ impl Model {
             if opacity <= 1. / 255. {
                 continue;
             }
-            if let (Some((mid, toward)), Some(centre)) = (plane, p.obstacle)
-                && s.clip[0] > near
+            if let (Some(Front { mid, toward, open: Some(limit) }), Some(centre)) = (front, p.obstacle)
                 && (centre - mid).dot(toward) > limit
             {
                 continue;
@@ -1204,7 +1344,7 @@ impl Model {
             if p.film && nodes[p.node].s.x < 0.5 {
                 continue;
             }
-            if !p.vertices.is_empty() {
+            if p.dynamic {
                 let pose = match p.state {
                     State::Door(k) => match self.doors.get(usize::from(k)).copied().flatten() {
                         Some(pose) => pose,
@@ -1246,7 +1386,7 @@ impl Model {
                     // A crowd of seventy is too much for every frame. Each
                     // third of it moves in turn.
                     if foreign && p.posed && !(k as u32 + s.tick).is_multiple_of(3) {
-                        s.meshes.push(p.id);
+                        shown.push(n);
                         continue;
                     }
                     p.posed = true;
@@ -1283,25 +1423,26 @@ impl Model {
                         v.uv = p.layer.uv(m.vertices[i].uv, p.scroll * seconds);
                     }
                 }
-                ensure!(!changed || scene::mesh_move(p.id, &p.vertices), "Cannot animate scenery");
+                p.moved = changed;
             }
-            push(s, &mut sheets, p, &globals, eye);
+            match far(p, &globals, eye) {
+                Some(far) => sheets.push((far, n)),
+                None => shown.push(n),
+            }
         }
         sheets.sort_by(|a, b| b.0.total_cmp(&a.0));
-        s.meshes.extend(sheets.into_iter().map(|p| p.1));
-        Ok(())
+        shown.extend(sheets.into_iter().map(|p| p.1));
+        Ok(shown)
     }
 }
 
 // See-through parts of a borrowed arena wait until all their distances are
 // known. The others keep the order of the file.
-fn push(s: &mut Scene, sheets: &mut Vec<(f32, u32)>, p: &Part, globals: &[Mat4], eye: Vec3) {
+fn far(p: &Part, globals: &[Mat4], eye: Vec3) -> Option<f32> {
     if let Some(sort) = p.rules.sort {
-        sheets.push((borrowed::far(sort, eye), p.id));
-    } else if p.rules.moves() && !p.rules.still() {
-        sheets.push((globals[p.node].w_axis.truncate().distance(eye), p.id));
+        Some(borrowed::far(sort, eye))
     } else {
-        s.meshes.push(p.id);
+        (p.rules.moves() && !p.rules.still()).then(|| globals[p.node].w_axis.truncate().distance(eye))
     }
 }
 
@@ -1521,7 +1662,7 @@ impl View {
         let sheets = stage.parts.iter().map(|p| (p.id, &p.sheet[..]));
         let shown: Vec<_> =
             actors.iter().flatten().flat_map(|m| &m.parts).filter(|p| s.meshes.contains(&p.id)).collect();
-        let casters = shown.into_iter().map(|p| (&p.vertices[..], &p.triangles[..]));
+        let casters = shown.into_iter().map(|p| (&p.vertices[..], &p.indices[..]));
         self.shade.draw(s, sheets, casters)
     }
 
@@ -1557,7 +1698,7 @@ impl View {
     /// Load at most one model that the session needs next. Android offers to
     /// close an app that answers no touch for ten seconds, and an arena with
     /// two fighters can take that long on a phone. True: nothing was missing.
-    pub fn prepare(&mut self, data: &Catalog, g: &Session) -> Result<bool> {
+    pub(crate) fn prepare(&mut self, data: &Catalog, g: &Session) -> Result<bool> {
         self.banks(data, g)?;
         if let Some(r) = g.raid() {
             return self.prepare_raid(data, g, r);
@@ -1572,7 +1713,7 @@ impl View {
         Ok(true)
     }
 
-    pub fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
+    pub(crate) fn draw(&mut self, data: &Catalog, g: &Session, aspect: f32) -> Result<Scene> {
         let mut s = Scene::new([0., 1.45, 4.], [0., 1., 0.], 0.62);
         s.clip = [0.04, 6000.];
         s.background = Some([29, 31, 42]);
@@ -2069,8 +2210,8 @@ impl View {
                 if preview && i == 1 {
                     self.studio.draw(&mut s, &fighter.data, &bones, facing)?;
                 } else {
-                    let aim = gaze::aim(&f.players[i], heads[i], heads[1 - i]);
-                    fighter.gaze.apply(&fighter.data, &mut bones, aim, sample, playback);
+                    let aim = gaze::aim(&f.players[i], heads[i], heads[1 - i].map(gaze::Head::focus));
+                    fighter.poser.gaze.apply(&fighter.data, &mut bones, aim, sample, playback);
                     fighter.drape(data.model(g.picks[i]), &mut bones, sample, playback)?;
                     let tint = f.analysis_tint(i);
                     fighter.animate(&mut s, &bones, &[], tint)?;
@@ -2571,10 +2712,10 @@ pub(crate) mod tests {
                 for i in 0..2 {
                     assert!(scene.meshes.iter().any(|&id| id as usize / 4096 == i + 1));
                     let m = view.slots[i + 1].as_ref().unwrap();
-                    let pose = m.blend.as_ref().unwrap();
+                    let pose = m.poser.blend.as_ref().unwrap();
                     assert!(pose.cinematic && pose.frame == t);
                     if i != side {
-                        let pelvis = model::rest_globals(&pose.current)[m.data.joints[0]].w_axis.truncate();
+                        let pelvis = pose.globals(&m.data)[m.data.joints[0]].w_axis.truncate();
                         assert!(pelvis.distance(Vec3::new(x, 1.724569, z)) < 0.00002, "{t} {pelvis:?}");
                     }
                 }
@@ -2617,7 +2758,7 @@ pub(crate) mod tests {
         use crate::fight::{Fight, Mode};
         let data =
             Combat { arenas: vec![vec![Wall { a: [-4., 2.], b: [4., 2.], normal: [0., -1.] }]], ..Default::default() };
-        let mut f = Fight::new(Mode::Versus, [0, 1], std::rc::Rc::new(data), 0);
+        let mut f = Fight::new(Mode::Versus, [0, 1], Arc::new(data), 0);
         let origin = Vec2::ZERO;
         assert_eq!(wall_camera(&f, origin, -Vec2::Y * 5.), (0.04, 0.));
         let (near, rise) = wall_camera(&f, origin, Vec2::Y * 5.);

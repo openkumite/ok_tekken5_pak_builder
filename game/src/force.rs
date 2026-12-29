@@ -5,7 +5,7 @@
 use glam::{Vec2, Vec3};
 use serde::Deserialize;
 use std::collections::{BTreeSet, VecDeque};
-use std::rc::Rc;
+use std::sync::Arc;
 
 pub const RECORDS: usize = 12;
 const ITEMS: usize = 10;
@@ -183,7 +183,7 @@ struct Way {
 }
 
 pub struct Rules {
-    pub stage: Rc<Stage>,
+    pub stage: Arc<Stage>,
     runs: [Vec<Vec<u16>>; 2],
     pub flags: [u16; 5],
     pub enemies: [Option<Enemy>; RECORDS],
@@ -241,7 +241,7 @@ pub fn crosses(a: Vec2, b: Vec2, [c, d]: [Vec2; 2]) -> bool {
 }
 
 impl Rules {
-    pub fn new(stage: Rc<Stage>, dice: u32, field: &Field, acts: &mut Vec<Act>) -> Self {
+    pub fn new(stage: Arc<Stage>, dice: u32, field: &Field, acts: &mut Vec<Act>) -> Self {
         let runs = [&stage.start, &stage.triggers].map(|lists| {
             let times = |s: &Sub| if s.times == 0 { u16::MAX } else { s.times };
             lists.iter().map(|l| l.subs.iter().map(times).collect()).collect()
@@ -804,7 +804,7 @@ mod tests {
         let Some(dir) = std::env::var_os("OK_T4_FORCE").map(std::path::PathBuf::from) else { return Ok(()) };
         for arena in 12..16 {
             let text = std::fs::read(dir.join(format!("stage_{arena}.json")))?;
-            let stage: Rc<Stage> = Rc::new(serde_json::from_slice(&text)?);
+            let stage: Arc<Stage> = Arc::new(serde_json::from_slice(&text)?);
             let mut acts = vec![];
             let mut field = Field { players: vec![Seen { hp: 100, ..Seen::default() }], ..Field::default() };
             let mut r = Rules::new(stage, 1, &field, &mut acts);

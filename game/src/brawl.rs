@@ -163,8 +163,8 @@ impl View {
         for (i, (mut bones, _, sample)) in placed.into_iter().enumerate() {
             let seat = &m.seats[i];
             let fighter = self.slots[i + 1].as_mut().context("missing placed fighter")?;
-            let aim = gaze::aim(&seat.player, heads[i], heads[seat.foe]);
-            fighter.gaze.apply(&fighter.data, &mut bones, aim, sample, Playback::Live);
+            let aim = gaze::aim(&seat.player, heads[i], heads[seat.foe].map(gaze::Head::focus));
+            fighter.poser.gaze.apply(&fighter.data, &mut bones, aim, sample, Playback::Live);
             fighter.drape(data.model(picks[i]), &mut bones, sample, Playback::Live)?;
             fighter.animate(s, &bones, &[], None)?;
         }

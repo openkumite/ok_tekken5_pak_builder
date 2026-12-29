@@ -47,7 +47,7 @@ impl Training {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Drill {
     // Map the visible row to its original command index.
     pub rows: Vec<usize>,

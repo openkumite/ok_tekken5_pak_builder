@@ -3,10 +3,13 @@ use crate::{
     book::{Book, Combat, Link, Reaction, Strike},
     moves,
 };
+use anyhow::{Context, Result};
 use glam::Vec2;
 use kumite_sdk::{Input, Key, button::*};
-use std::rc::Rc;
+use std::sync::Arc;
 
+#[path = "guest.rs"]
+pub mod guest;
 #[path = "melee.rs"]
 pub mod melee;
 #[path = "practice.rs"]
@@ -844,8 +847,19 @@ struct Tracking {
     pitch: f32,
 }
 
+pub(crate) struct Posed<'a> {
+    pub slot: u16,
+    pub frame: u16,
+    pub looped: bool,
+    pub receiving: bool,
+    pub facing: Vec2,
+    // The other's motion bank moves whoever is held or staggered by it.
+    pub victim: Option<&'a [ok_tekken5_converter::motion::Frame]>,
+}
+
+#[derive(Clone)]
 pub struct Fight {
-    jump_heights: std::cell::OnceCell<Vec<f32>>,
+    jump_heights: std::sync::OnceLock<Vec<f32>>,
     tracking: Option<Tracking>,
     pub ranked: Option<Box<ranked::Ranked>>,
     pub menu: ranked::Menu,
@@ -882,7 +896,7 @@ pub struct Fight {
     seed: u32,
     cpu: [u16; 2],
     think: [u8; 2],
-    pub data: Rc<Combat>,
+    pub data: Arc<Combat>,
     pub arena: usize,
     pub list: Option<usize>,
     pub selected: [usize; 2],
@@ -965,15 +979,20 @@ fn wall_shift(points: &[Vec2], walls: &[crate::book::Wall]) -> Vec2 {
     best.unwrap_or_default()
 }
 
+/// Where player two starts.
+// USA opening axes. The Pirate's Cove crane looks straight down
+// on a diagonal grid and settles with the ship behind player two.
+fn opening(arena: usize) -> Vec2 {
+    match arena {
+        5 => Vec2::Y,
+        6 => Vec2::from_angle(std::f32::consts::FRAC_PI_4),
+        _ => Vec2::X,
+    }
+}
+
 impl Fight {
-    pub fn new(mode: Mode, ids: [usize; 2], data: Rc<Combat>, arena: usize) -> Self {
-        // USA opening axes. The Pirate's Cove crane looks straight down
-        // on a diagonal grid and settles with the ship behind player two.
-        let origin = match arena {
-            5 => Vec2::Y,
-            6 => Vec2::from_angle(std::f32::consts::FRAC_PI_4),
-            _ => Vec2::X,
-        };
+    pub fn new(mode: Mode, ids: [usize; 2], data: Arc<Combat>, arena: usize) -> Self {
+        let origin = opening(arena);
         let mut players = [
             Player { by: ids[1], ..Player::new(ids[0], -origin) },
             Player { by: ids[0], ..Player::new(ids[1], origin) },
@@ -1058,6 +1077,43 @@ impl Fight {
         next.difficulty = self.difficulty;
         next.goal = self.goal;
         next
+    }
+    /// What a player shows now, before a cutscene has its say.
+    pub(crate) fn posed(&self, i: usize) -> Result<Posed<'_>> {
+        let (p, book) = (&self.players[i], self.book(i));
+        let other = &self.data.fighters[p.origin()];
+        let (slot, mut frame, receiving) = p.motion(book);
+        if p.action == Action::ProneRise && slot == 0x81b7 {
+            frame = frame.saturating_sub(5);
+        }
+        let still = matches!(
+            p.action,
+            Action::Idle | Action::Step(_) | Action::Block(_) | Action::CrouchWalk | Action::SideWalk(_)
+        );
+        let mut shown = Posed {
+            slot,
+            frame,
+            looped: still && !p.recovering() && self.pair.is_none(),
+            receiving: receiving && matches!(p.action, Action::Guard(..) | Action::Stun(..)) && p.frame > 0,
+            facing: p.facing(if i == 0 { self.axis() } else { -self.axis() }),
+            victim: None,
+        };
+        if let Some(pair) = self.pair {
+            let t = &self.book(pair.attacker).throws[pair.hand];
+            shown.facing = pair.axis;
+            if i == pair.attacker {
+                shown.slot = t.attacker;
+            } else {
+                (shown.slot, shown.victim) = (0xffff, Some(t.victim.as_slice()));
+            }
+        } else if let Action::Ground(Landing::Throw(hand)) = p.action
+            && slot == 0xffff
+        {
+            shown.victim = Some(&other.throws[hand].victim);
+        } else if receiving && slot & 0xc000 == 0x4000 {
+            shown.victim = Some(&other.reactions.get(&slot).context("Missing target reaction")?.frames);
+        }
+        Ok(shown)
     }
     pub fn axis(&self) -> Vec2 {
         (self.players[1].pos - self.players[0].pos).normalize_or(Vec2::X)

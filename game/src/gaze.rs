@@ -8,8 +8,8 @@ use std::collections::VecDeque;
 const NECK: usize = 5;
 const HEAD: usize = 6;
 
-pub(super) fn aim(p: &Player, own: Option<Head>, opponent: Option<Head>) -> Option<(Head, Vec2)> {
-    let (head, other) = (own?, opponent?);
+pub(crate) fn aim(p: &Player, own: Option<Head>, target: Option<Vec3>) -> Option<(Head, Vec2)> {
+    let (head, target) = (own?, target?);
     let angles = match p.action {
         Action::Idle
         | Action::Step(_)
@@ -22,7 +22,7 @@ pub(super) fn aim(p: &Player, own: Option<Head>, opponent: Option<Head>) -> Opti
         | Action::Guard(..)
         | Action::Attack(_)
         | Action::Jump(_)
-        | Action::Grab(_) => head.angles(other.focus()),
+        | Action::Grab(_) => head.angles(target),
         // Let the receiving pose control a flinch, fall or roll.
         // Release the previous correction over successive frames.
         _ => Vec2::ZERO,
@@ -31,7 +31,7 @@ pub(super) fn aim(p: &Player, own: Option<Head>, opponent: Option<Head>) -> Opti
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Head {
+pub(crate) struct Head {
     hips: Vec3,
     neck: Vec3,
     pivot: Vec3,
@@ -39,7 +39,7 @@ pub(super) struct Head {
     up: Vec3,
 }
 impl Head {
-    pub(super) fn read(data: &ModelData, bones: &[Mat4]) -> Option<Self> {
+    pub(crate) fn read(data: &ModelData, bones: &[Mat4]) -> Option<Self> {
         let world = |i: usize| Some(*bones.get(i)? * data.inverse_bind.get(i)?.inverse());
         let head = world(HEAD)?;
         Some(Self {
@@ -56,7 +56,7 @@ impl Head {
     fn target(self) -> Vec3 {
         self.pivot + self.up * 0.1
     }
-    fn focus(self) -> Vec3 {
+    pub(crate) fn focus(self) -> Vec3 {
         // A downed fighter can roll the head past the observer's feet.
         // Shift towards the chest as the spine goes horizontal. Use the
         // actual pose so the target moves continuously through a get-up.
@@ -105,8 +105,8 @@ impl Head {
 
 const LIMIT: Vec2 = Vec2::new(58f32.to_radians(), 62f32.to_radians());
 
-#[derive(Default)]
-pub(super) struct Tracker {
+#[derive(Clone, Default)]
+pub(crate) struct Tracker {
     branches: Vec<(usize, bool)>,
     previous: Option<(Sample, Vec2)>,
     history: VecDeque<(Sample, Vec2)>,
@@ -141,7 +141,7 @@ impl Tracker {
         angles
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &mut self,
         data: &ModelData,
         bones: &mut [Mat4],
@@ -178,6 +178,7 @@ impl Tracker {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::view::place;
 
     fn head() -> Head {
         Head { hips: Vec3::Y, neck: Vec3::Y * 1.4, pivot: Vec3::Y * 1.5, forward: Vec3::Z, up: Vec3::Y }
@@ -294,17 +295,17 @@ mod tests {
             let f = g.game.as_ref().unwrap();
             let head = |i: usize| -> anyhow::Result<Head> {
                 let actor = view.slots[i + 1].as_ref().unwrap();
-                let globals = super::super::model::rest_globals(&actor.blend.as_ref().unwrap().current);
+                let globals = actor.poser.blend.as_ref().unwrap().globals(&actor.data);
                 let raw =
                     actor.data.joints.iter().zip(&actor.data.inverse_bind).map(|(&j, ib)| globals[j] * *ib).collect();
                 let p = f.players[i];
                 let facing = p.facing(if i == 0 { f.axis() } else { -f.axis() });
-                let bones = actor.place(raw, p.pos, facing)?;
+                let bones = place(&actor.data, raw, p.pos, facing)?;
                 Ok(Head::read(&actor.data, &bones).unwrap())
             };
             let own = head(0)?;
             let other = head(1)?;
-            let (_, turn) = view.slots[1].as_ref().unwrap().gaze.previous.unwrap();
+            let (_, turn) = view.slots[1].as_ref().unwrap().poser.gaze.previous.unwrap();
             let (_, skull) = own.turn(turn);
             let gaze = skull.transform_vector3(own.forward);
             let target = (other.focus() - own.target()).normalize();
@@ -353,12 +354,12 @@ mod tests {
                     victim: None,
                     acting: &Default::default(),
                 };
-                let raw = actor.battle(book, &data.combat.common, pose)?;
-                let before = actor.place(raw, -Vec2::X, Vec2::X)?;
+                let raw = actor.poser.battle(&actor.data, book, &data.combat.common, pose)?;
+                let before = place(&actor.data, raw, -Vec2::X, Vec2::X)?;
                 let h = Head::read(&actor.data, &before).unwrap();
                 let target = Vec3::new(1., 1.55, 0.25);
                 let mut after = before.clone();
-                actor.gaze.apply(&actor.data, &mut after, Some((h, h.angles(target))), stamp(0), Playback::Live);
+                actor.poser.gaze.apply(&actor.data, &mut after, Some((h, h.angles(target))), stamp(0), Playback::Live);
                 let aimed = Head::read(&actor.data, &after).unwrap();
                 assert!(after.iter().all(|b| b.is_finite()));
                 assert!(aimed.neck.distance(h.neck) < 1e-5, "{}", c.name);

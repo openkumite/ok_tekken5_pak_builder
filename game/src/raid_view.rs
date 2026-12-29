@@ -199,8 +199,8 @@ impl View {
             let seat = &r.seats[i];
             let model = self.slots[slot].as_mut().context("missing placed fighter")?;
             if i < HEROES || i == BOSS {
-                let aim = gaze::aim(&seat.player, own, head(seat.foe));
-                model.gaze.apply(&model.data, &mut bones, aim, sample, Playback::Live);
+                let aim = gaze::aim(&seat.player, own, head(seat.foe).map(gaze::Head::focus));
+                model.poser.gaze.apply(&model.data, &mut bones, aim, sample, Playback::Live);
                 model.drape(data.model(g.raid_pick(r, i)), &mut bones, sample, Playback::Live)?;
             }
             // Charged fists glow.

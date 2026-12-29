@@ -79,7 +79,7 @@ fn places(arena: usize) -> [Vec2; SEATS] {
 
 impl Melee {
     // CPU marks the seats that nobody plays. Seats 0 and 2 are one team.
-    pub fn new(rule: Rule, ids: [usize; SEATS], cpu: [bool; SEATS], data: Rc<Combat>, arena: usize) -> Self {
+    pub fn new(rule: Rule, ids: [usize; SEATS], cpu: [bool; SEATS], data: Arc<Combat>, arena: usize) -> Self {
         let mut f = Fight::new(Mode::Versus, [ids[0], ids[1]], data, arena);
         f.melee = true;
         let at = places(arena);

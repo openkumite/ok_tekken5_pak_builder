@@ -173,10 +173,14 @@ fn bank(fighter: usize) -> usize {
     if fighter < crate::FIGHTERS { fighter } else { 60 + fighter - crate::FIGHTERS }
 }
 
+/// How loud a fighter speaks, and what else their moves sound like.
+pub(super) const VOICE: f32 = 11832. / 16384.;
+pub(super) const EFFECT: f32 = 0.25;
+
 fn cue(fighter: usize, side: usize, cue: book::Cue, at: u16, allow_voice: bool) {
     match cue {
         book::Cue::Voice(slot) if allow_voice => {
-            play(bank(fighter), usize::from(slot), 11832. / 16384., Some(1 + side as u8));
+            play(bank(fighter), usize::from(slot), VOICE, Some(1 + side as u8));
         }
         book::Cue::Voice(_) => {}
         book::Cue::Effect(24) => {
@@ -185,7 +189,7 @@ fn cue(fighter: usize, side: usize, cue: book::Cue, at: u16, allow_voice: bool) 
             let (pitch, gain) = [(0x4cb, 1181.), (0x486, 1271.), (0x510, 1271.)][usize::from(at / 10) % 3];
             pitched(35, 24, gain / 16384., pitch as f32 / 0x555 as f32, None);
         }
-        book::Cue::Effect(slot) => play(35, usize::from(slot), 0.25, None),
+        book::Cue::Effect(slot) => play(35, usize::from(slot), EFFECT, None),
     }
 }
 
@@ -244,14 +248,19 @@ fn kick(m: &book::Strike) -> bool {
     m.limbs.iter().any(|&v| matches!(v, 16 | 20))
 }
 
+fn layer(strike: &book::Strike) -> Option<(usize, f32)> {
+    let layer = strike.contact_sound?;
+    Some((usize::from(layer), if layer == 31 { 4679. } else { 3679. } / 16384.))
+}
 fn contact_layer(strike: &book::Strike) {
-    if let Some(layer) = strike.contact_sound {
-        let gain = if layer == 31 { 4679. } else { 3679. };
-        play(35, usize::from(layer), gain / 16384., None);
+    if let Some((slot, gain)) = layer(strike) {
+        play(35, slot, gain, None);
     }
 }
-
-// The voice and the whoosh of an attack as its clock passes them.
+/// What moves through the air at the first active frame.
+pub(super) fn whoosh(m: &book::Strike) -> (usize, f32) {
+    if kick(m) { (31, 4679. / 16384.) } else { (30, 3407. / 16384.) }
+}
 fn swing(book: &book::Book, who: usize, side: usize, p: &fight::Player, before: (Action, u16), voice: bool) {
     let (action, frame) = before;
     let Action::Attack(id) = p.action else { return };
@@ -268,17 +277,24 @@ fn swing(book: &book::Book, who: usize, side: usize, p: &fight::Player, before: 
     }
     // Whiffs in VS trigger one whoosh at the first active frame.
     if m.first > 0 && p.frame == m.first {
-        let (slot, gain) = if kick(m) { (31, 4679.) } else { (30, 3407.) };
-        play(35, slot, gain / 16384., None);
+        let (slot, gain) = whoosh(m);
+        play(35, slot, gain, None);
     }
 }
 
 fn impact(strike: Option<&book::Strike>, damage: u8) {
+    for (slot, gain) in blow(strike, damage, false) {
+        play(35, slot, gain, None);
+    }
+}
+/// What of bank 35 is heard where a blow lands, or a throw hurts, and how loud.
+pub(super) fn blow(strike: Option<&book::Strike>, damage: u8, blocked: bool) -> impl Iterator<Item = (usize, f32)> {
     let leg = strike.is_some_and(kick);
     // The two standing punches have distinct impact samples.
     // Limb 12 is the left hand, 8 the right.
     let hand = strike.filter(|m| m.level == 5 && m.first <= 12 && !leg).map(|m| m.limbs[0]);
     let effect = match (leg, damage) {
+        _ if blocked => 18,
         (false, _) if hand == Some(12) => 6,
         (false, _) if hand == Some(8) => 7,
         (_, 0..=5) => 2,
@@ -294,24 +310,23 @@ fn impact(strike: Option<&book::Strike>, damage: u8) {
         16 => 5905.,
         _ => 5087.,
     };
-    play(35, effect, gain / 16384., None);
-    if let Some(m) = strike {
-        contact_layer(m);
-    }
-    if leg && damage > 20 {
-        play(35, 11, 5087. / 16384., None);
-    }
+    let heavy = (leg && damage > 20 && !blocked).then_some((11, 5087. / 16384.));
+    std::iter::once((effect, gain / 16384.)).chain(strike.and_then(layer)).chain(heavy)
 }
 
 fn groan(fighter: usize, side: usize, damage: u8) {
+    let (voice, gain) = cry(fighter, damage);
+    play(bank(fighter), voice, gain, Some(1 + side as u8));
+}
+/// What somebody hurt this much says, from 18 on.
+pub(super) fn cry(fighter: usize, damage: u8) -> (usize, f32) {
     // Receiving voices are separate from the attacker's COM
     // list. Keep the old fallback outside the sampled banks.
-    let (voice, gain) = match fighter {
+    match fighter {
         8 => (10, 11832. / 16384.),
         16 => (if damage > 20 { 9 } else { 8 }, 11832. / 16384.),
         _ => (1, 0.54),
-    };
-    play(bank(fighter), voice, gain, Some(1 + side as u8));
+    }
 }
 
 // The same sounds for four fighters. Voices two and three share the

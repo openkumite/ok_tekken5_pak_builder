@@ -35,7 +35,7 @@ mod soldiers;
 mod story;
 mod within;
 use anyhow::{Context, Result, ensure};
-use ok_converter_common::io::Vfs;
+use ok_converter_common::io::{DiscFile, Vfs};
 use ok_pak_common::builder::{Game, Input, InputKind, Job, Out, Pak, PakBuilder, Part, Renamed, Sources};
 use ok_tekken5_converter::{archive::Disc, pack};
 
@@ -161,6 +161,31 @@ impl Tekken5 {
     }
 }
 
+// Another pak with these fighters has its own menus. It shows the portraits
+// and the impact sprites, and has no Customize.
+fn shared(path: &str) -> Option<String> {
+    destination(path).filter(|file| match file.strip_prefix("t5/textures/") {
+        // (the first is Jinpachi, who has no portrait)
+        Some(picture) => {
+            picture == "0082_42.png" || picture.starts_with("0017_") || ("0187".."0230").contains(&picture)
+        }
+        None => !file.starts_with("t5/items/") && !file.ends_with("_parts.glb"),
+    })
+}
+
+/// The fighters and arenas for another pak, into `files`, which reads back what it has. Each fighter's moves have a
+/// file of their own there.
+pub fn convert(image: &dyn DiscFile, job: &Job, files: &dyn Vfs) -> Result<()> {
+    (job.log)("[t5] Fighters, arenas and music");
+    pack::convert(&job.ctx(&Renamed { to: files, name: &shared }), image, &[])?;
+    let disc = Disc::open(image)?;
+    effects::add(&disc, files)?;
+    job.go()?;
+    (job.log)("[t5] Moves and voices");
+    let labels = serde_json::json!({ "ranks": [], "names": [], "speech": arcade::speech(&disc, files)? });
+    combat::add(&disc, files, false, labels, None, Default::default(), (None, None))
+}
+
 impl PakBuilder for Tekken5 {
     fn games(&self) -> &'static [Game] {
         &[GAME]
@@ -218,7 +243,7 @@ impl PakBuilder for Tekken5 {
             (job.log)("[t3] Preparing the fighters for Tekken 5");
         }
         let guests = (guests, visitors.then_some(&third as &dyn Vfs));
-        combat::add(&disc, &files, locked, labels, within, (levels, force), guests)?;
+        combat::add(&disc, &files, locked, labels, Some(within), (levels, force), guests)?;
         others.remove_all("")?;
         third.remove_all("")?;
         (job.log)("[t5] Writing the OpenKumite pak");

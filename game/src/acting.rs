@@ -8,14 +8,14 @@ use std::rc::Rc;
 // Both performances come from the lead actor's bank, even when P2
 // wins. Keep only the active bank and one decoded partner motion.
 #[derive(Default)]
-pub(super) struct Bank {
+pub(crate) struct Bank {
     file: String,
     bytes: Vec<u8>,
     partner: Option<(String, Rc<Vec<motion::Frame>>)>,
 }
 
 impl Bank {
-    pub(super) fn cast(&mut self, file: &str, side: usize, clip: &Clip, frame: u16) -> Result<[Acting; 2]> {
+    pub(crate) fn cast(&mut self, file: &str, side: usize, clip: &Clip, frame: u16) -> Result<[Acting; 2]> {
         if self.file != file {
             *self = Self { file: file.into(), bytes: read(file)?, partner: None };
         }
@@ -178,13 +178,13 @@ impl<'a> Motion<'a> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct Shot {
+pub(crate) struct Shot {
     eye: Vec3,
     target: Vec3,
     fov: f32,
 }
 impl Shot {
-    pub(super) fn apply(&self, scene: &mut Scene) {
+    pub(crate) fn apply(&self, scene: &mut Scene) {
         scene.eye = self.eye.into();
         scene.target = self.target.into();
         scene.fov = self.fov;
@@ -206,7 +206,7 @@ fn rotation([a, b, c]: [i16; 3]) -> Quat {
 }
 
 #[derive(Default)]
-pub(super) struct Acting {
+pub(crate) struct Acting {
     pub body: Option<Rc<Vec<motion::Frame>>>,
     pub shot: Option<Shot>,
     face: Option<[[i16; 3]; 38]>,
@@ -214,11 +214,11 @@ pub(super) struct Acting {
 }
 
 impl Acting {
-    pub(super) fn sample(bytes: &[u8], clip: &Clip, time: u16) -> Result<Self> {
+    pub(crate) fn sample(bytes: &[u8], clip: &Clip, time: u16) -> Result<Self> {
         Self::sample_at(bytes, clip.tracks.map(|id| (id, usize::from(time))))
     }
 
-    pub(super) fn story(bytes: &[u8], actor: &crate::script::Actor, time: u16) -> Result<Self> {
+    pub(crate) fn story(bytes: &[u8], actor: &crate::script::Actor, time: u16) -> Result<Self> {
         let current = actor.tracks.each_ref().map(|cues| {
             cues.iter()
                 .rev()
@@ -241,7 +241,7 @@ impl Acting {
         })
     }
 
-    pub(super) fn apply(&self, nodes: &mut [model::Node], joints: &[usize]) {
+    pub(crate) fn apply(&self, nodes: &mut [model::Node], joints: &[usize]) {
         if let Some(tracks) = &self.face
             && joints.len() >= 111
         {
@@ -281,6 +281,7 @@ impl Acting {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Catalog;
 
     #[test]
     fn repeated_deltas_absolute_keys_and_truncation() {

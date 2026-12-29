@@ -1663,7 +1663,8 @@ pub fn add(
     files: &dyn Vfs,
     locked: bool,
     mut arcade: serde_json::Value,
-    within: serde_json::Value,
+    // Without it the fighters are for another pak, which loads them singly.
+    within: Option<serde_json::Value>,
     (levels, force): (Vec<crate::arenas4::Level>, serde_json::Value),
     guests: (Option<&dyn Vfs>, Option<&dyn Vfs>),
 ) -> Result<()> {
@@ -1685,6 +1686,11 @@ pub fn add(
         arenas.push(if s.get(16) == Some(wall) { vec![] } else { walls(wall)? });
         let glb = files.read(&format!("t5/arenas/{i:02}.glb"))?;
         props.push(crate::props::read(i as usize, &glb).with_context(|| format!("reading props of arena {i}"))?);
+    }
+    if within.is_none() {
+        for (n, book) in fighters.drain(..).enumerate() {
+            files.write(&format!("t5/books/{n:02}.t5"), &postcard::to_allocvec(&book)?)?;
+        }
     }
     let mut index: serde_json::Value = serde_json::from_slice(&files.read("manifest.json")?)?;
     let stages = index["stages"].as_array_mut().context("no arena list")?;
@@ -1711,7 +1717,7 @@ pub fn add(
     files.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
     arcade["scenes"] = serde_json::json!(scenes);
     index["arcade"] = arcade;
-    index["within"] = within;
+    index["within"] = serde_json::json!(within);
     index["force"] = force;
     index["locked"] = locked.into();
     index["combat"] = serde_json::json!({"file":"t5/combat.t5","version":crate::book::VERSION});
