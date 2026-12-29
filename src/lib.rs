@@ -156,8 +156,7 @@ impl Tekken5 {
         let disc = job.disc(from, VISITORS)?;
         let dest = Renamed { to: files, name: &third::wanted };
         (job.log)("[t3] Converting the Tekken 3 disc for its fighters. This takes a few minutes");
-        let skip = ["endings", "opening", "movies", "music"];
-        ok_tekken3_converter::convert_all::convert_resumable(&job.ctx(&dest), disc.data()?, None, &skip, "")?;
+        third::convert(&job.ctx(&dest), disc.data()?)?;
         job.go()
     }
 }

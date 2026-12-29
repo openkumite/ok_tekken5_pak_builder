@@ -106,6 +106,7 @@ impl View {
         stage.stage(s, Some((m.lens.mid, m.lens.right.perp())), Wear::new(f))?;
         let picks = group_picks(g);
         let mut placed = Vec::with_capacity(SEATS);
+        let mut flights: Vec<Flight> = vec![];
         for (i, seat) in m.seats.iter().enumerate() {
             let p = &seat.player;
             let costume = data.model(picks[i]);
@@ -149,6 +150,13 @@ impl View {
                 b.w_axis.y += p.raise();
             }
             let head = if grip.is_none() { gaze::Head::read(&fighter.data, &bones) } else { None };
+            if let Action::Attack(id) = seat.player.action
+                && let Some(blow) = m.book(i).strikes.get(&id)
+                && let Some(head) = &head
+            {
+                let gap = seat.player.pos.distance(m.seats[seat.foe].player.pos);
+                flights.extend(Flight::of(blow, seat.player.frame, head.eyes(), facing, gap));
+            }
             placed.push((bones, head, Sample { tick: s.tick, slot, frame, cinematic: false }));
         }
         let heads: Vec<_> = placed.iter().map(|p| p.1).collect();
@@ -166,6 +174,7 @@ impl View {
         if let Some(hit) = f.thud {
             scenery::dust(s, hit, f.ticks);
         }
+        flight::draw(s, &flights);
         Ok(())
     }
 }

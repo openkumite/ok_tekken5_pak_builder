@@ -140,6 +140,9 @@ struct Guests {
     alex: Option<Costume>,
     // A costume with a name and a portrait of its own.
     other: Option<Other>,
+    // The pictures of beams and breath, by the number of the effect.
+    #[serde(default)]
+    flights: Vec<(u8, String)>,
 }
 #[derive(Deserialize)]
 struct Other {
@@ -689,7 +692,18 @@ impl Session {
         sdk::share_keyboard(mode == Mode::Versus);
         self.go(Page::Battle);
     }
+    // Who sits where in the current match.
+    fn seated(&self) -> Vec<Pick> {
+        let party = self.party.link.as_ref().map_or(self.party.picks, |l| l.setup.picks);
+        match self.page {
+            Page::Force => self.party.order.iter().map(|&seat| party[seat]).collect(),
+            Page::Melee => party.to_vec(),
+            _ if self.party.link.is_some() => party.to_vec(),
+            _ => self.picks.to_vec(),
+        }
+    }
     fn tick(&mut self, data: &Catalog, input: &Input) {
+        audio::wear(data, &self.seated());
         if matches!(self.page, Page::Party | Page::Network) {
             self.party_tick(data, input);
         } else if matches!(self.page, Page::Battle | Page::Melee | Page::Within | Page::Force)

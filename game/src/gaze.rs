@@ -50,6 +50,9 @@ impl Head {
             up: head.z_axis.truncate().try_normalize()?,
         })
     }
+    pub(super) fn eyes(&self) -> Vec3 {
+        self.target()
+    }
     fn target(self) -> Vec3 {
         self.pivot + self.up * 0.1
     }

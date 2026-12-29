@@ -11,6 +11,8 @@ mod borrowed;
 mod brawl;
 #[path = "cloth.rs"]
 mod cloth;
+#[path = "flight.rs"]
+mod flight;
 #[path = "gaze.rs"]
 mod gaze;
 #[path = "herd.rs"]
@@ -21,6 +23,7 @@ mod layers;
 mod mannequin;
 #[path = "raid_view.rs"]
 mod raid_view;
+use flight::Flight;
 #[path = "scenery.rs"]
 mod scenery;
 #[path = "shade.rs"]
@@ -325,6 +328,7 @@ pub fn portraits(data: &Catalog) -> Result<()> {
         }
     }
     if let Some(g) = &data.guests {
+        flight::load(&g.flights)?;
         let plates = [&g.names, &g.wins].map(|list| list.iter().map(|p| &p.file));
         let [names, wins] = plates;
         for (k, file) in g.faces.iter().enumerate() {
@@ -1752,6 +1756,7 @@ impl View {
             let mut wide = 0.;
             let entrance = f.entrance();
             let mut placed = [None, None];
+            let mut flights: Vec<Flight> = vec![];
             let mut heads = [None, None];
             if let Some((i, frame)) = entrance {
                 let t = f32::from(frame) / f32::from(f.intro_span(i));
@@ -2030,6 +2035,16 @@ impl View {
                 if playing && f.pair.is_none() {
                     heads[i] = gaze::Head::read(&fighter.data, &bones);
                 }
+                // The demonstrations show them as well.
+                if (playing || preview)
+                    && !awaiting
+                    && let Action::Attack(id) = p.action
+                    && let Some(m) = book.strikes.get(&id).filter(|m| m.flight != 0)
+                    && let Some(head) = gaze::Head::read(&fighter.data, &bones)
+                {
+                    let gap = f.players[0].pos.distance(f.players[1].pos);
+                    flights.extend(Flight::of(m, p.frame, head.eyes(), facing, gap));
+                }
                 let tick = if awaiting { g.time } else { s.tick };
                 points[i] = if acting.shot.is_some() {
                     let root = bones[0].transform_point3(Vec3::ZERO);
@@ -2068,6 +2083,7 @@ impl View {
             if let Some(hit) = f.thud {
                 scenery::dust(&mut s, hit, f.ticks);
             }
+            flight::draw(&mut s, &flights);
         } else if g.page == Page::Rankings {
             let angle = g.time as f32 * 0.0028;
             s.eye = [3.1 * angle.sin(), 1.32, 3.1 * angle.cos()];

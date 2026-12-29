@@ -982,7 +982,7 @@ fn disc_roster_and_commands() -> Result<()> {
         for (hand, buttons) in [5, 10].into_iter().enumerate() {
             let Some(t) = moves::Footwork::default().grab(b, buttons, 32).map(|t| &b.throws[t]) else {
                 // Dr. Bosconovitch has none on his disc.
-                assert!(i >= FIGHTERS && b.commands.is_empty(), "no throw {hand} for {i}");
+                assert!(i >= FIGHTERS && b.alternate.as_ref().is_some_and(|s| s.lies), "no throw {hand} for {i}");
                 continue;
             };
             assert!(!t.path.is_empty() && !t.victim.is_empty());
@@ -3823,6 +3823,99 @@ fn devil_fires_from_a_quiet_stand() -> Result<()> {
             assert_eq!(data.fighters[devil].strikes[&to].damage, damage);
             assert_eq!(life, LIFE - damage, "{to} misses at {gap}");
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_round_on_the_floor() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    // Only a pak with the Tekken 3 disc has this fighter.
+    let lies = |b: &Book| b.alternate.as_ref().is_some_and(|s| s.lies);
+    let Some(id) = data.fighters.iter().position(lies) else { return Ok(()) };
+    let floor = data.fighters[id].alternate.as_ref().unwrap().stand;
+    let start = || {
+        let mut f = Fight::new(Mode::Versus, [10, id], data.clone(), 0);
+        f.phase = Phase::Play;
+        f.players[0].pos = glam::Vec2::new(-0.5, 0.);
+        f.players[1].pos = glam::Vec2::new(0.5, 0.);
+        f
+    };
+    let slot = |f: &Fight| f.players[1].slot(&data.fighters[id]);
+    let mut f = start();
+    for _ in 0..200 {
+        f.tick(&pads(0, 0));
+        assert_eq!(slot(&f), floor, "does not stay down");
+    }
+    // Up and forward both end on the feet. Side two faces left.
+    for pad in [button::UP, button::LEFT] {
+        let mut f = start();
+        for n in 0..90 {
+            f.tick(&pads(0, if n < 30 { pad } else { 0 }));
+        }
+        assert_eq!(slot(&f), data.fighters[id].stand, "pad {pad} does not get up");
+    }
+    // A jab passes over him, and so does a throw. A low kick does not.
+    for (pad, hits) in [(1, false), (5, false), (button::DOWN | 8, true)] {
+        let mut f = start();
+        for n in 0..70 {
+            f.tick(&pads(if n < 3 { pad } else { 0 }, 0));
+        }
+        eprintln!("pad {pad:#x}: life {}", f.players[1].hp);
+        assert_eq!(f.players[1].hp < LIFE, hits, "pad {pad:#x}");
+    }
+    // Each round begins there.
+    let mut f = start();
+    f.next_round();
+    assert_eq!(slot(&f), floor);
+    Ok(())
+}
+
+// Beams, fire, gas, mist and breath come from the buttons of the lists.
+#[test]
+fn the_flights_answer_to_their_buttons() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Rc<Combat> = Rc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let mut seen = [0; crate::book::FLIGHTS.len()];
+    for (id, b) in data.fighters.iter().enumerate().skip(FIGHTERS) {
+        for (pad, mode) in [
+            (3u16, Mode::Practice),
+            (button::DOWN | 3, Mode::Practice),
+            (button::LEFT | 8, Mode::Practice),
+            // Only a round of VS begins on the floor.
+            (1, Mode::Versus),
+        ] {
+            let mut f = Fight::new(mode, [id, 10], data.clone(), 0);
+            f.phase = Phase::Play;
+            for n in 0..60 {
+                f.tick(&pads(if n < 4 { pad } else { 0 }, 0));
+                if let Action::Attack(a) = f.players[0].action {
+                    seen[usize::from(b.strikes[&a].flight)] |= 1 << (id - FIGHTERS);
+                }
+            }
+        }
+    }
+    eprintln!("{seen:?}");
+    // They reach a standing opponent at the distance of a round's start.
+    for (id, b) in data.fighters.iter().enumerate().skip(FIGHTERS) {
+        if b.strikes.values().any(|s| matches!(s.flight, 1 | 2 | 5)) {
+            let mut f = Fight::new(Mode::Versus, [id, 10], data.clone(), 0);
+            f.phase = Phase::Play;
+            let mut life = LIFE;
+            for n in 0..170 {
+                f.tick(&pads(if n < 4 { 3 } else { 0 }, 0));
+                life = life.min(f.players[1].hp);
+            }
+            eprintln!("{id}: life {life}");
+            assert!(life < LIFE, "the flight of {id} misses");
+        }
+    }
+    for (kind, name) in crate::book::FLIGHTS.iter().enumerate().skip(1) {
+        let known = data.fighters.iter().any(|b| b.strikes.values().any(|s| usize::from(s.flight) == kind));
+        assert_eq!(seen[kind] != 0, known, "{name}");
     }
     Ok(())
 }

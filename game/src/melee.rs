@@ -95,6 +95,12 @@ impl Melee {
             think: 0,
             settled: 0,
         });
+        let mut seats: [Seat; SEATS] = seats;
+        for s in &mut seats {
+            if let Some(book) = f.data.fighters.get(s.player.fighter) {
+                s.player.settle_down(book);
+            }
+        }
         let right = (at[1] - at[0]).normalize_or(Vec2::X);
         let lens = Lens { mid: Vec2::ZERO, right, width: 2.4 };
         let mut m = Self { f, seats, rule, grips: vec![], wins: [0; SEATS], lens, blows: vec![], online: false };

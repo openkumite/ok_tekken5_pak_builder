@@ -16,6 +16,13 @@ struct List {
     moves: Vec<(u8, String, String)>,
 }
 
+impl Lists {
+    /// The list of one fighter. Throws have the group 2.
+    pub fn one(moves: Vec<(u8, String, String)>) -> Self {
+        Self { lists: vec![List { moves }] }
+    }
+}
+
 const DB: u16 = DOWN | LEFT;
 const DF: u16 = DOWN | RIGHT;
 const ARROWS: [u16; 8] = [DB, DOWN, DF, LEFT, RIGHT, UP | LEFT, UP, UP | RIGHT];

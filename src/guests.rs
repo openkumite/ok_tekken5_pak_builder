@@ -437,9 +437,6 @@ impl<'a> Tag<'a> {
     }
 }
 
-// The place of an attack that is a beam from the eyes.
-const BEAM: usize = 24;
-
 /// The shortcuts of the moves that everybody has.
 #[derive(Clone, Copy)]
 struct Basics {
@@ -450,12 +447,41 @@ struct Basics {
     power: u16,
     win: u16,
     intro: u16,
+    // A second stance, on the floor.
+    floor: Option<u16>,
+    // What the things that fly are, by their number at the end of a limb.
+    flights: &'static [(usize, usize, u8)],
 }
-const TAG: Basics = Basics { stand: 58, crouch: 80, moves: 346, power: 61, win: 4770, intro: 4 };
+const TAG: Basics = Basics {
+    stand: 58,
+    crouch: 80,
+    moves: 346,
+    power: 61,
+    win: 4770,
+    intro: 4,
+    floor: None,
+    // Devil and True Ogre.
+    flights: &[(29, 24, BEAM), (20, 24, BREATH)],
+};
+// They follow the names in the game's book.
+const BEAM: u8 = 1;
+const FIRE: u8 = 2;
+const GAS: u8 = 3;
+const MIST: u8 = 4;
+const BREATH: u8 = 5;
 // The disc of Tekken 3 lists these in its rules. Dr. Bosconovitch has a
 // stance of his own, because his usual one is to lie on the floor.
-const THIRD: Basics = Basics { stand: 3, crouch: 40, moves: 342, power: 6, win: 3431, intro: 0 };
-const DOCTOR: Basics = Basics { stand: 40, crouch: 3583, ..THIRD };
+const THIRD: Basics = Basics {
+    stand: 3,
+    crouch: 40,
+    moves: 342,
+    power: 6,
+    win: 3431,
+    intro: 0,
+    floor: None,
+    flights: &[(17, 26, FIRE), (17, 27, GAS), (19, 25, MIST), (19, 28, MIST)],
+};
+const DOCTOR: Basics = Basics { stand: 40, crouch: 3583, floor: Some(3), ..THIRD };
 
 /// A fighter's own view of the tables.
 struct Fighter<'a> {
@@ -565,17 +591,22 @@ impl Fighter<'_> {
             if c.win_start > c.win_end || !self.playable(c.dest)? {
                 continue;
             }
-            let link = Link {
-                buttons,
-                directions: directions(c.cmd),
-                first: c.win_start,
-                last: c.win_end,
-                switch: c.exec,
-                to: c.dest,
-            };
-            let same = |l: &Link| (l.buttons, l.directions, l.first, l.last);
-            if !links.iter().any(|l| same(l) == same(&link)) {
-                links.push(link);
+            // With this mark, each of the buttons does it alone.
+            let either = c.cmd & 16 != 0 && buttons != 15;
+            let singles = [1, 2, 4, 8].into_iter().filter(|b| either && buttons & b != 0);
+            for buttons in singles.chain((!either).then_some(buttons)) {
+                let link = Link {
+                    buttons,
+                    directions: directions(c.cmd),
+                    first: c.win_start,
+                    last: c.win_end,
+                    switch: c.exec,
+                    to: c.dest,
+                };
+                let same = |l: &Link| (l.buttons, l.directions, l.first, l.last);
+                if !links.iter().any(|l| same(l) == same(&link)) {
+                    links.push(link);
+                }
             }
         }
         Ok(links)
@@ -678,9 +709,20 @@ impl Fighter<'_> {
     fn strike(&self, alias: u16) -> Result<Strike> {
         let m = self.named(alias)?;
         let frames = self.tag.motion(m.motion)?;
-        let [first, last] = [m.active[0], m.active[1].max(m.active[0])];
+        let [first, mut last] = [m.active[0], m.active[1].max(m.active[0])];
         let attack = m.attack.as_ref();
         let ends = attack.map_or([0; 2], |a| [a.bones.end0, a.bones.end1]);
+        let flights = self.basics.flights.iter();
+        let flight = flights.filter(|f| f.0 == self.body && f.1 == ends[0]).map(|f| f.2).next().unwrap_or(0);
+        // These two still strike after the move has let them go.
+        let lasts = match flight {
+            FIRE => 24,
+            GAS => 46,
+            _ => 0,
+        };
+        if first > 0 {
+            last = last.max((first + lasts).min(self.length(m)?.max(2) - 2));
+        }
         // Past the joints there are blades, tails and the things that fly.
         let (mut limbs, mut more) = ([0; 4], 0);
         for (limb, end) in limbs.iter_mut().zip(ends) {
@@ -698,11 +740,19 @@ impl Fighter<'_> {
             }
             c[2] += more;
         }
-        // A beam grows by 200 mm each tick.
-        if ends.contains(&BEAM) {
-            for (n, c) in baked.contacts.iter_mut().enumerate() {
-                c[2] = (600 + 200 * n as i32).min(12000) as i16;
+        for (n, c) in baked.contacts.iter_mut().enumerate() {
+            // True Ogre breathes down from the air, where he drifts back.
+            if flight == BREATH {
+                c[1] = c[1].min(1100);
             }
+            c[2] = match flight {
+                // Millimetres in each tick.
+                BEAM => 600 + 200 * n as i32,
+                FIRE => 500 + 128 * n as i32,
+                BREATH => (600 + 100 * n as i32).min(3000),
+                _ => continue,
+            }
+            .min(12000) as i16;
         }
         let end = self.length(m)?.max(last + 1);
         let mut out = Strike {
@@ -717,6 +767,7 @@ impl Fighter<'_> {
             end,
             links: self.links(m)?,
             automatic: self.follows(alias, m)?,
+            flight,
             ..Strike::default()
         };
         if first == 0 {
@@ -763,6 +814,7 @@ impl Fighter<'_> {
     // what the buttons do next.
     fn footwork(&self) -> Result<BTreeMap<u16, State>> {
         let mut todo = VecDeque::from([self.basics.stand, self.basics.crouch]);
+        todo.extend(self.basics.floor);
         let mut states = BTreeMap::new();
         while let Some(id) = todo.pop_front() {
             if states.contains_key(&id) {
@@ -901,8 +953,61 @@ impl Fighter<'_> {
         Ok(self.named(to)?.motion)
     }
 
+    // The stance on the floor and the plain ways to lie that follow it.
+    fn lying(&self, state: u16) -> Result<Vec<u16>> {
+        let mut all = vec![state];
+        while all.len() < 4 {
+            let next = self.end(self.named(all[all.len() - 1])?)?.dest;
+            if all.contains(&next) || self.get(next).is_none_or(|m| m.active[0] != 0) {
+                break;
+            }
+            all.push(next);
+        }
+        Ok(all)
+    }
+
+    // The stance on the floor. Forward gets up from it, back guards there.
+    fn floor(
+        &self,
+        state: u16,
+        states: &mut BTreeMap<u16, State>,
+        strikes: &BTreeMap<u16, Strike>,
+    ) -> Result<crate::book::Stance> {
+        let idle = self.named(state)?;
+        let graph = states.get_mut(&state).context("no stance on the floor")?;
+        graph.rest = state;
+        let to = |way: u16| graph.next.iter().find(|c| c.directions & way != 0 && c.to != state).map(|c| c.to);
+        let (up, guard) = (to(64).context("no way up")?, to(16).context("no guard on the floor")?);
+        graph.next.retain(|c| c.to == up || c.to == guard);
+        let mut after = vec![];
+        let lying = self.lying(state)?;
+        for &id in strikes.keys() {
+            if lying.contains(&self.end(self.named(id)?)?.dest) {
+                after.push(id);
+            }
+        }
+        if let Some(s) = states.get_mut(&guard) {
+            s.rest = state;
+        }
+        Ok(crate::book::Stance {
+            state,
+            stand: idle.motion,
+            body: stance(self.bones, self.scale, &self.tag.motion(idle.motion)?)?,
+            walk: [(up, self.named(up)?.motion), (guard, self.named(guard)?.motion)],
+            after,
+            lies: true,
+        })
+    }
+
     fn book(&self, common: &Bank) -> Result<Book> {
-        let states = self.footwork()?;
+        let mut states = self.footwork()?;
+        if let Some(floor) = self.basics.floor {
+            let mut more = vec![];
+            for id in self.lying(floor)?.into_iter().skip(1) {
+                more.extend(self.links(self.named(id)?)?);
+            }
+            states.get_mut(&floor).context("no stance on the floor")?.attacks.extend(more);
+        }
         let openers = self.links(self.named(self.basics.stand)?)?;
         let mut sequences: Vec<(Sequence, bool)> = vec![];
         let mut known = HashMap::new();
@@ -974,6 +1079,10 @@ impl Fighter<'_> {
                 }
             }
         }
+        let alternate = match self.basics.floor {
+            Some(state) => Some(self.floor(state, &mut states, &strikes)?),
+            None => None,
+        };
         let motion = |alias: u16| self.named(alias).map(|m| m.motion);
         let body = |alias: u16| stance(self.bones, self.scale, &self.tag.motion(motion(alias)?)?);
         Ok(Book {
@@ -988,6 +1097,7 @@ impl Fighter<'_> {
             win: motion(self.basics.win)?,
             intro: motion(self.basics.intro)?,
             base: self.basics.stand,
+            alternate,
             states,
             openers,
             strikes,
@@ -1437,6 +1547,7 @@ fn record(body: &mut Body, slot: u16, frames: &[Frame], scale: f32) -> Result<()
 // Every motion a book draws from the model's own clips.
 fn drawn(b: &Book) -> BTreeSet<u16> {
     let mut all: BTreeSet<u16> = [b.stand, b.crouch, b.win, b.intro].into_iter().chain(b.walk).chain(b.dash).collect();
+    all.extend(b.alternate.iter().flat_map(|s| [s.stand, s.walk[0].1, s.walk[1].1]));
     all.extend(b.strikes.values().map(|s| s.motion));
     all.extend(b.throws.iter().flat_map(|t| [t.grab, t.attacker]));
     all
@@ -1449,7 +1560,8 @@ pub fn wanted(path: &str) -> Option<String> {
     let data = path.strip_prefix("gamedata/").is_some_and(|p| data.iter().any(|d| p.starts_with(d)));
     let numbered = |dir: &str| path.strip_prefix(dir).and_then(|p| p.get(..3)?.parse::<u16>().ok());
     // Pictures 3 are the faces, the later ones the portraits.
-    let picture = numbered("pictures/").is_some_and(|n| n == 3 || (143..=182).contains(&n));
+    let picture = numbered("pictures/").is_some_and(|n| n == 3 || (143..=182).contains(&n))
+        || matches!(path, "pictures/effects/character_22.png" | "pictures/effects/character_31.png");
     let voice = numbered("audio/sfx/").is_some_and(|n| all_models().any(|m| m == n + 1));
     let body = ["model_", "hands_", "face_"].iter().find_map(|k| numbered(&format!("characters/{k}")));
     let body = body.is_some_and(|n| all_models().any(|m| m == n));
@@ -1515,8 +1627,32 @@ impl Voices {
     }
 }
 
+// The voices of one model, and where its sounds are.
+struct Speaker<'a> {
+    row: &'a Voices,
+    bank: u16,
+    first: u16,
+}
+impl Sounds {
+    fn voice(&self, model: u16) -> Result<Speaker<'_>> {
+        let bank = self.voice_banks.characters.iter().find(|c| c.model_record == model);
+        let bank = bank.context("fighter without a voice")?;
+        let row = self.voice_rows.rows.iter().find(|r| r.row == bank.voice_row).context("no voices")?;
+        let group = self.groups.entries.iter().find(|g| g.voice_row == Some(bank.voice_row));
+        Ok(Speaker { row, bank: bank.bank, first: group.context("no voices")?.first_id })
+    }
+}
+impl Speaker<'_> {
+    fn sound(&self, from: &dyn Vfs, code: usize) -> Result<Vec<u8>> {
+        let sample = self.row.codes.get(code).and_then(|c| c.checked_sub(self.first)).context("no such voice")?;
+        from.read(&format!("audio/sfx/{:03}/{sample:03}.wav", self.bank))
+    }
+}
+
 /// The voices of the guests have banks of their own behind those of the disc.
 const BANK: usize = 60;
+// Behind the most guests that a pak can have.
+const ANGEL_BANK: usize = BANK + 9;
 // Slot 1 is the cry of a hard hit. The others follow the disc's list.
 const CRY: usize = 1;
 const FIRST_VOICE: usize = 2;
@@ -1552,13 +1688,22 @@ fn speak(book: &mut Book, tag: &Tag, f: &Fighter, voices: &Voices) {
     }
 }
 
+// The pictures of what flies, as one sheet for each kind.
+fn flight(to: &dyn Vfs, index: &mut Value, kind: u8, sheet: &Picture) -> Result<()> {
+    let name = crate::book::FLIGHTS.get(usize::from(kind)).context("unknown effect")?;
+    let file = format!("flights/{name}.png");
+    to.write(&file, &sheet.write()?)?;
+    index["guests"]["flights"].as_array_mut().context("no fighters of other discs")?.push(json!([kind, file]));
+    Ok(())
+}
+
 /// How many fighters of other discs the pak has already.
 fn joined(index: &Value) -> usize {
     index["guests"]["tags"].as_array().map_or(0, Vec::len)
 }
 fn join(index: &mut Value, tag: &str, face: String, name: Value, win: Value) {
     if index["guests"].is_null() {
-        index["guests"] = json!({"tags": [], "faces": [], "names": [], "wins": []});
+        index["guests"] = json!({"tags": [], "faces": [], "names": [], "wins": [], "flights": []});
     }
     for (list, v) in [("tags", json!(tag)), ("faces", json!(face)), ("names", name), ("wins", win)] {
         if let Some(l) = index["guests"][list].as_array_mut() {
@@ -1619,6 +1764,8 @@ pub fn visitors(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index:
                     say(CRY, voices.codes[cry.context("no cry")?])?;
                     speak(&mut b, &tag, &f, &voices);
                     walls(&mut b, like);
+                    b.commands = crate::lists::commands(&crate::third::commands(from, id)?, 0, &b)
+                        .with_context(|| format!("listing the commands of {}", v.name))?;
                     book.insert(b)
                 }
             };
@@ -1637,6 +1784,11 @@ pub fn visitors(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index:
             }));
         }
         books.extend(book);
+    }
+    // Pairs of ticks show one of these cells each.
+    let sheet = Picture::read(&from.read("pictures/effects/atlas.png")?)?;
+    for (kind, cells) in [(FIRE, 96..109), (GAS, 109..136), (MIST, 136..163)] {
+        flight(to, index, kind, &sheet.cells(32, cells, 128)?)?;
     }
     Ok(books)
 }
@@ -1690,14 +1842,10 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
                         scale,
                     };
                     let mut b = f.book(common).with_context(|| format!("reading {}", g.name))?;
-                    let bank = sounds.voice_banks.characters.iter().find(|c| c.model_record == id);
-                    let bank = bank.context("fighter without a voice")?;
-                    let row = sounds.voice_rows.rows.iter().find(|r| r.row == bank.voice_row).context("no voices")?;
-                    let group = sounds.groups.entries.iter().find(|g| g.voice_row == Some(bank.voice_row));
-                    let first = group.context("no voices")?.first_id;
+                    let voice = sounds.voice(id)?;
+                    let row = voice.row;
                     let say = |slot: usize, code: usize| -> Result<()> {
-                        let sample = row.codes.get(code).and_then(|c| c.checked_sub(first)).context("no such voice")?;
-                        let bytes = from.read(&format!("audio/sfx/{:03}/{sample:03}.wav", bank.bank))?;
+                        let bytes = voice.sound(from, code)?;
                         to.write(&format!("t5/effects/{:02}_{slot:02}.flac", BANK + start + k), &wav(&bytes)?)
                     };
                     for code in 0..row.codes.len() {
@@ -1724,6 +1872,23 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
             to.write(&file, &body.out.finish()?)?;
             let mut portrait = portrait.clone();
             if id == ANGEL {
+                // Another number of cries than Devil has.
+                let own = sounds.voice(ANGEL)?;
+                let slots = sounds.voice(g.models[0])?;
+                let mut slot = FIRST_VOICE;
+                let mut before = 0;
+                for (kind, &count) in slots.row.counts.iter().enumerate() {
+                    let have = own.row.counts.get(kind).copied().filter(|&n| n > 0).context("no voice of Angel")?;
+                    for n in 0..count {
+                        let bytes = own.sound(from, usize::from(before + n % have))?;
+                        to.write(&format!("t5/effects/{ANGEL_BANK:02}_{slot:02}.flac"), &wav(&bytes)?)?;
+                        slot += 1;
+                    }
+                    before += have;
+                }
+                let cry = own.row.hurt.last().and_then(|h| h.first()).and_then(|&e| own.row.code(e));
+                let bytes = own.sound(from, cry.context("no cry")?)?;
+                to.write(&format!("t5/effects/{ANGEL_BANK:02}_{CRY:02}.flac"), &wav(&bytes)?)?;
                 let bust = art(front.portraits.get(ANGEL_BODY).context("no portrait of Angel")?)?;
                 portrait = save("portrait_angel", &plates::portrait(&bust))?;
                 let [name, win] = [("name_angel", Font::Name), ("win_angel", Font::Winner)].map(|(kind, font)| {
@@ -1741,6 +1906,10 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
         }
         books.extend(book);
     }
+    // The cells for the eyes, for the beam and for its end.
+    let sheet = |n: u8| Picture::read(&from.read(&format!("pictures/effects/character_{n}.png"))?);
+    flight(to, index, BEAM, &sheet(31)?.cells(128, 38..69, 128)?)?;
+    flight(to, index, BREATH, &sheet(22)?.cells(64, 41..71, 128)?)?;
     let extra = alex(from, to, find(ALEX)?, index).context("adding Alex")?;
     index["guests"]["alex"] = extra;
     Ok(books)
@@ -1859,11 +2028,11 @@ mod tests {
         let Some(path) = std::env::var_os("OK_T3") else { return Ok(()) };
         let files = ok_converter_common::io::StdFs(path.into());
         // The moveset, and the shortcuts of standing and crouching.
-        for (name, moveset, basics) in [("Gon", 19, THIRD), ("Dr. Bosconovitch", 18, DOCTOR)] {
+        for (name, body, moveset, basics) in [("Gon", 17, 19, THIRD), ("Dr. Bosconovitch", 19, 18, DOCTOR)] {
             let Basics { stand, crouch, .. } = basics;
             let (tag, aliases) = Tag::third(&files, moveset)?;
             let known = aliases.iter().flatten().count();
-            let f = Fighter { basics, tag: &tag, body: moveset, moveset, aliases, bones: &[], scale: 1. };
+            let f = Fighter { basics, tag: &tag, body, moveset, aliases, bones: &[], scale: 1. };
             for (id, posture) in [(stand, 0x1952), (crouch, 0x3129)] {
                 assert_eq!(f.named(id)?.posture.raw & 0xffff, posture, "{name} {id}");
             }
@@ -1885,13 +2054,13 @@ mod tests {
             assert_eq!(missing.count(), 0, "{name} lacks motions");
             let id = model;
             let m = Model { model: id, motion_scale: 4096., hands: None, face: None };
-            let body = super::model(&files, &m).with_context(|| format!("body of {name}"))?;
-            let legs = [16, 17].map(|b| body.bones[b].t.iter().map(|v| v * v).sum::<f32>().sqrt());
-            eprintln!("  {} bones, legs {legs:.0?}", body.bones.len());
+            let shape = super::model(&files, &m).with_context(|| format!("body of {name}"))?;
+            let legs = [16, 17].map(|b| shape.bones[b].t.iter().map(|v| v * v).sum::<f32>().sqrt());
+            eprintln!("  {} bones, legs {legs:.0?}", shape.bones.len());
             assert!(legs.iter().all(|l| *l > 100.));
             let Some((_, bytes)) = disc() else { continue };
             let common = Bank::parse(&bytes)?;
-            let f = Fighter { bones: &body.bones, ..f };
+            let f = Fighter { bones: &shape.bones, ..f };
             let b = f.book(&common).with_context(|| format!("book of {name}"))?;
             assert!(b.states.len() > 30 && b.strikes.len() > 90, "{name} lacks moves");
             eprintln!(
@@ -1908,6 +2077,20 @@ mod tests {
                     f.cancels(m).with_context(|| format!("{name} {a}"))?;
                 }
             }
+            let list = crate::lists::commands(&crate::third::commands(&files, model)?, 0, &b)?;
+            assert_eq!(list.len(), 20, "{name}");
+            for c in &list {
+                eprintln!("  {:<28} {:<24} {}", c.name, crate::moves::notation(c), crate::moves::status(&b, c));
+            }
+            for (id, s) in b.strikes.iter().filter(|s| s.1.flight != 0) {
+                eprintln!("  flight {} in {id}: {}..{} of {}", s.flight, s.first, s.last, s.end);
+            }
+            assert!(b.strikes.values().any(|s| s.flight != 0), "{name} breathes nothing");
+            if let Some(s) = &b.alternate {
+                eprintln!("  floor {} walk {:?}, {} moves end there", s.state, s.walk, s.after.len());
+                assert!(s.lies && s.after.len() > 20);
+            }
+            assert_eq!(b.alternate.is_some(), basics.floor.is_some());
         }
         Ok(())
     }
@@ -1928,7 +2111,8 @@ mod tests {
     // OK_TTT is the assets folder of the converted disc, OK_T5_COMBAT a combat.t5.
     fn disc() -> Option<(ok_converter_common::io::StdFs, Vec<u8>)> {
         let combat = std::fs::read(std::env::var("OK_T5_COMBAT").ok()?).ok()?;
-        let combat: crate::book::Combat = postcard::from_bytes(&combat).ok()?;
+        // An old one must not skip the tests.
+        let combat: crate::book::Combat = postcard::from_bytes(&combat).expect("OK_T5_COMBAT of another format");
         Some((ok_converter_common::io::StdFs(std::env::var("OK_TTT").ok()?.into()), combat.common))
     }
 

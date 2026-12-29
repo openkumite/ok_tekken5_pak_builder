@@ -1065,6 +1065,7 @@ impl Source<'_> {
             cues.push((tick(at), cue));
         }
         Ok(Strike {
+            flight: 0,
             cues,
             contact_sound,
             lean,
@@ -1496,6 +1497,7 @@ impl Source<'_> {
                 body: self.stance_body(idle)?,
                 walk: [walk(64)?, walk(16)?],
                 after,
+                lies: false,
             })
         } else {
             None

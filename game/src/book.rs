@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 14;
+pub const VERSION: u32 = 15;
 
 // Fighter samples and shared effects use separate banks on the disc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -125,6 +125,8 @@ pub struct Stance {
     pub body: Vec<Body>,
     pub walk: [(u16, u16); 2],
     pub after: Vec<u16>,
+    // This one is on the floor.
+    pub lies: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -231,7 +233,11 @@ pub struct Strike {
     pub crouch_guard: Reaction,
     pub grounded: [Reaction; 2],
     pub airborne: Option<Reaction>,
+    // What leaves the body: see FLIGHTS.
+    pub flight: u8,
 }
+/// The pictures of a flight, by its number: beam, fire, gas, mist, breath.
+pub const FLIGHTS: [&str; 6] = ["", "beam", "fire", "gas", "mist", "breath"];
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 pub struct CleanHit {

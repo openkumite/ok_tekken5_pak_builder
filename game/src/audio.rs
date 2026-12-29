@@ -7,6 +7,7 @@ use fight::{
     raid::{self, Raid},
     ranked::{Cut, READY_TICKS},
 };
+use std::sync::atomic::{AtomicU8, Ordering};
 
 pub(super) fn play(bank: usize, slot: usize, volume: f32, voice: Option<u8>) {
     pitched(bank, slot, volume, 1., voice)
@@ -157,6 +158,16 @@ impl Session {
     }
 }
 
+// The seats whose costume has a voice of its own.
+static OTHERS: AtomicU8 = AtomicU8::new(0);
+pub(super) fn wear(data: &Catalog, picks: &[crate::Pick]) {
+    let mask = picks.iter().enumerate().filter(|(_, p)| data.look(**p) == crate::OTHER).fold(0, |m, (i, _)| m | 1 << i);
+    OTHERS.store(mask, Ordering::Relaxed);
+}
+fn speaker(fighter: usize, seat: usize) -> usize {
+    if OTHERS.load(Ordering::Relaxed) >> seat & 1 == 1 { crate::OTHER } else { fighter }
+}
+
 // The voices of the guests come behind all banks of this disc.
 fn bank(fighter: usize) -> usize {
     if fighter < crate::FIGHTERS { fighter } else { 60 + fighter - crate::FIGHTERS }
@@ -182,7 +193,7 @@ pub(super) fn speech(data: &Catalog, f: &Fight) {
     if let Some((side, clip, n)) = f.scene_cue() {
         for &(frame, sound) in &clip.cues {
             if frame == n {
-                cue(f.players[side].fighter, side, sound, n, true);
+                cue(speaker(f.players[side].fighter, side), side, sound, n, true);
             }
         }
         for &(frame, slot) in &clip.voice {
@@ -241,7 +252,7 @@ fn contact_layer(strike: &book::Strike) {
 }
 
 // The voice and the whoosh of an attack as its clock passes them.
-fn swing(book: &book::Book, side: usize, p: &fight::Player, before: (Action, u16), voice: bool) {
+fn swing(book: &book::Book, who: usize, side: usize, p: &fight::Player, before: (Action, u16), voice: bool) {
     let (action, frame) = before;
     let Action::Attack(id) = p.action else { return };
     if (action, frame) == (p.action, p.frame) {
@@ -252,7 +263,7 @@ fn swing(book: &book::Book, side: usize, p: &fight::Player, before: (Action, u16
     // the current clock must not repeat the startup voice.
     for &(at, sound) in &m.cues {
         if at == p.frame || (at == 0 && p.frame == 1 && action != p.action) {
-            cue(p.fighter, side, sound, at, voice);
+            cue(who, side, sound, at, voice);
         }
     }
     // Whiffs in VS trigger one whoosh at the first active frame.
@@ -336,7 +347,7 @@ pub fn melee(m: &mut Melee, input: &Input) -> Event {
         play(35, 11, 5087. / 16384., None);
     }
     for (i, seat) in m.seats.iter().enumerate() {
-        swing(m.book(i), i % 2, &seat.player, before[i], true);
+        swing(m.book(i), speaker(seat.player.fighter, i), i % 2, &seat.player, before[i], true);
     }
     for b in &m.blows {
         let strike = match m.seats[b.attacker].player.action {
@@ -350,7 +361,7 @@ pub fn melee(m: &mut Melee, input: &Input) -> Event {
         };
         impact(strike, damage);
         if damage >= 18 {
-            groan(m.seats[b.victim].player.fighter, b.victim % 2, damage);
+            groan(speaker(m.seats[b.victim].player.fighter, b.victim), b.victim % 2, damage);
         }
     }
     event
@@ -413,7 +424,14 @@ pub fn raid(data: &Catalog, r: &mut Raid, input: &Input) -> Event {
     let speaks = |r: &Raid, i: usize| r.seats[i].player.fighter < r.land.first;
     for (i, seat) in r.seats.iter().enumerate().take(raid::BOSS + 1) {
         if seat.present {
-            swing(r.book(i), i % 2, &seat.player, before[i], speaks(r, i));
+            swing(
+                r.book(i),
+                if i < 4 { speaker(seat.player.fighter, i) } else { seat.player.fighter },
+                i % 2,
+                &seat.player,
+                before[i],
+                speaks(r, i),
+            );
         }
     }
     for b in &r.blows {
@@ -428,7 +446,15 @@ pub fn raid(data: &Catalog, r: &mut Raid, input: &Input) -> Event {
         };
         impact(strike, damage);
         if damage >= 18 && speaks(r, b.victim) {
-            groan(r.seats[b.victim].player.fighter, b.victim % 2, damage);
+            groan(
+                if b.victim < 4 {
+                    speaker(r.seats[b.victim].player.fighter, b.victim)
+                } else {
+                    r.seats[b.victim].player.fighter
+                },
+                b.victim % 2,
+                damage,
+            );
         }
         if b.victim < HEROES && !r.online && r.seats[b.victim].controls.vibration {
             sdk::rumble(b.victim as u8, 0.35, 0.35);
@@ -515,7 +541,7 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
         play(35, 11, 5087. / 16384., None);
     }
     for (side, p) in players.iter().enumerate() {
-        swing(f.book(side), side, p, before[side], f.preview().is_none() || side == 0);
+        swing(f.book(side), speaker(p.fighter, side), side, p, before[side], f.preview().is_none() || side == 0);
     }
     for (side, p) in players.iter().enumerate() {
         // Practice keeps the target alive even at one remaining point.
@@ -529,7 +555,7 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
             };
             impact(strike, damage);
             if damage >= 18 && (f.preview().is_none() || side == 0) {
-                groan(p.fighter, side, damage);
+                groan(speaker(p.fighter, side), side, damage);
             }
             let vibration = f.ranked.as_ref().map_or_else(
                 || f.mode == Mode::Practice || f.controls[side].vibration,

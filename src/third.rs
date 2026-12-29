@@ -2,7 +2,7 @@
 //! Both games describe a move alike. Here its blow is a part of it, and the
 //! moves that all share are in a file of their own.
 use anyhow::{Context, Result};
-use ok_converter_common::io::Vfs;
+use ok_converter_common::io::{Ctx, DiscFile, Vfs};
 use serde_json::{Value, json};
 
 /// Shared motions are behind those of the fighter.
@@ -24,12 +24,33 @@ fn number(v: &Value) -> u64 {
     v.as_u64().unwrap_or_default()
 }
 
+// Who may use a move. The two games number this in their own ways, and this
+// is the way of the Tekken Tag disc. The last number lets nobody pass, such
+// as what asks for a certain opponent.
+fn need(entry: &Value) -> u64 {
+    let who = &entry["req_decoded"];
+    let first = match who["kind"].as_str() {
+        None | Some("any") => return 0,
+        Some("moveset_is") => 0x01,
+        Some("moveset_is_not") => 0x22,
+        Some("character_is") => 0x85,
+        Some("character_is_not") => 0xc9,
+        _ => return 0xff,
+    };
+    first + number(&who["value"])
+}
+
 // Codes with a table behind them start at another place.
 fn code(entry: &Value) -> Value {
     let mut c = entry.clone();
     let cmd = number(&c["cmd"]);
     if cmd >= 0xc000 {
         c["cmd"] = json!(cmd - 0x4000);
+    }
+    c["req"] = json!(need(entry));
+    // With a button, these two are the moves of a fighter who shows the back.
+    if cmd < 0x4000 && cmd & 15 != 0 && matches!(number(&c["cond"]), 37 | 38) {
+        c["cond"] = json!(36);
     }
     c
 }
@@ -141,16 +162,25 @@ pub const VISITORS: [Visitor; 2] = [
     },
 ];
 
-/// Of all that the converter writes, keep the two fighters.
+/// Convert the two fighters, the sounds and the tables. The other bodies,
+/// the arenas, the music and the movies stay on the disc.
+pub fn convert(ctx: &Ctx, disc: &dyn DiscFile) -> Result<()> {
+    use ok_tekken3_converter::{export_effects, export_gamedata, export_gltf, export_media, export_pictures};
+    let models = VISITORS.iter().flat_map(|v| v.models).map(usize::from).collect();
+    export_gltf::run(ctx, disc, "characters", Some(models), true, false).context("bodies")?;
+    export_pictures::run(ctx, disc, "pictures").context("pictures")?;
+    export_media::run(ctx, disc, None, &["sfx"], &|p| format!("audio/{p}")).context("sounds")?;
+    export_gamedata::run(ctx, disc, "").context("tables")?;
+    // It reads the pictures again.
+    export_effects::run(ctx, disc, "pictures/effects").context("effects")
+}
+
+/// The steps of the converter read their tables and pictures again, so
+/// these all stay in its folder. The pak takes none of them.
 pub fn wanted(path: &str) -> Option<String> {
-    let data = ["movesets/moveset_18.", "movesets/moveset_19.", "movesets/common.", "shared.", "reactions.", "sound."];
-    let data = path.strip_prefix("gamedata/").is_some_and(|p| data.iter().any(|d| p.starts_with(d)));
-    let own = VISITORS.iter().any(|v| {
-        path == format!("pictures/portraits/{:02}.png", v.character)
-            || path.starts_with(&format!("audio/sfx/m{}/", v.models[0]))
-            || v.models.iter().any(|m| path == format!("characters/model_{m}.glb"))
-    });
-    (data || own || matches!(path, "audio/index.json" | "manifest.json")).then(|| path.into())
+    let sound = path.strip_prefix("audio/sfx/");
+    let sound = sound.is_none_or(|p| VISITORS.iter().any(|v| p.starts_with(&format!("m{}/", v.models[0]))));
+    sound.then(|| path.into())
 }
 
 pub fn voices(sounds: &Value, character: usize) -> Result<crate::guests::Voices> {
@@ -159,6 +189,85 @@ pub fn voices(sounds: &Value, character: usize) -> Result<crate::guests::Voices>
     let voices = json!({"row": character, "counts": row["counts"], "codes": row["codes"],
         "attack": row["attack"]["entries"], "hurt": [row["hurt"]["light"], row["hurt"]["heavy"]]});
     serde_json::from_value(voices).context("unexpected voices")
+}
+
+// Some words of the lists are pictures. These are the ones that Gon and
+// Dr. Bosconovitch use, by their code.
+const WORDS: [(u64, &str); 16] = [
+    (3, "From"),
+    (4, "[Throw]"),
+    (7, "Arm"),
+    (10, "During"),
+    (11, "crouch"),
+    (15, "Punch"),
+    (16, "Kick"),
+    (18, "Combo"),
+    (20, "While"),
+    (28, "Spin"),
+    (30, "copter"),
+    (162, "opponent"),
+    (178, "Head"),
+    (182, "stance"),
+    (185, "Crush"),
+    (189, "Attack"),
+];
+// Two letters make a number in a ring. It marks a move that others follow.
+const MARKS: [&str; 3] = ["@#", "\\$", "^%"];
+
+/// The command list, in the letters of the Tekken Tag disc.
+pub fn commands(files: &dyn Vfs, model: u16) -> Result<crate::lists::Lists> {
+    let screens: Value = serde_json::from_slice(&files.read("gamedata/screens.json")?)?;
+    let rows = list(&screens["hud"]["commands"]["lists"][model.to_string()], "commands")?;
+    let text = |v: &Value| -> Result<String> {
+        let mut out = String::new();
+        for code in list(v, "text")?.iter().map(number) {
+            match code {
+                0x20..=0x7e => out.push(code as u8 as char),
+                // A new line in the narrow panel, and what indents it.
+                0xfb..=0xfd => out.push(' '),
+                // The arrows have the same order in both games. Here a held
+                // one comes first.
+                0x80..=0x8f => out.extend(char::from_u32(0xdc + (code as u32 & 15 ^ 8))),
+                0x90 => out.push('\u{db}'),
+                0x92..=0xa0 => out.extend(char::from_u32(0xec + code as u32 - 0x91)),
+                _ => out.push_str(
+                    WORDS
+                        .iter()
+                        .find(|w| w.0 == code)
+                        .with_context(|| format!("unknown word {code} in a command list"))?
+                        .1,
+                ),
+            }
+        }
+        Ok(out)
+    };
+    let plain = |name: &str| {
+        MARKS.iter().fold(name.to_owned(), |n, m| n.replace(m, "")).split_whitespace().collect::<Vec<_>>().join(" ")
+    };
+    let names = rows.iter().map(|r| text(&r[0])).collect::<Result<Vec<_>>>()?;
+    let mut out = vec![];
+    for (name, row) in names.iter().zip(rows) {
+        let mut keys = text(&row[1])?;
+        for m in MARKS {
+            if let Some(first) = names.iter().find(|n| n.contains(m)) {
+                keys = keys.replace(m, &plain(first));
+            }
+        }
+        keys = keys.replace("During crouch", "While crouching").replace(',', "");
+        // The second of two ways is a remark.
+        if !keys.contains('(')
+            && let Some((one, other)) = keys.split_once(" or ")
+        {
+            keys = format!("{one} (or {other})");
+        }
+        // This mark stands between the words and the keys.
+        if let Some(at) = keys.find(|c| c >= '\u{db}') {
+            keys.insert_str(at, "\u{ff}n");
+        }
+        let throw = name.contains("[Throw]");
+        out.push((if throw { 2 } else { 0 }, plain(&name.replace("[Throw]", "")), keys));
+    }
+    Ok(crate::lists::Lists::one(out))
 }
 
 /// The file of a voice: its code names a program and a key.
@@ -173,4 +282,38 @@ pub fn sample(index: &Value, model: u16, code: u16) -> Result<String> {
     });
     let file = file.and_then(|s| s["file"].as_str()).with_context(|| format!("no voice {code} of model {model}"))?;
     Ok(format!("audio/sfx/{file}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ok_converter_common::{disc::Disc, io::StdFs};
+    use ok_pak_common::builder::Renamed;
+
+    // OK_T3_DISC is the folder of the image. The files go to OK_T3_FRESH.
+    #[test]
+    fn the_disc_converts_with_the_filter() -> Result<()> {
+        let (Ok(disc), Ok(to)) = (std::env::var("OK_T3_DISC"), std::env::var("OK_T3_FRESH")) else { return Ok(()) };
+        let name = std::fs::read_dir(&disc)?.flatten().filter_map(|e| e.file_name().into_string().ok());
+        let name = name.into_iter().find(|n| n.ends_with(".cue")).context("no image")?;
+        let folder = ok_converter_common::disc::StdFolder(disc.into());
+        let disc = Disc::open(&folder, &name)?;
+        let to = StdFs(to.into());
+        let out = Renamed { to: &to, name: &wanted };
+        convert(&Ctx { out: &out, log: &|_| {}, jobs: 6 }, disc.data()?)?;
+        for v in &VISITORS {
+            for file in [
+                format!("characters/model_{}.glb", v.models[1]),
+                format!("gamedata/movesets/moveset_{}.json", v.moveset),
+                format!("pictures/portraits/{:02}.png", v.character),
+                "pictures/effects/atlas.png".into(),
+                "gamedata/screens.json".into(),
+                "audio/index.json".into(),
+            ] {
+                assert!(to.exists(&file), "no {file}");
+            }
+            commands(&to, v.models[0])?;
+        }
+        Ok(())
+    }
 }

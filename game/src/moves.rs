@@ -23,6 +23,12 @@ impl Footwork {
             self.frame = 0;
         }
     }
+    /// Take the second stance, if it is on the floor.
+    pub fn lie(&mut self, b: &Book) {
+        if let Some(s) = b.alternate.as_ref().filter(|s| s.lies) {
+            *self = Self { state: s.state, ..Default::default() };
+        }
+    }
     pub fn stance<'a>(&self, b: &'a Book) -> Option<&'a crate::book::Stance> {
         b.alternate.as_ref().filter(|s| self.state == s.state || s.walk.iter().any(|&(id, _)| id == self.state))
     }

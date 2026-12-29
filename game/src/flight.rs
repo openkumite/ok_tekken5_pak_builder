@@ -1,0 +1,191 @@
+//! What leaves the body of a guest: the beam of Devil, the breath of True
+//! Ogre and Gon, gas and mist. The pictures come from the fighter's own disc.
+use super::*;
+use crate::book::{FLIGHTS, Strike};
+
+const FLIGHT: u32 = IMPACT + 64;
+const CELL: u32 = 128;
+// The hit bursts follow the cells of a flight on its sheet, because the
+// engine accepts one additive texture per frame.
+const OWN_ROWS: u32 = 4;
+const ROWS: u32 = OWN_ROWS + 5;
+
+/// One flight in the air.
+#[derive(Clone, Copy)]
+pub(super) struct Flight {
+    pub kind: u8,
+    // Ticks since it began, its last striking tick and those left of the move.
+    pub age: u16,
+    pub active: u16,
+    pub left: u16,
+    pub from: Vec3,
+    pub axis: Vec2,
+    pub gap: f32,
+}
+impl Flight {
+    pub(super) fn of(m: &Strike, frame: u16, from: Vec3, axis: Vec2, gap: f32) -> Option<Self> {
+        let age = frame.checked_sub(m.first).filter(|_| m.flight != 0)?;
+        Some(Self { kind: m.flight, age, active: m.last - m.first, left: m.end.saturating_sub(frame), from, axis, gap })
+    }
+}
+
+pub(super) fn load(files: &[(u8, String)]) -> Result<()> {
+    for (kind, file) in files {
+        ensure!((1..FLIGHTS.len()).contains(&usize::from(*kind)), "unknown effect {kind}");
+        let own = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
+        ensure!(own.width() == 8 * CELL && own.height() <= OWN_ROWS * CELL, "unexpected size of {file}");
+        let mut sheet = image::RgbaImage::new(8 * CELL, ROWS * CELL);
+        image::imageops::replace(&mut sheet, &own, 0, 0);
+        for slot in 0..33 {
+            let burst = read(&format!("t5/textures/0017_{slot:02}.png"))?;
+            let burst = image::load_from_memory_with_format(&burst, image::ImageFormat::Png)?.into_rgba8();
+            let burst = image::imageops::resize(&burst, CELL, CELL, image::imageops::FilterType::Triangle);
+            let (x, y) = (slot % 8 * CELL, (OWN_ROWS + slot / 8) * CELL);
+            image::imageops::replace(&mut sheet, &burst, i64::from(x), i64::from(y));
+        }
+        let id = FLIGHT + u32::from(*kind);
+        ensure!(scene::material(id, [8 * CELL, ROWS * CELL], Filter::Smooth, &sheet), "Cannot load {file}");
+    }
+    Ok(())
+}
+
+// Keep half a pixel away from the neighbours.
+fn cell(n: u32, [u, v]: [f32; 2]) -> [f32; 2] {
+    let edge = 0.5 / CELL as f32;
+    let at = |c: u32, t: f32, of: u32| (c as f32 + t.clamp(edge, 1. - edge)) / of as f32;
+    [at(n % 8, u, 8), at(n / 8, v, ROWS)]
+}
+
+struct Brush<'a> {
+    out: &'a mut Vec<Vertex>,
+    eye: Vec3,
+    view: Vec3,
+}
+impl Brush<'_> {
+    fn quad(&mut self, n: u32, corners: [Vec3; 4], color: [f32; 4]) {
+        let uv = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
+        let [a, b, c, d]: [Vertex; 4] =
+            std::array::from_fn(|i| Vertex { pos: corners[i].into(), uv: cell(n, uv[i]), color, ..Default::default() });
+        self.out.extend_from_slice(&[a, b, c, a, c, d]);
+    }
+    fn puff(&mut self, n: u32, at: Vec3, radius: f32, color: [f32; 4]) {
+        let right = Vec3::Y.cross(self.view).normalize_or(Vec3::X) * radius;
+        let up = self.view.cross(right);
+        let at = at + self.view * 0.15;
+        self.quad(n, [at - right - up, at + right - up, at + right + up, at - right + up], color);
+    }
+    // A strip from A to B that faces the lens.
+    fn strip(&mut self, n: u32, a: Vec3, b: Vec3, half: f32, color: [f32; 4]) {
+        let side = (b - a).cross(self.eye - a).normalize_or(Vec3::Y) * half;
+        self.quad(n, [a - side, b - side, b + side, a + side], color);
+    }
+}
+
+fn paint(brush: &mut Brush, f: Flight) {
+    let ahead = Vec3::new(f.axis.x, 0., f.axis.y);
+    let age = f32::from(f.age);
+    let fade = (f32::from(f.left) / 6.).min(1.);
+    match f.kind {
+        1 => {
+            // The beam grows by 20 cm a tick, slightly towards the floor.
+            let after = f32::from(f.age.saturating_sub(f.active));
+            let t = (1. - after / 30.).max(0.) * fade;
+            if t == 0. {
+                return;
+            }
+            let way = (ahead - Vec3::Y * 0.1).normalize();
+            let length = (0.2 * age).clamp(0.2, 12.).min(f.from.y / 0.1);
+            let color = [1., 1., 1., t];
+            let half = 0.1 + 0.2 * t;
+            let count = (length / 0.5).ceil().max(1.) as u32;
+            for k in 0..count {
+                let (near, far) = (k as f32 * 0.5, ((k + 1) as f32 * 0.5).min(length));
+                let jitter = (k * 5 + u32::from(f.age)) % 7;
+                let n = if k + 1 == count { 23 } else { 15 } + jitter;
+                // The left side of a picture is the far one.
+                brush.strip(n, f.from + way * far, f.from + way * near, half, color);
+            }
+            if f.age < 15 {
+                brush.puff(u32::from(f.age), f.from, 0.34, [1.; 4]);
+            }
+        }
+        2 => {
+            // The flame leaves the mouth, sinks to the floor and runs on.
+            let loose = f.age.saturating_sub(f.active);
+            if loose >= 10 {
+                return;
+            }
+            let run = (0.128 * age).min(f.gap.max(0.4)).min(0.128 * f32::from(f.active));
+            let y = (f.from.y - 0.05 * age).max(0.216);
+            let n = match (loose, f.age / 2) {
+                (1.., _) => 8 + loose / 2,
+                (_, k @ 0..4) => k,
+                (_, k) => 4 + k % 4,
+            };
+            let at = Vec3::new(f.from.x, y, f.from.z) + ahead * run;
+            brush.puff(u32::from(n), at, 0.42, [1., 1., 1., fade]);
+        }
+        3 | 4 => {
+            // Soft clouds, one after the other, that rise and thin out.
+            let (count, low) = if f.kind == 3 { (6, 0.35) } else { (3, f.from.y) };
+            for k in 0..count {
+                let Some(t) = f.age.checked_sub(k * 4).filter(|&t| t < 54) else { continue };
+                let rise = 0.0045 * f32::from(t);
+                let out = 0.25 + 0.17 * f32::from(k) + 0.004 * f32::from(t);
+                let at = Vec3::new(f.from.x, low + rise + 0.05 * f32::from(k % 2), f.from.z) + ahead * out;
+                let radius = 0.24 + 0.005 * f32::from(t);
+                // Overlapping clouds add up, so each one is dim.
+                let dim = if f.kind == 3 { 0.2 } else { 0.3 };
+                brush.puff(u32::from(t / 2), at, radius, [dim, dim, dim, fade]);
+            }
+        }
+        _ => {
+            // A new flame every other tick for as long as the breath lasts.
+            // From the air it goes down to the chest of the other fighter.
+            let slope = ((f.from.y - 1.1) / 2.4).clamp(0.2, 1.5);
+            for born in (0..=f.active.min(f.age)).step_by(2) {
+                let t = f.age - born;
+                if t >= 30 {
+                    continue;
+                }
+                let s = f32::from(t);
+                let out = 0.2 + 0.1 * s;
+                let mut at = f.from + ahead * out - Vec3::Y * slope * out;
+                at.y = at.y.max(0.15);
+                let color = [0.9, 0.9, 0.9, fade * (1. - s / 30.)];
+                brush.puff(u32::from((t + born / 2) % 30), at, 0.14 + 0.024 * s, color);
+            }
+        }
+    }
+}
+
+/// Draw these behind the sparks, which are in the scene already.
+pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
+    let Some(kind) = flights.first().map(|f| f.kind) else { return };
+    // The last blow of a round has a sheet of its own.
+    if scene.sparks.as_ref().is_some_and(|s| s.0 >= IMPACT + 33) {
+        return;
+    }
+    let mut out = vec![];
+    let eye = Vec3::from(scene.eye);
+    let view = (eye - Vec3::from(scene.target)).normalize_or(Vec3::Z);
+    for f in flights.iter().filter(|f| f.kind == kind) {
+        paint(&mut Brush { out: &mut out, eye, view }, *f);
+    }
+    if out.is_empty() {
+        return;
+    }
+    if let Some((id, bytes)) = scene.sparks.take() {
+        for v in bytemuck::pod_collect_to_vec::<u8, Vertex>(&bytes) {
+            out.push(Vertex { uv: cell(OWN_ROWS * 8 + (id - IMPACT), v.uv), ..v });
+        }
+    }
+    if scene.flash.is_none() && kind != 3 && kind != 4 {
+        let from = flights[0].from;
+        let color = if kind == 1 { [0.8, 0.4, 0.8] } else { [1., 0.5, 0.15] };
+        let t = (flights[0].left as f32 / 20.).min(1.);
+        scene.flash_radius = 0.45;
+        scene.flash = Some((color.map(|c| c * t), [from.x, from.y, from.z]));
+    }
+    scene.sparks = Some((FLIGHT + u32::from(kind), bytemuck::cast_slice(&out).to_vec()));
+}

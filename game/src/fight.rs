@@ -373,6 +373,15 @@ impl Player {
             self.pos += self.locked * (f32::from(self.leap) * 0.041);
         }
     }
+    // In the stance that is on the floor.
+    fn lying(&self, book: &Book) -> bool {
+        let stance = self.steps.stance(book).is_some_and(|s| s.lies);
+        stance && matches!(self.action, Action::Idle | Action::Block(false) | Action::Step(_))
+    }
+    /// Begin a round on the floor, if that is the usual stance.
+    pub(crate) fn settle_down(&mut self, book: &Book) {
+        self.steps.lie(book);
+    }
     fn prone(&self, opponent: &Book) -> bool {
         // The local forward axis of the root points into the floor
         // after a face-down throw. Co_UToki pushes up for five frames
@@ -596,7 +605,14 @@ impl Player {
             }
             _ => {}
         }
+        let lying = self.lying(book);
         if let Some(moves::Buffered { buttons, dir, .. }) = self.buffer.take() {
+            if lying && self.steps.button(book, buttons, dir).is_none() {
+                // Other buttons get up.
+                self.steps = Default::default();
+                self.set(Action::Idle);
+                return;
+            }
             if let Some(hand) = self.steps.grab(book, buttons, dir) {
                 self.steps = Default::default();
                 self.locked = axis;
@@ -622,6 +638,14 @@ impl Player {
             }
         }
         self.steps.step(book, dir, press & (LEFT | RIGHT) != 0, gap);
+        if lying {
+            if dir >= 128 {
+                self.steps = Default::default();
+            }
+            let walks = matches!(dir, 16 | 64) && self.steps.stance(book).is_some();
+            self.set(if walks { Action::Step(dir == 64) } else { Action::Idle });
+            return;
+        }
         if !guarding && let Some((slot, frame, dz)) = self.steps.motion(book) {
             self.action = Action::Approach(slot);
             self.frame = frame;
@@ -950,16 +974,25 @@ impl Fight {
             6 => Vec2::from_angle(std::f32::consts::FRAC_PI_4),
             _ => Vec2::X,
         };
+        let mut players = [
+            Player { by: ids[1], ..Player::new(ids[0], -origin) },
+            Player { by: ids[0], ..Player::new(ids[1], origin) },
+        ];
+        // The demonstrations in Practice begin on the feet.
+        if mode != Mode::Practice {
+            for p in &mut players {
+                if let Some(book) = data.fighters.get(p.fighter) {
+                    p.settle_down(book);
+                }
+            }
+        }
         Self {
             ranked: None,
             menu: ranked::Menu::default(),
             controls: [ranked::Settings::new(1); 2],
             poses: Default::default(),
             mode,
-            players: [
-                Player { by: ids[1], ..Player::new(ids[0], -origin) },
-                Player { by: ids[0], ..Player::new(ids[1], origin) },
-            ],
+            players,
             difficulty: 1,
             goal: 2,
             training: Training::default(),
@@ -1545,7 +1578,8 @@ impl Fight {
         else {
             return Event::None;
         };
-        let grounded = matches!(b.action, Action::Ground(_));
+        let lying = b.lying(self.book(j));
+        let grounded = lying || matches!(b.action, Action::Ground(_));
         // A prone target has no standing hurt volume. Use the sampled
         // hand or foot height to reject attacks that pass overhead.
         if grounded && (height > 0.53 || matches!(m.level, 4 | 5)) {
@@ -1569,6 +1603,8 @@ impl Fight {
             return Event::Guard;
         }
         let blocked = match b.action {
+            // Back guards on the floor as well.
+            _ if lying => b.action == Action::Step(false),
             Action::Idle => {
                 !low && (self.mode != Mode::Practice
                     || j == 0
@@ -1723,6 +1759,7 @@ impl Fight {
             || delta.perp_dot(a.locked).abs() > 0.45
             || b.airborne(self.source(j))
             || b.action.low()
+            || b.lying(self.book(j))
             || matches!(
                 b.action,
                 Action::Roll(_)

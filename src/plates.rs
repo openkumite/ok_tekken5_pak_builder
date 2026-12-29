@@ -39,6 +39,28 @@ impl Picture {
         w.finish()?;
         Ok(out)
     }
+    /// These cells of a sheet, each made as large as SIZE, in rows of eight.
+    pub fn cells(&self, cell: usize, cells: impl ExactSizeIterator<Item = usize>, size: usize) -> Result<Self> {
+        let across = self.w / cell;
+        let mut out = Self::new(8 * size, cells.len().div_ceil(8) * size);
+        for (n, c) in cells.enumerate() {
+            let (left, top) = (c % across * cell, c / across * cell);
+            ensure!(top + cell <= self.h, "no picture {c} on this sheet");
+            let mut one = Self::new(cell, cell);
+            for y in 0..cell {
+                let from = (top + y) * self.w + left;
+                one.px[y * cell..][..cell].copy_from_slice(&self.px[from..][..cell]);
+            }
+            let step = cell as f32 / size as f32;
+            for y in 0..size {
+                for x in 0..size {
+                    let p = one.sample((x as f32 + 0.5) * step - 0.5, (y as f32 + 0.5) * step - 0.5);
+                    out.px[(n / 8 * size + y) * out.w + n % 8 * size + x] = p.map(|v| v.clamp(0., 255.) as u8);
+                }
+            }
+        }
+        Ok(out)
+    }
     // The color between pixels. Clear ones do not tint their neighbours.
     fn sample(&self, x: f32, y: f32) -> [f32; 4] {
         let (x, y) = (x.clamp(0., self.w as f32 - 1.), y.clamp(0., self.h as f32 - 1.));
