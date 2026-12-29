@@ -33,14 +33,19 @@ pub struct Lineup {
     pub ready: [bool; SEATS],
     // These seats choose with a pad of their own.
     pub here: [bool; SEATS],
+    // Tekken Force leaves the last seats out.
+    pub absent: usize,
 }
 impl Lineup {
+    pub fn seats(&self) -> usize {
+        SEATS - self.absent.min(SEATS - 1)
+    }
     /// The seat that the first player chooses for.
     pub fn turn(&self) -> Option<usize> {
-        (0..SEATS).find(|&i| !self.ready[i] && !self.here[i])
+        (0..self.seats()).find(|&i| !self.ready[i] && !self.here[i])
     }
     pub fn choosing(&self, seat: usize) -> bool {
-        !self.ready[seat] && (self.here[seat] || self.turn() == Some(seat))
+        seat < self.seats() && !self.ready[seat] && (self.here[seat] || self.turn() == Some(seat))
     }
     /// What the counter shows.
     pub fn left(&self, time: u32) -> u32 {
@@ -54,6 +59,7 @@ impl Session {
     pub(super) fn lineup(&mut self, step: Step) {
         self.party.lineup.step = step;
         self.time = 0;
+        self.party.lineup.absent = if self.party.force { SEATS - self.party.players } else { 0 };
         if step == Step::Fighters {
             self.party.lineup.ready = [false; SEATS];
         }
@@ -104,7 +110,7 @@ impl Session {
     fn lineup_key(&mut self, data: &Catalog, seat: usize, key: Key) {
         let delta = if matches!(key, Key::Left | Key::Up | Key::Button(0)) { -1 } else { 1 };
         let step = self.party.lineup.step;
-        if seat >= SEATS || seat > 0 && step != Step::Fighters {
+        if seat >= self.party.lineup.seats() || seat > 0 && step != Step::Fighters {
             return;
         }
         match (step, key) {
@@ -139,6 +145,7 @@ impl Session {
                 let l = &mut self.party.lineup;
                 match (0..SEATS).rev().find(|&i| l.ready[i] && !l.here[i]) {
                     Some(last) => l.ready[last] = false,
+                    None if self.party.force => self.go(Page::Menu),
                     None => self.modes(),
                 }
                 self.time = 0;
@@ -186,7 +193,8 @@ impl Session {
         let l = &mut self.party.lineup;
         if !l.here[seat] {
             if key != Key::Back {
-                (l.here[seat], l.ready[seat], self.party.cpu[seat]) = (true, false, false);
+                (l.here[seat], l.ready[seat]) = (true, false);
+                self.party.cpu[seat] &= self.party.force;
                 audio::accept();
             }
             return;
@@ -199,7 +207,8 @@ impl Session {
         }
         audio::cancel();
         if !std::mem::replace(&mut l.ready[seat], false) {
-            (l.here[seat], self.party.cpu[seat]) = (false, true);
+            l.here[seat] = false;
+            self.party.cpu[seat] |= !self.party.force;
         }
     }
 
@@ -229,7 +238,11 @@ impl Session {
                 audio::name(p.id);
                 self.party.lineup.ready[seat] = true;
                 self.time = 0;
-                if self.party.lineup.ready == [true; SEATS] {
+                let l = &self.party.lineup;
+                if !l.ready[..l.seats()].iter().all(|r| *r) {
+                } else if self.party.force {
+                    self.begin_force(data);
+                } else {
                     self.lineup(Step::Stage);
                 }
             }

@@ -5,6 +5,7 @@ use crate::{
     fight::{
         self, Event, Fight, Mode, Phase,
         melee::{Melee, Rule, SEATS},
+        raid::{Raid, Scene},
     },
     lineup::{Lineup, Step},
     online::{Address, Kind, Link, Setup, State},
@@ -34,6 +35,11 @@ pub struct Party {
     pub cpu: [bool; SEATS],
     // Devil Within in place of a fight, and who plays there.
     pub raid: bool,
+    // Tekken Force, how many play it, and the seats of those.
+    pub force: bool,
+    pub players: usize,
+    pub order: Vec<usize>,
+    pub assault: Option<Raid>,
     pub lineup: Lineup,
     pub crew: [Crew; SEATS],
     pub arena: usize,
@@ -53,6 +59,10 @@ impl Default for Party {
             picks: [10, 16, 26, 30].map(|id| Pick { id, costume: 0 }),
             cpu: [false, true, true, true],
             raid: false,
+            force: false,
+            players: 1,
+            order: vec![],
+            assault: None,
             lineup: Lineup::default(),
             crew: [Crew::Player, Crew::Computer, Crew::Nobody, Crew::Nobody],
             arena: FIRST_STAGE,
@@ -85,6 +95,9 @@ impl Party {
                     vec![Row::Leave]
                 }
             }
+            Some(l) if l.host && l.setup.kind == Kind::Force => {
+                vec![Row::Rule, Row::Fighter(0), Row::Fight, Row::Leave]
+            }
             Some(l) if l.host => vec![Row::Rule, Row::Fighter(0), Row::Arena, Row::Fight, Row::Leave],
             Some(l) => vec![Row::Fighter(l.seat), Row::Leave],
         }
@@ -103,7 +116,9 @@ impl Party {
 
 // Both players must simulate the same moves.
 fn build(data: &Catalog) -> u64 {
-    let combat = sdk::file_size("assets/t5/combat.t5").unwrap_or(0);
+    let size = |file: &str| sdk::file_size(&format!("assets/{file}")).unwrap_or(0);
+    let force = data.force.as_ref().map_or(0, |f| size(&f.file));
+    let combat = size("t5/combat.t5").wrapping_add(force << 24);
     combat << 16 | u64::from(crate::book::VERSION) << 8 | data.roster.len() as u64
 }
 
@@ -117,13 +132,22 @@ impl Session {
         {
             self.party.address = a;
         }
-        self.lineup(if self.party.raid { Step::Crew } else { Step::Mode });
+        self.party.force &= page == Page::Party;
+        self.party.lineup.here = [false; SEATS];
+        self.lineup(if self.party.force {
+            Step::Fighters
+        } else if self.party.raid {
+            Step::Crew
+        } else {
+            Step::Mode
+        });
         self.go(page);
     }
     // Ends an online connection too.
     pub(super) fn close_party(&mut self) {
         self.party.link = None;
         self.party.melee = None;
+        self.party.assault = None;
     }
 
     fn drop_link(&mut self, why: String) {
@@ -225,9 +249,14 @@ impl Session {
             Key::Left | Key::Right => {
                 match row {
                     Row::Rule => {
-                        let at = Kind::ALL.iter().position(|k| *k == self.party.kind).unwrap_or(0);
-                        let count = Kind::ALL.len() - usize::from(data.within.is_none());
-                        let kind = Kind::ALL[cycle(at, delta, count)];
+                        let here = |k: &Kind| match k {
+                            Kind::Within => data.within.is_some(),
+                            Kind::Force => data.land.is_some(),
+                            _ => true,
+                        };
+                        let kinds: Vec<_> = Kind::ALL.into_iter().filter(here).collect();
+                        let at = kinds.iter().position(|k| *k == self.party.kind).unwrap_or(0);
+                        let kind = kinds[cycle(at, delta, kinds.len())];
                         if let Some(l) = &mut self.party.link {
                             l.set_kind(kind);
                             self.party.kind = l.setup.kind;
@@ -349,6 +378,9 @@ impl Session {
             self.tour = None;
             return self.go(Page::Within);
         }
+        if setup.kind == Kind::Force {
+            return self.begin_force_online(data, setup.human, setup.seed);
+        }
         self.arena = usize::from(setup.arena);
         let ids = setup.picks.map(|p| p.id);
         if setup.kind == Kind::Duel {
@@ -371,6 +403,7 @@ impl Session {
     // Advance the online match by the pads of everybody. True: the page
     // handled this tick. Menus and the pause work on one computer only.
     pub(super) fn online_tick(&mut self, data: &Catalog, input: &Input) -> bool {
+        let loading = self.loading && self.raid().is_some_and(|r| r.scene == Scene::Card);
         let Some(link) = &mut self.party.link else { return false };
         if let Err(why) = link.poll() {
             self.drop_link(why);
@@ -381,16 +414,23 @@ impl Session {
             return true;
         }
         // The other side sees only the moves, never this player's buttons.
+        // Everybody waits for the slowest to load a stage.
+        if loading {
+            return true;
+        }
         let raid = self.page == Page::Within;
+        let force = self.page == Page::Force;
         let pad = match input.pads[0] {
             _ if input.blurred => 0,
             pad if raid => pad,
+            pad if force => crate::mission::online_pad(self.controls[0], pad),
             pad => self.controls[0].pad(pad),
         };
         link.press(pad);
         for _ in 0..if link.behind() { 2 } else { 1 } {
             let state = || match (&self.game, &self.party.melee) {
                 _ if raid => self.within.hash(),
+                _ if force => self.party.assault.as_ref().map_or(0, Raid::hash),
                 (Some(f), _) => f.hash(),
                 (_, Some(m)) => m.hash(),
                 _ => 0,
@@ -401,6 +441,10 @@ impl Session {
             let phase = if raid {
                 self.within.step(pads);
                 (self.within.over > 0).then_some(Phase::Result(self.within.over))
+            } else if let Some(r) = &mut self.party.assault {
+                let pads = std::array::from_fn(|i| self.party.order.get(i).map_or(0, |&seat| pads[seat]));
+                let end = audio::raid(data, r, &Input { pads, ..Default::default() }) == Event::Continue;
+                end.then_some(Phase::Result(REST))
             } else if let Some(f) = &mut self.game {
                 audio::tick(f, &step);
                 audio::speech(data, f);
@@ -416,6 +460,7 @@ impl Session {
                     l.back_to_lobby();
                 }
                 self.party.melee = None;
+                self.party.assault = None;
                 self.party.row = 0;
                 self.go(Page::Network);
                 break;

@@ -103,6 +103,15 @@ impl Rules {
         !self.face && !self.eye
     }
 
+    /// It does not walk along with the eye.
+    pub(super) fn stays(&self) -> bool {
+        !self.eye
+    }
+    /// The vertices changed in another way.
+    pub(super) fn forget(&mut self) {
+        self.seen = None;
+    }
+
     /// How much of the part shows, 0 to 1.
     pub(super) fn opacity(&self, s: &Scene, centre: Option<Vec2>, plane: Option<(Vec2, Vec2)>) -> f32 {
         let eye = Vec3::from(s.eye);

@@ -4,6 +4,7 @@ use super::*;
 use fight::{
     Action, Phase,
     melee::Melee,
+    raid::{self, Raid},
     ranked::{Cut, READY_TICKS},
 };
 
@@ -114,7 +115,7 @@ impl Session {
                 s.page,
                 s.cursor,
                 s.pending_level,
-                s.solo,
+                (s.solo, s.party.players),
                 s.team_slot,
                 s.picks,
                 s.arena,
@@ -342,6 +343,87 @@ pub fn melee(m: &mut Melee, input: &Input) -> Event {
         impact(strike, damage);
         if damage >= 18 {
             groan(m.seats[b.victim].player.fighter, b.victim % 2, damage);
+        }
+    }
+    event
+}
+
+/// The sounds of Tekken Force. Those of its script are from Tekken 4.
+pub fn raid(data: &Catalog, r: &mut Raid, input: &Input) -> Event {
+    use raid::{BREAK, HEROES, KNOCK, SOLDIERS, Scene};
+    let menus = |r: &Raid| (r.f.paused, r.f.menu, r.f.controls);
+    let (menu_state, scene, stage) = (menus(r), r.scene, r.stage);
+    let before: Vec<_> = r.seats.iter().map(|s| (s.player.action, s.player.frame)).collect();
+    let thud = r.f.thud.map(|t| (t.tick, t.side));
+    let event = r.tick(input);
+    let left = matches!(event, Event::Leave | Event::Select);
+    if let Some(&(_, key)) = input.keys.first()
+        && (menus(r) != menu_state || left)
+    {
+        menu(match key {
+            Key::Back | Key::Button(0 | 1) => 3,
+            Key::Left | Key::Right | Key::Up | Key::Down => 5,
+            _ => 6,
+        });
+    }
+    if r.f.paused || left {
+        return event;
+    }
+    if (scene, stage) != (r.scene, r.stage) {
+        match r.scene {
+            Scene::Play => announce(35, 37),
+            Scene::Down(true) => announce(35, 64),
+            Scene::Down(false) => announce(35, if r.rules.timer == 0 { 45 } else { 64 }),
+            Scene::Card | Scene::Won => menu(6),
+            _ => {}
+        }
+    }
+    if let Some(force) = &data.force {
+        let effect = |k: usize, volume: f32| {
+            let file = format!("assets/{}", force.sounds[k]);
+            sdk::sound_file(sdk::SoundFile { path: &file, volume, speed: 1., voice: None, loop_at: None });
+        };
+        for code in &r.sounds {
+            match *code {
+                0x110..=0x112 => effect(usize::from(code - 0x110), 0.7),
+                0x115 => effect(3, 0.7),
+                // The heavy contact of a wall.
+                BREAK => play(35, 11, 5087. / 16384., None),
+                KNOCK => play(35, 18, 5087. / 16384., None),
+                _ => {}
+            }
+        }
+        if r.door {
+            effect(4, 0.5);
+            effect(5, 0.5);
+        }
+    }
+    if r.f.thud.is_some_and(|t| Some((t.tick, t.side)) != thud) {
+        play(35, 11, 5087. / 16384., None);
+    }
+    // The channels of a fight have room for two voices.
+    let speaks = |r: &Raid, i: usize| r.seats[i].player.fighter < SOLDIERS;
+    for (i, seat) in r.seats.iter().enumerate().take(raid::BOSS + 1) {
+        if seat.present {
+            swing(r.book(i), i % 2, &seat.player, before[i], speaks(r, i));
+        }
+    }
+    for b in &r.blows {
+        let strike = match r.seats[b.attacker].player.action {
+            Action::Attack(id) => Some(&r.book(b.attacker).strikes[&id]),
+            _ => None,
+        };
+        let Some(damage) = b.damage else {
+            play(35, if strike.is_some() { 18 } else { 20 }, 5087. / 16384., None);
+            strike.into_iter().for_each(contact_layer);
+            continue;
+        };
+        impact(strike, damage);
+        if damage >= 18 && speaks(r, b.victim) {
+            groan(r.seats[b.victim].player.fighter, b.victim % 2, damage);
+        }
+        if b.victim < HEROES && !r.online && r.seats[b.victim].controls.vibration {
+            sdk::rumble(b.victim as u8, 0.35, 0.35);
         }
     }
     event

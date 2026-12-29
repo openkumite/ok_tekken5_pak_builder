@@ -264,6 +264,17 @@ impl Terrain {
         self.walls.iter().flatten().any(|w| crosses(a, b, *w))
     }
 
+    /// How far the way from here in this direction is free.
+    pub fn exit(&self, p: Vec2, ray: Vec2) -> f32 {
+        let hit = |[a, b]: &[Vec2; 2]| {
+            let side = ray.perp_dot(*b - *a);
+            let along = (*a - p).perp_dot(*b - *a) / side;
+            let across = (*a - p).perp_dot(ray) / side;
+            (side.abs() > 1e-6 && along > 0. && (0. ..=1.).contains(&across)).then_some(along)
+        };
+        self.walls.iter().flatten().filter_map(hit).fold(f32::INFINITY, f32::min)
+    }
+
     /// How far this point is from the walls with these numbers.
     pub fn distance(&self, p: Vec2, walls: &[u16]) -> f32 {
         let gap = |&q: &u16| Some(nearest(p, (*self.walls.get(usize::from(q))?)?).distance(p));

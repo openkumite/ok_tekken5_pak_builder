@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
 pub const PORT: u16 = 47650;
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 // Ticks without a packet before the player counts as gone.
 const PATIENCE: u32 = 480;
 const REPEAT: usize = 40;
@@ -22,9 +22,11 @@ pub enum Kind {
     All,
     // Devil Within together. Nobody plays the free seats.
     Within,
+    // Tekken Force, in the same way.
+    Force,
 }
 impl Kind {
-    pub const ALL: [Self; 4] = [Self::Duel, Self::Teams, Self::All, Self::Within];
+    pub const ALL: [Self; 5] = [Self::Duel, Self::Teams, Self::All, Self::Within, Self::Force];
     pub fn seats(self) -> usize {
         if self == Self::Duel { 2 } else { SEATS }
     }
@@ -34,6 +36,7 @@ impl Kind {
             Self::Teams => "2 VS 2",
             Self::All => "FREE FOR ALL",
             Self::Within => "DEVIL WITHIN",
+            Self::Force => "TEKKEN FORCE",
         }
     }
 }

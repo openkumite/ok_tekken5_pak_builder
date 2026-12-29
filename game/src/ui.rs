@@ -1,6 +1,8 @@
 //! Disc menus and battle UI use the reference 4:3 viewport.
 #[path = "cabinet.rs"]
 mod cabinet;
+#[path = "campaign.rs"]
+mod campaign;
 #[path = "front.rs"]
 mod front;
 #[path = "group.rs"]
@@ -53,6 +55,7 @@ pub const BACK: u32 = 51;
 pub const STORY: u32 = 770;
 pub const CARD: u32 = 771;
 pub const WITHIN: u32 = 780;
+pub const FORCE: u32 = 850;
 
 struct Screen {
     out: Vec<Draw>,
@@ -486,10 +489,14 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
     // The pause menus and the command list keep their shape over the fight. The
     // meters span the screen.
     let menu = g.page == Page::Battle && g.game.as_ref().is_some_and(|f| f.paused || f.list.is_some())
-        || g.page == Page::Melee && g.party.melee.as_ref().is_some_and(|m| m.f.paused);
+        || g.page == Page::Melee && g.party.melee.as_ref().is_some_and(|m| m.f.paused)
+        || g.raid().is_some_and(|r| r.f.paused);
+    let action = g.raid().is_some_and(crate::view::raid_shows);
     let mut s = if g.page == Page::Gallery || g.page == Page::Clear {
         Screen { out: vec![], scale, sy: scale, left: (w - scale * 1280.) * 0.5, top: (h - scale * 720.) * 0.5, touch }
-    } else if !menu && matches!(g.page, Page::Battle | Page::Melee | Page::Continue | Page::GameOver | Page::Rankings) {
+    } else if !menu
+        && (action || matches!(g.page, Page::Battle | Page::Melee | Page::Continue | Page::GameOver | Page::Rankings))
+    {
         Screen { out: vec![], scale: w / 1280., sy: h / 960., left: 0., top: 0., touch }
     } else {
         let scale = (w / 1280.).min(h / 960.);
@@ -533,6 +540,7 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
             }
         }
         Page::Party | Page::Network => s.party(data, g),
+        Page::Force => s.campaign(data, g, w / h.max(1.)),
         Page::Melee => s.melee(data, g, w / h.max(1.)),
         Page::Prologue(_) | Page::Dialogue(_) => s.story(data, g),
         Page::Within => {

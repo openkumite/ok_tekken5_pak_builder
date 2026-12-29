@@ -12,6 +12,8 @@ pub(super) enum State {
     // A fragment: a bit for each prop that throws it, and for the props it is
     // a part of until they break.
     Piece(u32, u32),
+    // A door of Tekken Force, by its number in the script.
+    Door(u8),
 }
 
 pub(super) fn id(name: &str) -> Option<u16> {
@@ -41,7 +43,10 @@ fn number(file: &str) -> Option<usize> {
 }
 
 // None leaves the part out of the scene for good.
-pub(super) fn state(file: &str, name: &str, props: &[Prop]) -> Option<State> {
+pub(super) fn state(file: &str, name: &str, props: &[Prop], doors: &[Vec<u16>]) -> Option<State> {
+    if let Some(k) = id(name).and_then(|id| doors.iter().position(|d| d.contains(&id))) {
+        return Some(State::Door(k as u8));
+    }
     if borrowed::is(file) {
         return borrowed::state(name, props);
     }
@@ -79,7 +84,7 @@ impl Wear {
     }
     pub(super) fn shows(&self, state: State) -> bool {
         match state {
-            State::Always => true,
+            State::Always | State::Door(_) => true,
             State::Intact(k) => self.broken & (1 << k) == 0,
             State::Broken(k) => self.broken & (1 << k) != 0,
             State::Loose => self.burst.is_some(),
@@ -108,7 +113,7 @@ impl Wear {
     }
 }
 
-const FLIGHT: u32 = 80;
+pub(super) const FLIGHT: u32 = 80;
 
 // A pale puff at the contact, using the soft frames of the hit spray.
 pub(super) fn dust(scene: &mut Scene, hit: Thud, ticks: u32) {

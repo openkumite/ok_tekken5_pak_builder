@@ -51,15 +51,19 @@ impl Screen {
     // stands on the left and the blue team on the right, face to face.
     fn portraits(&mut self, data: &Catalog, g: &Session, versus: bool) {
         let p = &g.party;
-        let teams = p.rule == Rule::Teams;
-        for (column, seat) in if teams { [0, 2, 1, 3] } else { [0, 1, 2, 3] }.into_iter().enumerate() {
+        let teams = p.rule == Rule::Teams && !p.force;
+        // Fewer players stand in the middle.
+        let seats = p.lineup.seats();
+        let order = &if teams { [0, 2, 1, 3] } else { [0, 1, 2, 3] }[..seats];
+        let edge = 640. - 160. * seats as f32;
+        for (column, &seat) in order.iter().enumerate() {
             if !versus && !p.lineup.ready[seat] && !p.lineup.choosing(seat) {
                 continue;
             }
             let pick = p.picks[seat];
-            let left = 320. * column as f32;
+            let left = edge + 320. * column as f32;
             let x = left + 160.;
-            let turned = column > 1;
+            let turned = column * 2 >= seats.max(2);
             let w = 890.;
             let strip = self.rect([left, 0., 320., 960.]);
             self.out.push(Draw::Clip(Some(strip)));
@@ -76,15 +80,15 @@ impl Screen {
                 self.bar([left - 1.5, 0., 3., if versus { 960. } else { 529. }], [0, 0, 0, 170]);
             }
         }
-        for (column, seat) in if teams { [0, 2, 1, 3] } else { [0, 1, 2, 3] }.into_iter().enumerate() {
+        for (column, &seat) in order.iter().enumerate() {
             if !versus && !p.lineup.ready[seat] && !p.lineup.choosing(seat) {
                 continue;
             }
-            let x = 160. + 320. * column as f32;
+            let x = edge + 160. + 320. * column as f32;
             let y = if versus { 821. } else { 420. };
             let id = p.picks[seat].id;
             self.nameplate(id, x, y, 0.72);
-            let who = if p.cpu[seat] { "CPU".to_owned() } else { format!("{}P", seat + 1) };
+            let who = if p.cpu[seat] && !p.force { "CPU".to_owned() } else { format!("{}P", seat + 1) };
             self.body(x, y + 80., 26., Align::Center, tint(teams, seat), &who);
         }
     }
@@ -117,11 +121,11 @@ impl Screen {
         let slot = |seat: usize| crate::grid_index(p.picks[seat].id);
         self.faces(data, &active.iter().map(|&i| slot(i)).collect::<Vec<_>>());
         for &seat in &active {
-            self.cursor(slot(seat), if p.cpu[seat] { 2 } else { seat % 2 }, g.time);
-            if seat > 1 && !p.cpu[seat] {
+            self.cursor(slot(seat), if p.cpu[seat] && !p.force { 2 } else { seat % 2 }, g.time);
+            if seat > 1 && (p.force || !p.cpu[seat]) {
                 // The disc has frames for two players only.
                 let [x, y] = front::place(slot(seat));
-                self.bar([x + 3., y - 32., 46., 24.], tint(p.rule == Rule::Teams, seat));
+                self.bar([x + 3., y - 32., 46., 24.], tint(p.rule == Rule::Teams && !p.force, seat));
                 self.body(x + 26., y - 20., 22., Align::Center, WHITE, &format!("P{}", seat + 1));
             }
         }
@@ -155,7 +159,7 @@ impl Screen {
         }
         for (i, &pick) in picks.iter().enumerate().take(seats) {
             let x = 640. + (i as f32 - (seats as f32 - 1.) * 0.5) * 300.;
-            let color = tint(!raid && (teams || kind == Some(Kind::Duel)), i);
+            let color = tint(!raid && kind != Some(Kind::Force) && (teams || kind == Some(Kind::Duel)), i);
             self.bar([x - 132., 78., 264., 312.], [color[0] / 3, color[1] / 3, color[2] / 3, 190]);
             self.bar([x - 132., 78., 264., 5.], color);
             self.pic(front::face(pick.id), [x - 118., 90., 236., 252.]);
@@ -163,7 +167,7 @@ impl Screen {
                 Some(l) if i == l.seat => "YOU".to_owned(),
                 Some(l) if l.setup.human[i] => format!("PLAYER {}", i + 1),
                 Some(_) if kind == Some(Kind::Duel) => "WAITING".to_owned(),
-                Some(_) if raid => "NOBODY".to_owned(),
+                Some(_) if raid || kind == Some(Kind::Force) => "NOBODY".to_owned(),
                 Some(_) => "CPU".to_owned(),
                 None if network => "YOU".to_owned(),
                 None if p.crew[i] != Crew::Player => p.crew[i].name().to_owned(),
@@ -190,6 +194,8 @@ impl Screen {
                     };
                     let text = if raid {
                         "Enter Laboratory A together. Stand by a fallen partner to help."
+                    } else if kind == Some(Kind::Force) {
+                        "Fight your way through four stages of soldiers together."
                     } else {
                         "Two teams, or everyone for themselves. The last one standing wins."
                     };

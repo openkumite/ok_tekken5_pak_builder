@@ -55,6 +55,7 @@ const CAPTION: [&str; MENU.len()] = [
     "Set the computer opponent's difficulty.",
     "Four fighters in one arena, in two teams or everyone for themselves.\nThe computer takes the seats without a controller.",
     "Play with others over the network. One player hosts.\nThe others enter the address of that device.",
+    "Fight through four stages of soldiers and beat each boss.\nLeft or Right sets the number of players.",
     "Exit Tekken 5.",
 ];
 pub(super) fn face(id: usize) -> u32 {
@@ -189,7 +190,7 @@ impl Screen {
         }
         let (rows, cursor): (&[&str], _) = if options { (&DIFFICULTIES, g.pending_level) } else { (&MENU, g.cursor) };
         // The disc's menu has fewer rows. Move them closer together.
-        let height = |id: usize| 96. + 49.5 * ROWS.iter().position(|&r| r == id).unwrap_or(0) as f32;
+        let height = |id: usize| 96. + 46. * ROWS.iter().position(|&r| r == id).unwrap_or(0) as f32;
         for (i, text) in rows.iter().enumerate() {
             if options {
                 self.row(i, i == cursor, text);
@@ -199,6 +200,11 @@ impl Screen {
         }
         if !options && g.cursor == 3 {
             self.letters(1212., height(3), if g.solo { "CPU" } else { "PLAYER" }, [52, 255, 22, 255], Align::Right);
+        }
+        if !options && cursor == crate::FORCE && data.force.is_some() {
+            let n = g.party.players;
+            let text = format!("{n} PLAYER{}", if n == 1 { "" } else { "S" });
+            self.letters(1212., height(cursor), &text, [52, 255, 22, 255], Align::Right);
         }
         if !options && cursor == 7 && data.within.as_ref().is_some_and(|a| !a.stages.is_empty()) {
             let choice = g
@@ -234,6 +240,8 @@ impl Screen {
             "Enter Laboratory A with up to four players or CPU partners.\nNetwork Play has this mode too."
         } else if cursor == 7 && g.unavailable {
             "Rebuild the pak from your disc to play Laboratory A."
+        } else if cursor == crate::FORCE && g.unavailable {
+            "Add a Tekken 4 disc in the pak builder to play Tekken Force."
         } else {
             CAPTION[cursor]
         };

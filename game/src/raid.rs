@@ -30,6 +30,8 @@ const CHAIN: u16 = 0x80;
 // A player turns to opponents this close, and forgets them farther away.
 const SIGHT: f32 = 6.;
 const LOST: f32 = 7.5;
+// The lens stays this far away and looks through the wall behind it.
+const CLOSEST: f32 = 4.7;
 const RESPITE: u16 = 40;
 const CARD: u32 = 230;
 const FALL: u32 = 170;
@@ -196,12 +198,26 @@ pub struct Follow {
     yaw: f32,
     length: f32,
     rise: f32,
+    near: f32,
+    // How far the way from the middle to the eye is free.
+    pub exit: f32,
     fresh: bool,
 }
 impl Default for Follow {
     fn default() -> Self {
         let zero = Vec3::ZERO;
-        Self { eye: zero, at: zero, line: Vec2::X, point: Vec2::ZERO, yaw: 0., length: 5.25, rise: 0.56, fresh: true }
+        Self {
+            eye: zero,
+            at: zero,
+            line: Vec2::X,
+            point: Vec2::ZERO,
+            yaw: 0.,
+            length: 5.25,
+            rise: 0.56,
+            near: 5.25,
+            exit: f32::INFINITY,
+            fresh: true,
+        }
     }
 }
 fn wrap(a: f32) -> f32 {
@@ -1209,8 +1225,14 @@ impl Raid {
             c.length += (length - c.length) * 0.05;
             c.rise += (0.62 + 0.25 * spread - c.rise) * 0.05;
         }
-        c.fresh = false;
-        let back = Vec2::from_angle(c.yaw) * c.length;
+        let first = std::mem::take(&mut c.fresh);
+        // In a narrow place the lens comes a little closer.
+        let ray = Vec2::from_angle(c.yaw);
+        let exit = self.terrain.exit(Vec2::new(c.at.x, c.at.z), ray);
+        let room = (exit - 0.3).clamp(CLOSEST, c.length);
+        c.near = if first { room } else { c.near + (room - c.near) * if room < c.near { 0.2 } else { 0.05 } };
+        c.exit = exit;
+        let back = ray * c.near;
         c.eye = c.at + Vec3::new(back.x, c.rise, back.y);
         self.right = Vec2::new(back.y, -back.x).normalize_or(Vec2::X);
     }

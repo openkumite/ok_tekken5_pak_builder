@@ -8,6 +8,7 @@ mod fight;
 mod force;
 mod glb;
 mod lineup;
+mod mission;
 mod moves;
 mod online;
 mod party;
@@ -19,12 +20,15 @@ mod view;
 mod within;
 
 use anyhow::{Context, Result, ensure};
-use fight::{Event, Fight, Mode};
+use fight::{
+    Event, Fight, Mode,
+    raid::{BOSS, HEROES, STAGES, Scene as Moment},
+};
 use kumite_sdk::{self as sdk, Game, Input, Key, MusicFile, button};
 use serde::{Deserialize, Serialize};
 use std::rc::Rc;
 
-const MENU: [&str; 14] = [
+const MENU: [&str; 15] = [
     "STORY BATTLE",
     "ARCADE BATTLE",
     "TIME ATTACK",
@@ -38,12 +42,14 @@ const MENU: [&str; 14] = [
     "OPTIONS",
     "4 PLAYERS",
     "NETWORK PLAY",
+    "TEKKEN FORCE",
     "EXIT GAME",
 ];
 // Rows of the menu from the top.
-const ROWS: [usize; MENU.len()] = [0, 1, 2, 3, 4, 5, FOUR_PLAYERS, NETWORK, 6, 7, 8, 9, 10, EXIT_GAME];
+const ROWS: [usize; MENU.len()] = [0, 1, 2, 3, 4, 5, FOUR_PLAYERS, NETWORK, 6, 7, FORCE, 8, 9, 10, EXIT_GAME];
 const FOUR_PLAYERS: usize = 11;
 const NETWORK: usize = 12;
+const FORCE: usize = 13;
 const EXIT_GAME: usize = MENU.len() - 1;
 const GRID: [usize; 33] = [
     9, 27, 23, 25, 22, 20, 28, 24, 12, 29, 13, 19, 1, 6, 3, 30, 32, 26, 31, 8, 0, 21, 2, 5, 18, 7, 16, 15, 10, 17, 11,
@@ -302,6 +308,7 @@ enum Page {
     Party,
     Network,
     Melee,
+    Force,
     Continue,
     GameOver,
     Rankings,
@@ -342,6 +349,8 @@ struct Session {
     zoom: f32,
     track: Option<usize>,
     name_ticks: u8,
+    // The picture still lacks a model.
+    loading: bool,
 }
 fn cycle(n: usize, delta: isize, len: usize) -> usize {
     (n as isize + delta).rem_euclid(len as isize) as usize
@@ -381,6 +390,7 @@ impl Default for Session {
             zoom: 4.65,
             track: None,
             name_ticks: 0,
+            loading: false,
         }
     }
 }
@@ -403,7 +413,7 @@ impl Session {
             self.game = None;
             sdk::share_keyboard(false);
         }
-        if !matches!(page, Page::Party | Page::Network | Page::Melee | Page::Battle | Page::Within) {
+        if !matches!(page, Page::Party | Page::Network | Page::Melee | Page::Battle | Page::Within | Page::Force) {
             self.close_party();
         }
         sdk::duck(false);
@@ -412,11 +422,22 @@ impl Session {
     fn music(&mut self, data: &Catalog) {
         // Disc IDs, including the alternate takes and stage-specific loops.
         const BORROWED: usize = 1000;
+        const FORCED: usize = 2000;
         const TRACK: [usize; ARENAS] = [32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 43, 44, 45, 46, 48, 49, 49, 30];
         let id = match self.page {
             Page::Menu | Page::Title | Page::Options => 60,
             Page::Party if matches!(self.party.lineup.step, lineup::Step::Mode | lineup::Step::Crew) => 60,
             Page::Party | Page::Network => 30,
+            Page::Force => match &self.party.assault {
+                Some(r) => match r.scene {
+                    Moment::Continue => 62,
+                    Moment::Over => 63,
+                    Moment::Clear | Moment::Won => 64,
+                    _ if r.seats[BOSS].present => FORCED + STAGES,
+                    _ => FORCED + r.stage,
+                },
+                None => 60,
+            },
             Page::Select(_) | Page::Stage | Page::Versus(_) => 30,
             Page::Continue => 62,
             Page::GameOver => 63,
@@ -453,6 +474,20 @@ impl Session {
             return;
         }
         self.track = Some(id);
+        if let (Some(k), Some(force)) = (id.checked_sub(FORCED), &data.force) {
+            let tune = force.stages.get(k).map_or(&force.boss_music, |s| &s.music);
+            match tune {
+                Some(t) => sdk::music_file(Some(MusicFile {
+                    path: &format!("assets/{}", t.file),
+                    gain: 0.45,
+                    looped: true,
+                    start: 0.,
+                    loop_at: t.loop_start.unwrap_or_default(),
+                })),
+                None => sdk::music_file(None),
+            }
+            return;
+        }
         if let Some(stage) = id.checked_sub(BORROWED).and_then(|n| data.stages.get(n)) {
             // Without its own music the arena plays that of the last one.
             let file = stage.music.as_ref().or(data.music.iter().find(|s| s.id == 30).map(|s| &s.file));
@@ -554,7 +589,11 @@ impl Session {
     fn tick(&mut self, data: &Catalog, input: &Input) {
         if matches!(self.page, Page::Party | Page::Network) {
             self.party_tick(data, input);
-        } else if matches!(self.page, Page::Battle | Page::Melee | Page::Within) && self.online_tick(data, input) {
+        } else if matches!(self.page, Page::Battle | Page::Melee | Page::Within | Page::Force)
+            && self.online_tick(data, input)
+        {
+        } else if self.page == Page::Force {
+            self.force_tick(data, input);
         } else if self.page == Page::Melee {
             self.melee_tick(data, input);
         } else if self.page == Page::Within {
@@ -714,6 +753,9 @@ impl Session {
                         self.choose_within_stage(assets, delta);
                     }
                 }
+                Key::Left | Key::Right if self.cursor == FORCE && data.force.is_some() => {
+                    self.party.players = cycle(self.party.players - 1, delta, HEROES) + 1;
+                }
                 Key::Left | Key::Right if self.cursor == 3 => self.solo = !self.solo,
                 Key::Back => {
                     self.tour = None;
@@ -739,17 +781,21 @@ impl Session {
                     self.team_slot = 0;
                     match self.cursor {
                         7 if data.within.is_some() && self.coop => {
-                            self.party.raid = true;
+                            (self.party.raid, self.party.force) = (true, false);
                             self.open_party(Page::Party);
                         }
                         7 if data.within.is_some() => {
                             self.within = Default::default();
                             self.go(Page::Within);
                         }
-                        7 | 8 => self.unavailable = true,
+                        FORCE if data.land.is_some() => {
+                            self.party.force = true;
+                            self.open_party(Page::Party);
+                        }
+                        7 | 8 | FORCE => self.unavailable = true,
                         10 => self.go(Page::Options),
                         FOUR_PLAYERS => {
-                            self.party.raid = false;
+                            (self.party.raid, self.party.force) = (false, false);
                             self.open_party(Page::Party);
                         }
                         NETWORK => self.open_party(Page::Network),
@@ -852,6 +898,7 @@ impl Session {
             | Page::Party
             | Page::Network
             | Page::Melee
+            | Page::Force
             | Page::Continue
             | Page::GameOver
             | Page::Rankings => {}
@@ -877,6 +924,8 @@ struct Player {
     picture: Option<String>,
     // The arena card of another disc in the texture slot.
     card: Option<String>,
+    // The meters of Tekken Force are loaded.
+    meters: bool,
     movie: Option<Box<ending::Player>>,
     // The versus screen is loading the fight.
     staging: bool,
@@ -898,7 +947,16 @@ impl Player {
             session.go(Page::Options);
         }
         session.music(&data);
-        Ok(Self { data, session, view: Default::default(), picture: None, card: None, movie: None, staging: false })
+        Ok(Self {
+            data,
+            session,
+            view: Default::default(),
+            picture: None,
+            card: None,
+            meters: false,
+            movie: None,
+            staging: false,
+        })
     }
     fn draw(&mut self, size: [f32; 2]) -> Result<()> {
         let g = &self.session;
@@ -924,6 +982,28 @@ impl Player {
         {
             view::picture(crate::ui::CARD, file)?;
             self.card = Some(file.clone());
+        }
+        if let (Some(r), Some(force)) = (g.raid(), &self.data.force) {
+            if !std::mem::replace(&mut self.meters, true) {
+                for (i, file) in force.hud.iter().chain([&force.digits]).enumerate() {
+                    view::picture(crate::ui::FORCE + i as u32, file)?;
+                }
+            }
+            let card = &force.stages[r.stage].card;
+            if self.card.as_ref() != Some(card) {
+                view::picture(crate::ui::CARD, card)?;
+                self.card = Some(card.clone());
+            }
+            self.staging = false;
+            let ready = self.view.prepare(&self.data, g)?;
+            if ready && view::raid_shows(r) {
+                self.view.draw(&self.data, g, size[0] / size[1].max(1.))?;
+            } else {
+                sdk::scene::show(None);
+            }
+            sdk::draw(ui::draw(&self.data, g, size));
+            self.session.loading = !ready;
+            return Ok(());
         }
         if g.performance(&self.data).is_some()
             || g.page == Page::Melee

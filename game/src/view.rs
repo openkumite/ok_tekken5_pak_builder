@@ -19,6 +19,8 @@ mod herd;
 mod layers;
 #[path = "mannequin.rs"]
 mod mannequin;
+#[path = "raid_view.rs"]
+mod raid_view;
 #[path = "scenery.rs"]
 mod scenery;
 #[path = "shade.rs"]
@@ -38,6 +40,7 @@ use kumite_sdk::{
     scene::{self, Filter, Light, Scene, Shadow, Surface, Vertex},
 };
 use ok_tekken5_converter::{helpers, math, motion, skeleton};
+pub use raid_view::{raid_lens, raid_shows};
 use scenery::{State, Wear};
 
 const PIRATES_COVE: &str = "arenas/06.glb";
@@ -363,6 +366,9 @@ struct Part {
     triangles: Vec<u32>,
     // The level triangles of a translucent mesh at the fighters' feet.
     sheet: Vec<[shade::Corner; 3]>,
+    // How a door or a flying piece is moved in the vertices now.
+    pose: Mat4,
+    away: bool,
     // A crowd member got its first pose.
     posed: bool,
     rules: borrowed::Rules,
@@ -418,6 +424,8 @@ struct Model {
     herd: herd::Herd,
     // Half the distance between the fighters.
     half: f32,
+    // Where the doors of a Tekken Force stage are. None: broken.
+    doors: Vec<Option<Mat4>>,
     // The lens of the next picture, if nothing moves it after the arena.
     sight: Option<batch::Sight>,
 }
@@ -502,9 +510,15 @@ fn gather(m: &ModelData, prims: &[usize]) -> Result<(Vec<usize>, Vec<u32>, Vec<u
 
 impl Model {
     fn load(file: &str, slot: usize, outfit: Option<([u8; 3], &str)>) -> Result<Self> {
-        Self::load_with(file, slot, outfit, &[])
+        Self::load_with(file, slot, outfit, &[], &[])
     }
-    fn load_with(file: &str, slot: usize, outfit: Outfit, props: &[crate::book::Prop]) -> Result<Self> {
+    fn load_with(
+        file: &str,
+        slot: usize,
+        outfit: Outfit,
+        props: &[crate::book::Prop],
+        doors: &[Vec<u16>],
+    ) -> Result<Self> {
         let mut maps = Vec::<crate::book::Swatch>::new();
         if let Some((_, path)) = outfit {
             let bytes = read(path)?;
@@ -531,6 +545,7 @@ impl Model {
             skins: vec![],
             herd: Default::default(),
             half: 1.,
+            doors: vec![],
             sight: None,
         };
         let m = &mut this.data;
@@ -628,7 +643,9 @@ impl Model {
                 this.skins.push(palette);
             }
         } else {
-            ensure!(!m.joints.is_empty() && (slot == 3 || !m.clips.is_empty()), "Incomplete fighter {file}");
+            // The soldiers of Tekken Force share motions of their own.
+            let bare = slot == 3 || file.starts_with("t4/force/");
+            ensure!(!m.joints.is_empty() && (bare || !m.clips.is_empty()), "Incomplete fighter {file}");
         }
         // One mesh for each texture of a fighter.
         let joined = if actor { garments(m)? } else { (0..m.prims.len()).map(|i| vec![i]).collect() };
@@ -637,9 +654,10 @@ impl Model {
         for (i, joined) in joined.iter().enumerate() {
             let p = &m.prims[joined[0]];
             let node = p.node as usize;
-            let state = if actor { Some(State::Always) } else { scenery::state(file, &m.nodes[node].name, props) };
+            let state =
+                if actor { Some(State::Always) } else { scenery::state(file, &m.nodes[node].name, props, doors) };
             let Some(state) = state else { continue };
-            let loose = matches!(state, State::Loose | State::Piece(..));
+            let loose = matches!(state, State::Loose | State::Piece(..) | State::Door(_));
             let spec = &info.nodes[node];
             let skin = spec["skin"].as_u64().map(|v| v as usize);
             let film = spec["extras"]["film"] == true;
@@ -771,7 +789,17 @@ impl Model {
                 && !moves
                 && skin.is_none();
             let sheet = if level { shade::level(&vertices, &indices, opacity[texture]) } else { vec![] };
-            let ball = if dynamic { None } else { batch::Ball::around(vertices.iter().map(|v| v.pos.into())) };
+            // Around everything that stays in its place. What turns to the
+            // eye does so around its node.
+            let ball = if actor || skin.is_some() || plant || (moves && dynamic) || !rules.stays() {
+                None
+            } else if rules.still() {
+                batch::Ball::around(vertices.iter().map(|v| v.pos.into()))
+            } else {
+                let at = rest[node].w_axis.truncate();
+                let radius = vertices.iter().map(|v| at.distance(v.pos.into())).fold(0., f32::max);
+                Some(batch::Ball { at, radius })
+            };
             if !dynamic && surface == Surface::Scenery {
                 let points: Vec<_> = vertices.iter().map(|v| Vec3::from(v.pos)).collect();
                 // The camera hides what stands on its own side.
@@ -801,6 +829,8 @@ impl Model {
                 state,
                 triangles,
                 sheet,
+                pose: Mat4::IDENTITY,
+                away: false,
                 posed: false,
                 rules,
                 ball,
@@ -1111,19 +1141,31 @@ impl Model {
                 continue;
             }
             if !p.vertices.is_empty() {
-                if p.rules.moves() {
-                    let place = globals[p.node];
-                    if !p.rules.bend(&mut p.vertices, &p.source, m, place, eye, opacity) && p.scroll == Vec2::ZERO {
-                        push(s, &mut sheets, p, &globals, eye);
-                        continue;
+                let pose = match p.state {
+                    State::Door(k) => match self.doors.get(usize::from(k)).copied().flatten() {
+                        Some(pose) => pose,
+                        None => continue,
+                    },
+                    state if wear.flies(state) => {
+                        let points = p.source.iter().map(|&i| Vec3::from(m.vertices[i].pos));
+                        wear.throw(p.node, points.sum::<Vec3>() / p.source.len().max(1) as f32)
                     }
-                } else if wear.flies(p.state) {
-                    let points = p.source.iter().map(|&i| Vec3::from(m.vertices[i].pos));
-                    let centre = points.sum::<Vec3>() / p.source.len().max(1) as f32;
-                    let matrix = wear.throw(p.node, centre);
+                    _ => Mat4::IDENTITY,
+                };
+                p.away = pose != Mat4::IDENTITY;
+                if !p.away && !sight.as_ref().zip(p.ball).is_none_or(|(sight, ball)| sight.sees(ball)) {
+                    continue;
+                }
+                let mut changed = true;
+                if p.pose != pose {
+                    p.pose = pose;
+                    p.rules.forget();
                     for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
-                        v.pos = matrix.transform_point3(m.vertices[i].pos.into()).into();
+                        v.pos = pose.transform_point3(m.vertices[i].pos.into()).into();
                     }
+                } else if p.rules.moves() && !p.away {
+                    let place = globals[p.node];
+                    changed = p.rules.bend(&mut p.vertices, &p.source, m, place, eye, opacity);
                 } else if let Some(k) = p.skin {
                     let bones = self.skins.get(k).context("missing crowd skin")?;
                     // Nobody poses outside the picture.
@@ -1155,10 +1197,13 @@ impl Model {
                     for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
                         v.pos = matrix.transform_point3(m.vertices[i].pos.into()).into();
                     }
+                } else {
+                    changed = false;
                 }
                 // Thin out grass in front of the fight plane so the players' legs
                 // remain visible when the camera changes sides.
                 if p.plant {
+                    changed = true;
                     for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
                         let [x, _, z] = v.pos;
                         let opacity = plane.map_or(1., |(mid, toward)| {
@@ -1169,11 +1214,12 @@ impl Model {
                     }
                 }
                 if p.scroll != Vec2::ZERO {
+                    changed = true;
                     for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
                         v.uv = p.layer.uv(m.vertices[i].uv, p.scroll * seconds);
                     }
                 }
-                ensure!(scene::mesh_move(p.id, &p.vertices), "Cannot animate scenery");
+                ensure!(!changed || scene::mesh_move(p.id, &p.vertices), "Cannot animate scenery");
             }
             push(s, &mut sheets, p, &globals, eye);
         }
@@ -1321,7 +1367,8 @@ pub struct View {
     story: Option<std::rc::Rc<StoryBanks>>,
     // The arena and four actors. After the numbers of the effects, the
     // further actors of a group in Devil Within.
-    slots: [Option<Model>; 14],
+    slots: [Option<Model>; 21],
+    troop: raid_view::Troop,
     studio: mannequin::Studio,
     shade: shade::Shade,
 }
@@ -1334,7 +1381,7 @@ impl View {
         if self.slots[0].as_ref().is_none_or(|m| &m.file != file) {
             self.slots[0] = None;
             let props = data.combat.props.get(arena).map_or(&[][..], Vec::as_slice);
-            self.slots[0] = Some(Model::load_with(file, 0, None, props)?);
+            self.slots[0] = Some(Model::load_with(file, 0, None, props, &[])?);
             self.shade.reset();
         }
         self.slots[0].as_mut().context("Missing arena")
@@ -1448,6 +1495,9 @@ impl View {
     /// two fighters can take that long on a phone. True: nothing was missing.
     pub fn prepare(&mut self, data: &Catalog, g: &Session) -> Result<bool> {
         self.banks(data, g)?;
+        if let Some(r) = g.raid() {
+            return self.prepare_raid(data, g, r);
+        }
         for (slot, file, outfit) in cast(data, g) {
             let shades = outfit.map(|v| v.0);
             if self.slots[slot].as_ref().is_none_or(|m| m.file != file || m.shades != shades) {
@@ -1498,7 +1548,13 @@ impl View {
             self.show(&s, aspect);
             return Ok(s);
         }
+        if let Some(r) = g.raid() {
+            self.assault(data, g, r, aspect, &mut s)?;
+            self.show(&s, aspect);
+            return Ok(s);
+        }
         self.slots[EXTRA..].fill_with(|| None);
+        self.troop = Default::default();
         let air = data.stages.get(g.arena).and_then(|a| a.air.as_ref());
         let (dir, dark) = borrowed::shadow(air);
         self.banks(data, g)?;
@@ -2189,11 +2245,91 @@ pub(crate) mod tests {
         Ok(())
     }
 
+    // Go through the stages from place to place of their scripts.
+    #[test]
+    fn the_stages_of_tekken_force_draw_with_everybody() -> Result<()> {
+        use crate::fight::raid::{BOSS, STAGES, Scene as Moment};
+        use kumite_sdk::Input;
+        use std::time::Instant;
+        let Some(data) = disc_catalog()?.filter(|d| d.land.is_some()) else { return Ok(()) };
+        for players in [1, 4] {
+            let mut view = View::default();
+            let mut g = Session::default();
+            g.party.players = players;
+            g.begin_force(&data);
+            for stage in 0..STAGES {
+                g.party.assault.as_mut().context("no raid")?.enter(stage);
+                let t = Instant::now();
+                let mut loads = 0;
+                while !view.prepare(&data, &g)? {
+                    loads += 1;
+                }
+                let load = t.elapsed();
+                let r = g.party.assault.as_mut().context("no raid")?;
+                r.scene = Moment::Play;
+                let (mut times, mut most) = ([0.; 4], [0usize; 3]);
+                const FRAMES: u32 = 240;
+                for n in 0..FRAMES {
+                    let t = Instant::now();
+                    let r = g.party.assault.as_mut().context("no raid")?;
+                    r.rules.timer = 3000;
+                    r.tick(&Input {
+                        pads: [if n % 40 < 3 { 1 } else { crate::button::RIGHT }; 4],
+                        ..Default::default()
+                    });
+                    let tick = t.elapsed();
+                    let t = Instant::now();
+                    assert!(view.prepare(&data, &g)?);
+                    let r = g.party.assault.as_ref().context("no raid")?;
+                    let mut s = Scene::new([0., 1.45, 4.], [0., 1., 0.], 0.62);
+                    view.assault(&data, &g, r, 20. / 9., &mut s)?;
+                    let whole = t.elapsed();
+                    let ids: std::collections::BTreeSet<_> = s.meshes.iter().collect();
+                    assert_eq!(ids.len(), s.meshes.len(), "a part of stage {stage} is drawn twice");
+                    let stage = view.slots[0].as_mut().context("no stage")?;
+                    let t = Instant::now();
+                    let mut only = Scene { meshes: vec![], tick: s.tick + 1, ..s.clone() };
+                    stage.sight = batch::Sight::new(&s, 20. / 9.);
+                    stage.stage(&mut only, None, Wear::default())?;
+                    let scenery = t.elapsed();
+                    let t = Instant::now();
+                    let sight = batch::Sight::new(&s, 20. / 9.);
+                    let packed = batch::pack(&s.meshes, &stage.parts, &stage.batches, sight.as_ref());
+                    let pack = t.elapsed();
+                    for (sum, t) in times.iter_mut().zip([tick, whole, scenery, pack]) {
+                        *sum += t.as_secs_f64() * 1000. / f64::from(FRAMES);
+                    }
+                    let here = r.seats[..=BOSS].iter().filter(|s| s.present).count();
+                    for (m, v) in most.iter_mut().zip([s.meshes.len(), packed.len(), here]) {
+                        *m = (*m).max(v);
+                    }
+                }
+                let parts = &view.slots[0].as_ref().context("no stage")?.parts;
+                let moving: usize = parts.iter().map(|p| p.vertices.len()).sum();
+                let sheets: usize = parts.iter().map(|p| p.sheet.len()).sum();
+                println!(
+                    "stage {} with {players}: {loads} loads {load:.1?}, tick {:.2} draw {:.2} (scenery {:.2}, pack {:.2}) ms, {} parts, {} meshes, {} packed, {} bodies, {moving} moving, {sheets} sheets",
+                    stage + 1,
+                    times[0],
+                    times[1],
+                    times[2],
+                    times[3],
+                    parts.len(),
+                    most[0],
+                    most[1],
+                    most[2]
+                );
+                assert!(most[0] > 20 && most[2] >= players);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn every_prop_swaps_its_state_and_its_pieces_start_hidden() -> Result<()> {
         let Some(data) = disc_catalog()? else { return Ok(()) };
         for (arena, props) in data.combat.props.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
-            let stage = Model::load_with(&data.stages[arena].file, 0, None, props)?;
+            let stage = Model::load_with(&data.stages[arena].file, 0, None, props, &[])?;
             let count =
                 |wear: &Wear, state| stage.parts.iter().filter(|p| p.state == state && wear.shows(state)).count();
             for k in 0..props.len() as u8 {
@@ -2218,7 +2354,7 @@ pub(crate) mod tests {
         let Some(data) = disc_catalog()? else { return Ok(()) };
         for arena in crate::ARENAS..data.stages.len() {
             let props = &data.combat.props[arena];
-            let mut stage = Model::load_with(&data.stages[arena].file, 0, None, props)?;
+            let mut stage = Model::load_with(&data.stages[arena].file, 0, None, props, &[])?;
             let mut f = crate::fight::Fight::new(crate::Mode::Practice, [16, 10], data.combat.clone(), arena);
             let corners: Vec<_> = data.combat.arenas[arena].iter().map(|w| Vec2::from(w.a)).collect();
             let (mut least, mut most, mut lens) = (usize::MAX, 0, 0f32);
@@ -2257,7 +2393,7 @@ pub(crate) mod tests {
     #[test]
     fn pirates_cove_keeps_one_prop_state_and_a_stable_backdrop() -> Result<()> {
         let Some(data) = disc_catalog()? else { return Ok(()) };
-        let mut stage = Model::load_with(&data.stages[6].file, 0, None, &data.combat.props[6])?;
+        let mut stage = Model::load_with(&data.stages[6].file, 0, None, &data.combat.props[6], &[])?;
         let parts = |label: &str| {
             stage
                 .parts

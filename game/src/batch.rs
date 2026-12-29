@@ -124,7 +124,7 @@ pub(super) fn pack(shown: &[u32], parts: &[Part], batches: &[Batch], sight: Opti
         on[i] = true;
     }
     let sees = |i: usize| match (sight, parts[i].ball) {
-        (Some(sight), Some(ball)) => sight.sees(ball),
+        (Some(sight), Some(ball)) => parts[i].away || sight.sees(ball),
         _ => true,
     };
     // The state of each batch: whole, and drawn already.
