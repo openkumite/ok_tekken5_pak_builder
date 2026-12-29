@@ -39,12 +39,16 @@ fn build_with(
 #[test]
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
-    let [disc, arenas] = game.inputs else { panic!("expected two images") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 6, env!("CARGO_PKG_VERSION")));
+    let [disc, arenas, tag, third] = game.inputs else { panic!("expected four images") };
+    assert_eq!((game.id, game.data, game.version), ("t5", 7, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "unlocks"]);
     assert_eq!((arenas.id, arenas.required, arenas.kind), ("t4", false, InputKind::Image));
     assert_eq!(arenas.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music"]);
+    for (guests, id) in [(tag, "ttt"), (third, "t3")] {
+        assert_eq!((guests.id, guests.required, guests.kind), (id, false, InputKind::Image));
+        assert!(guests.optional.is_empty());
+    }
     let wasm = Tekken5.logic();
     assert!(wasm.starts_with(b"\0asm"));
     for export in ["kumite_api", "kumite_start", "kumite_tick", "kumite_draw"] {
@@ -178,13 +182,19 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
     if let Some(locked) = locked {
         assert_eq!(index["locked"], locked);
     }
-    assert_eq!(index["combat"]["version"], 13);
+    assert_eq!(index["combat"]["version"], 15);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
+    // The guests' costumes follow those of the disc, each from its own disc.
+    let fighters = index["fighters"].as_array().unwrap();
+    let from = |disc: &str| fighters.iter().filter(|f| f["file"].as_str().unwrap().starts_with(disc)).count();
+    let guests = [from("ttt/"), from("t3/")];
+    assert!([0, 23].contains(&guests[0]) && [0, 4].contains(&guests[1]), "{guests:?}");
+    assert_eq!(index["guests"].is_object(), guests != [0, 0]);
     for (key, count) in [
         ("stages", if arenas { 31 } else { 18 }),
-        ("fighters", 80),
+        ("fighters", 80 + guests[0] + guests[1]),
         ("items", 693),
         ("pictures", 123),
         ("effects", 519),
@@ -209,6 +219,7 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
         assert_eq!(format >> 12, 48000);
         assert_eq!((format >> 9) & 7, 1);
     }
+    const PLACES: [&str; 5] = ["t5/", "t4/", "pictures/t4/", "ttt/", "t3/"];
     let mut paths = HashSet::new();
     fn collect(v: &Value, paths: &mut HashSet<String>) {
         match v {
@@ -218,12 +229,16 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
                     if matches!(key.as_str(), "file" | "portrait" | "parts" | "picture" | "music")
                         && let Some(path) = x.as_str()
                     {
-                        assert!(["t5/", "t4/", "pictures/t4/"].iter().any(|p| path.starts_with(p)), "{path}");
+                        assert!(PLACES.iter().any(|p| path.starts_with(p)), "{path}");
                         paths.insert(format!("assets/{path}"));
                     } else {
                         collect(x, paths);
                     }
                 }
+            }
+            // (lists of files, such as the guests' faces)
+            Value::String(path) if PLACES.iter().any(|p| path.starts_with(p)) => {
+                paths.insert(format!("assets/{path}"));
             }
             _ => {}
         }
@@ -234,8 +249,12 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
             assert_eq!(pak.read_part(path, 0, 2)?, 100u16.to_le_bytes());
             continue;
         }
-        if path == "assets/t5/combat.t5" {
+        if matches!(path.as_str(), "assets/t5/combat.t5" | "assets/t4/force.t5") {
             assert!(pak.size(path).is_some());
+            continue;
+        }
+        if path.ends_with(".json") {
+            serde_json::from_slice::<Value>(&pak.read(path)?)?;
             continue;
         }
         let magic = match path.rsplit('.').next().unwrap() {
@@ -251,7 +270,18 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
         assert_eq!(pak.read_part(path, 0, 4)?, magic, "{path}");
     }
     paths.extend(["manifest.json".into(), "logic.wasm".into(), "assets/manifest.json".into()]);
-    assert_eq!(pak.names()?.into_iter().collect::<HashSet<_>>(), paths);
+    let names: HashSet<_> = pak.names()?.into_iter().collect();
+    // The game finds the guests' voices and effect pictures by name, not through the index.
+    let voice = |name: &str| {
+        let bank = name.strip_prefix("assets/t5/effects/").and_then(|n| n.split('_').next()?.parse::<u32>().ok());
+        bank.is_some_and(|b| (60..70).contains(&b))
+    };
+    let by_name = |name: &str| guests != [0, 0] && (voice(name) || name.starts_with("assets/flights/"));
+    let apart: Vec<_> = names.symmetric_difference(&paths).filter(|n| paths.contains(*n) || !by_name(n)).collect();
+    assert!(apart.is_empty(), "{} files only in the pak or only in its index: {apart:?}", apart.len());
+    if guests[0] > 0 {
+        assert!(names.contains("assets/t5/effects/69_03.flac"), "Angel's own voice is missing");
+    }
     Ok(())
 }
 
