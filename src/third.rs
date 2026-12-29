@@ -34,7 +34,7 @@ fn code(entry: &Value) -> Value {
     c
 }
 
-fn motion(anim: &Value) -> Result<u64> {
+pub fn motion(anim: &Value) -> Result<u64> {
     let name = anim.as_str().context("move without a motion")?;
     let (bank, n) = name.split_once('_').context("bad motion name")?;
     let n: u64 = n.parse().with_context(|| format!("bad motion {name}"))?;

@@ -93,13 +93,6 @@ const ONE: M3 = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
 // The axes of a head that looks ahead, on those of the chest.
 const AHEAD: M3 = [[0., 0., 1.], [1., 0., 0.], [0., 1., 0.]];
 
-const STAND: u16 = 58;
-const CROUCH: u16 = 80;
-// Shortcuts below this one are ways to move.
-const MOVES: u16 = 346;
-// All fighters gather their strength with the four buttons.
-const POWER: u16 = 61;
-
 pub struct Guest {
     pub name: &'static str,
     // The short name in capitals.
@@ -390,6 +383,42 @@ impl<'a> Tag<'a> {
         };
         Ok((tag, t.aliases))
     }
+    /// The motions in the file of a Tekken 3 fighter. Its joints are solved.
+    fn learn(&self, model: &[u8]) -> Result<()> {
+        let s = Source::open(model)?;
+        let names: Vec<&str> = s.list("nodes").iter().map(|n| n["name"].as_str().unwrap_or_default()).collect();
+        let rest: Vec<M3> = s.list("nodes").iter().map(|n| rotation(&place(n))).collect();
+        let slots = JOINTS.map(|j| names.iter().position(|n| *n == j));
+        for a in s.list("animations") {
+            let id = crate::third::motion(&a["name"])? as u16;
+            let mut poses: Vec<Pose> = vec![];
+            for c in a["channels"].as_array().into_iter().flatten() {
+                let node = c["target"]["node"].as_u64().map(|n| n as usize);
+                let Some(slot) = slots.iter().position(|s| s.is_some() && *s == node) else { continue };
+                let sampler = &a["samplers"][c["sampler"].as_u64().unwrap_or_default() as usize];
+                let keys = s.floats(&sampler["output"])?;
+                let turn = c["target"]["path"] == "rotation";
+                let count = keys.len() / if turn { 4 } else { 3 };
+                while poses.len() < count {
+                    let turns = slots.map(|s| s.map_or(ONE, |n| rest[n]));
+                    poses.push(Pose { place: [0.; 3], turns });
+                }
+                for (k, p) in poses.iter_mut().enumerate() {
+                    let k = k.min(count.max(1) - 1);
+                    if turn {
+                        let q = keys.as_chunks::<4>().0.get(k).context("empty track")?;
+                        let long = q.iter().map(|v| v * v).sum::<f32>().sqrt().max(1e-6);
+                        p.turns[slot] = rotation(&local([0.; 3], q.map(|v| v / long)));
+                    } else if slot == ROOT {
+                        p.place = keys.as_chunks::<3>().0.get(k).context("empty track")?.map(|v| v * 1000.);
+                    }
+                }
+            }
+            ensure!(!poses.is_empty(), "empty motion {id} of the Tekken 3 disc");
+            self.motions.borrow_mut().insert(id, Rc::new(poses.iter().map(frame).collect()));
+        }
+        Ok(())
+    }
     fn motion(&self, id: u16) -> Result<Rc<Vec<Frame>>> {
         if let Some(m) = self.motions.borrow().get(&id) {
             return Ok(m.clone());
@@ -401,8 +430,26 @@ impl<'a> Tag<'a> {
     }
 }
 
+/// The shortcuts of the moves that everybody has.
+#[derive(Clone, Copy)]
+struct Basics {
+    stand: u16,
+    crouch: u16,
+    // All below this one are ways to move.
+    moves: u16,
+    power: u16,
+    win: u16,
+    intro: u16,
+}
+const TAG: Basics = Basics { stand: 58, crouch: 80, moves: 346, power: 61, win: 4770, intro: 4 };
+// The disc of Tekken 3 lists these in its rules. Dr. Bosconovitch has a
+// stance of his own, because his usual one is to lie on the floor.
+const THIRD: Basics = Basics { stand: 3, crouch: 40, moves: 342, power: 6, win: 3431, intro: 0 };
+const DOCTOR: Basics = Basics { stand: 40, crouch: 3583, ..THIRD };
+
 /// A fighter's own view of the tables.
 struct Fighter<'a> {
+    basics: Basics,
     tag: &'a Tag<'a>,
     body: usize,
     moveset: usize,
@@ -469,10 +516,10 @@ impl Fighter<'_> {
     // Moves without a blow of their own count if one follows.
     fn playable(&self, alias: u16) -> Result<bool> {
         let Some(m) = self.get(alias) else { return Ok(false) };
-        if self.strikes(m) || alias == POWER {
+        if self.strikes(m) || alias == self.basics.power {
             return Ok(true);
         }
-        if m.active[0] != 0 || alias < MOVES {
+        if m.active[0] != 0 || alias < self.basics.moves {
             return Ok(false);
         }
         Ok(self.follows(alias, m)?.is_some()
@@ -480,7 +527,7 @@ impl Fighter<'_> {
                 c.cmd < 0x4000
                     && c.cmd & 15 != 0
                     && c.cond == 0
-                    && c.dest >= MOVES
+                    && c.dest >= self.basics.moves
                     && self.get(c.dest).is_some_and(|m| self.strikes(m))
             }))
     }
@@ -502,7 +549,7 @@ impl Fighter<'_> {
             if c.kind != "command" || c.cmd >= 0x4000 || buttons == 0 || !matches!(c.cond, 0 | 37) {
                 continue;
             }
-            if buttons == 15 && c.dest != POWER {
+            if buttons == 15 && c.dest != self.basics.power {
                 continue;
             }
             if c.win_start > c.win_end || !self.playable(c.dest)? {
@@ -698,7 +745,7 @@ impl Fighter<'_> {
     // Walk the directions from standing and crouching. Each step changes
     // what the buttons do next.
     fn footwork(&self) -> Result<BTreeMap<u16, State>> {
-        let mut todo = VecDeque::from([STAND, CROUCH]);
+        let mut todo = VecDeque::from([self.basics.stand, self.basics.crouch]);
         let mut states = BTreeMap::new();
         while let Some(id) = todo.pop_front() {
             if states.contains_key(&id) {
@@ -707,7 +754,7 @@ impl Fighter<'_> {
             let Some(m) = self.get(id).filter(|m| m.active[0] == 0) else { continue };
             let last = self.end(m)?;
             let rest = if last.exec == 0 { m.next.alias } else { last.dest };
-            let rest = if self.get(rest).is_some_and(|m| m.active[0] == 0) { rest } else { STAND };
+            let rest = if self.get(rest).is_some_and(|m| m.active[0] == 0) { rest } else { self.basics.stand };
             let mut state =
                 State { step: None, attacks: self.links(m)?, next: vec![], end: self.length(m)?.max(1), rest };
             todo.push_back(rest);
@@ -826,21 +873,23 @@ impl Fighter<'_> {
     }
     // The last command of the stance with this code is the plain one.
     fn step(&self, code: u16) -> Result<u16> {
-        let list = self.cancels(self.named(STAND)?)?;
-        let c = list.iter().rfind(|c| c.cmd == code && c.cond == 0).context("fighter cannot walk")?;
-        Ok(self.named(c.dest)?.motion)
+        let list = self.cancels(self.named(self.basics.stand)?)?;
+        // Dr. Bosconovitch does not walk. He stays in his stance.
+        let to = list.iter().rfind(|c| c.cmd == code && c.cond == 0).map_or(self.basics.stand, |c| c.dest);
+        Ok(self.named(to)?.motion)
     }
 
     fn book(&self, common: &Bank) -> Result<Book> {
         let states = self.footwork()?;
-        let openers = self.links(self.named(STAND)?)?;
+        let openers = self.links(self.named(self.basics.stand)?)?;
         let mut sequences: Vec<Sequence> = vec![];
         let mut known = HashMap::new();
-        let base = std::iter::once(STAND);
-        for state in base.chain(states.keys().copied().filter(|&k| k != STAND)) {
+        let base = std::iter::once(self.basics.stand);
+        for state in base.chain(states.keys().copied().filter(|&k| k != self.basics.stand)) {
             for c in self.cancels(self.named(state)?)? {
                 // The states hold their plain blows, but not their grabs.
-                let known_there = state != STAND && c.cmd < 0x8000 && !self.get(c.dest).is_some_and(|m| self.grabs(m));
+                let known_there =
+                    state != self.basics.stand && c.cmd < 0x8000 && !self.get(c.dest).is_some_and(|m| self.grabs(m));
                 if known_there || !matches!(c.cond, 0 | 37) {
                     continue;
                 }
@@ -854,7 +903,7 @@ impl Fighter<'_> {
         }
         let (mut techniques, mut throws) = (vec![], vec![]);
         for mut s in sequences {
-            if s.states.first() == Some(&STAND) {
+            if s.states.first() == Some(&self.basics.stand) {
                 s.states.clear();
             }
             let Some(m) = self.get(s.input.to) else { continue };
@@ -906,16 +955,16 @@ impl Fighter<'_> {
         let body = |alias: u16| stance(self.bones, self.scale, &self.tag.motion(motion(alias)?)?);
         Ok(Book {
             skeleton: skeleton_file(self.bones, self.scale),
-            stand: motion(STAND)?,
-            standing_body: body(STAND)?,
-            crouch: motion(CROUCH)?,
-            crouching_body: body(CROUCH)?,
+            stand: motion(self.basics.stand)?,
+            standing_body: body(self.basics.stand)?,
+            crouch: motion(self.basics.crouch)?,
+            crouching_body: body(self.basics.crouch)?,
             rise: rise(common, self.scale)?,
             walk: [self.step(0x410)?, self.step(0x110)?],
             dash: [self.step(0x8001)?, self.step(0x8002)?],
-            win: motion(4770)?,
-            intro: motion(4)?,
-            base: STAND,
+            win: motion(self.basics.win)?,
+            intro: motion(self.basics.intro)?,
+            base: self.basics.stand,
             states,
             openers,
             strikes,
@@ -1517,7 +1566,15 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
                 Some(b) => b,
                 None => {
                     let aliases = aliases.clone();
-                    let f = Fighter { tag: &tag, body: g.body, moveset: g.moveset, aliases, bones: &body.bones, scale };
+                    let f = Fighter {
+                        basics: TAG,
+                        tag: &tag,
+                        body: g.body,
+                        moveset: g.moveset,
+                        aliases,
+                        bones: &body.bones,
+                        scale,
+                    };
                     let mut b = f.book(common).with_context(|| format!("reading {}", g.name))?;
                     let bank = sounds.voice_banks.characters.iter().find(|c| c.model_record == id);
                     let bank = bank.context("fighter without a voice")?;
@@ -1678,10 +1735,11 @@ mod tests {
         let Some(path) = std::env::var_os("OK_T3") else { return Ok(()) };
         let files = ok_converter_common::io::StdFs(path.into());
         // The moveset, and the shortcuts of standing and crouching.
-        for (name, moveset, stand, crouch) in [("Gon", 19, 3, 40), ("Dr. Bosconovitch", 18, 40, 3583)] {
+        for (name, moveset, basics) in [("Gon", 19, THIRD), ("Dr. Bosconovitch", 18, DOCTOR)] {
+            let Basics { stand, crouch, .. } = basics;
             let (tag, aliases) = Tag::third(&files, moveset)?;
             let known = aliases.iter().flatten().count();
-            let f = Fighter { tag: &tag, body: moveset, moveset, aliases, bones: &[], scale: 1. };
+            let f = Fighter { basics, tag: &tag, body: moveset, moveset, aliases, bones: &[], scale: 1. };
             for (id, posture) in [(stand, 0x1952), (crouch, 0x3129)] {
                 assert_eq!(f.named(id)?.posture.raw & 0xffff, posture, "{name} {id}");
             }
@@ -1689,6 +1747,37 @@ mod tests {
             let from = f.cancels(f.named(stand)?)?.len();
             eprintln!("{name}: {known} shortcuts, {blows} blows, {from} ways out of the stance");
             assert!(blows > 50 && from > 20);
+            let model = if moveset == 19 { 239 } else { 247 };
+            tag.learn(&files.read(&format!("characters/model_{model}.glb"))?)?;
+            for id in [stand, crouch] {
+                let m = f.named(id)?;
+                let frames = tag.motion(m.motion)?;
+                let height = motion::pose(&frames[0], 1.).0[1];
+                eprintln!("  {id}: motion {}, {} frames of {}, hips at {height:.0}", m.motion, frames.len(), m.frames);
+                assert!(frames.len() >= usize::from(m.frames) && height > 100.);
+            }
+            let missing =
+                (0..f.aliases.len() as u16).filter_map(|a| f.get(a)).filter(|m| tag.motion(m.motion).is_err());
+            assert_eq!(missing.count(), 0, "{name} lacks motions");
+            let id = model;
+            let m = Model { model: id, motion_scale: 4096., hands: None, face: None };
+            let body = super::model(&files, &m).with_context(|| format!("body of {name}"))?;
+            let legs = [16, 17].map(|b| body.bones[b].t.iter().map(|v| v * v).sum::<f32>().sqrt());
+            eprintln!("  {} bones, legs {legs:.0?}", body.bones.len());
+            assert!(legs.iter().all(|l| *l > 100.));
+            let Some((_, bytes)) = disc() else { continue };
+            let common = Bank::parse(&bytes)?;
+            let f = Fighter { bones: &body.bones, ..f };
+            let b = f.book(&common).with_context(|| format!("book of {name}"))?;
+            eprintln!(
+                "  {} openers, {} states, {} strikes, {} techniques, {} throws, {} reactions",
+                b.openers.len(),
+                b.states.len(),
+                b.strikes.len(),
+                b.techniques.len(),
+                b.throws.len(),
+                b.reactions.len()
+            );
             for a in 0..f.aliases.len() as u16 {
                 if let Some(m) = f.get(a) {
                     f.cancels(m).with_context(|| format!("{name} {a}"))?;
@@ -1748,7 +1837,15 @@ mod tests {
             let scale = m.motion_scale / 4096.;
             let aliases =
                 read::<Shortcuts>(&files, &format!("gamedata/movesets/moveset_{:02}.json", g.moveset))?.aliases;
-            let f = Fighter { tag: &tag, body: g.body, moveset: g.moveset, aliases, bones: &body.bones, scale };
+            let f = Fighter {
+                basics: TAG,
+                tag: &tag,
+                body: g.body,
+                moveset: g.moveset,
+                aliases,
+                bones: &body.bones,
+                scale,
+            };
             let b = f.book(&bank).with_context(|| g.name)?;
             let reach = |s: &Strike| s.contacts.iter().map(|c| c[2]).max().unwrap_or(0);
             println!(
