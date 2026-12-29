@@ -1240,15 +1240,22 @@ impl Raid {
         let room = |yaw: f32| {
             let ray = Vec2::from_angle(yaw);
             let ends = [-0.6, 0., 0.6].map(|side| ray * length + ray.perp() * side);
-            ends.map(|e| self.terrain.exit(target, e.normalize_or(ray))).into_iter().fold(length + 0.3, f32::min)
+            let ahead =
+                ends.map(|e| self.terrain.exit(target, e.normalize_or(ray))).into_iter().fold(f32::MAX, f32::min);
+            // The way to the player has to be free as well.
+            let own = target + ray * length - mid;
+            let share = self.terrain.exit(mid, own.normalize_or(ray)) / own.length().max(0.1);
+            ahead.min(share * (length + 0.3)).min(length + 0.3)
         };
         let usual = base + if c.fresh { high } else { off.clamp(low, high) };
         let yaw = if room(usual) >= length {
             usual
         } else {
-            let swings = (-3..=3).map(|k| base + k as f32 * 12_f32.to_radians()).chain([usual]);
+            let swings = (-8..=8).map(|k| base + k as f32 * 12_f32.to_radians()).chain([usual]);
             // Stay near the present side unless another is clearly better.
-            let score = |yaw: f32| room(yaw) - 0.8 * wrap(yaw - if c.fresh { usual } else { c.yaw }).abs();
+            let wide = |yaw: f32| (wrap(yaw - base).abs() - 0.7).max(0.);
+            let turn = |yaw: f32| wrap(yaw - if c.fresh { usual } else { c.yaw }).abs();
+            let score = |yaw: f32| room(yaw) - 0.8 * turn(yaw) - 1.5 * wide(yaw);
             swings.max_by(|a, b| score(*a).total_cmp(&score(*b))).unwrap_or(usual)
         };
         if c.fresh {
@@ -1262,7 +1269,10 @@ impl Raid {
         let first = std::mem::take(&mut c.fresh);
         // In a narrow place the lens comes a little closer.
         let ray = Vec2::from_angle(c.yaw);
-        let exit = self.terrain.exit(Vec2::new(c.at.x, c.at.z), ray);
+        let at = Vec2::new(c.at.x, c.at.z);
+        let own = at + ray * c.length - mid;
+        let share = self.terrain.exit(mid, own.normalize_or(ray)) / own.length().max(0.1);
+        let exit = self.terrain.exit(at, ray).min(share * c.length);
         let room = (exit - 0.3).clamp(CLOSEST, c.length);
         c.near = if first { room } else { c.near + (room - c.near) * if room < c.near { 0.2 } else { 0.05 } };
         c.exit = exit;

@@ -188,6 +188,10 @@ impl ForceIndex {
         );
         let scripts = self.stages.iter().map(|s| Ok(Rc::new(serde_json::from_slice(&read(&s.script)?)?)));
         let scripts = scripts.collect::<Result<_>>()?;
+        // Their blows count on the health of Tekken 4.
+        for m in force.soldiers.iter_mut().flat_map(|b| b.strikes.values_mut()).filter(|m| m.damage > 0) {
+            m.damage = fight::raid::scaled(m.damage.into()) as u8;
+        }
         combat.fighters.append(&mut force.soldiers);
         combat.arenas.push(vec![]);
         combat.solid.push(vec![]);

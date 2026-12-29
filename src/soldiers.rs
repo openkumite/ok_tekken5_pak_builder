@@ -14,7 +14,7 @@ use ok_tekken5_converter::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map::Entry};
 
 pub const TYPES: usize = 6;
 const TRACKS: usize = 23;
@@ -294,11 +294,11 @@ impl Soldier<'_> {
         for s in strikes.values() {
             let all = [s.hit, s.guard, s.counter, s.crouch_hit, s.crouch_counter, s.crouch_guard, s.grounded[0]];
             for r in all.into_iter().chain(s.airborne).filter(|r| r.motion != 0) {
-                if !reactions.contains_key(&r.motion) {
+                if let Entry::Vacant(place) = reactions.entry(r.motion) {
                     let frames = self.frames(r.motion)?;
                     let mut clip = receive(&self.bones, self.scale, &frames, None)?;
                     clip.frames = vec![];
-                    reactions.insert(r.motion, clip);
+                    place.insert(clip);
                 }
             }
         }

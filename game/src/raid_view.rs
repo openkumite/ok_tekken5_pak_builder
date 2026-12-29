@@ -9,6 +9,8 @@ use crate::{
 pub(super) const TROOP: usize = 8;
 const TROOPS: usize = 12;
 pub(super) const CHIEF: usize = TROOP + TROOPS;
+// Soldiers closer to the lens than this are not drawn.
+const CLEAR: f32 = 2.;
 // The marks for items use the numbers of the next slot.
 const MARK: u32 = (CHIEF as u32 + 1) * 4096;
 const MARKS: usize = 10;
@@ -24,7 +26,11 @@ pub fn raid_lens(r: &Raid, aspect: f32) -> Lens {
     let eye = r.lens.eye + up;
     let d = eye.distance(r.lens.at);
     // Look through a wall that stands right behind the players.
-    let near = if r.lens.exit < d { (d - r.lens.exit + 0.15).min(d - 0.9) } else { 0. };
+    // The cut never reaches a player.
+    let view = (r.lens.at - r.lens.eye).normalize_or(Vec3::X);
+    let depth = |s: &Seat| (Vec3::new(s.player.pos.x, s.floor + 1., s.player.pos.y) - r.lens.eye).dot(view);
+    let first = r.seats[..r.heroes].iter().filter(|s| s.present).map(depth).fold(f32::MAX, f32::min);
+    let near = if r.lens.exit < d { (d - r.lens.exit + 0.15).min(first - 0.6).max(0.) } else { 0. };
     Lens { eye, target: r.lens.at + up, fov, near }
 }
 
@@ -164,7 +170,10 @@ impl View {
             let blinks = seat.down > 120 && i >= HEROES && i != BOSS && seat.down / 3 % 2 == 0;
             let at = Vec3::new(seat.player.pos.x, seat.floor + 0.9, seat.player.pos.y);
             let seen = sight.as_ref().is_none_or(|v| v.sees(batch::Ball { at, radius: 1.4 }));
-            if !seat.present || blinks || !seen {
+            // A body right before the lens would hide the fight.
+            let gap = (at - lens.eye).dot((lens.target - lens.eye).normalize_or(Vec3::X));
+            let hides = (HEROES..BOSS).contains(&i) && gap < (lens.near + 0.6).max(CLEAR);
+            if !seat.present || blinks || !seen || hides {
                 continue;
             }
             let slot = match i {

@@ -118,3 +118,45 @@ fn many_more_campaigns() {
     let count = std::env::var("COUNT").ok().and_then(|v| v.parse().ok()).unwrap_or(96);
     campaign(from..from + count);
 }
+
+// How far a mortal player comes that only presses a few buttons.
+#[test]
+#[ignore = "a measurement"]
+fn how_hard_the_stages_are() {
+    if catalog().is_none() {
+        return;
+    }
+    std::thread::scope(|s| {
+        for n in 0..8usize {
+            s.spawn(move || {
+                let data = catalog().unwrap();
+                let heroes = &[10, 16, 26, 30][..1 + n / 4 * 3];
+                let mut r = Raid::new(heroes, [3, 26, 14, 8], data.combat.clone(), data.land.clone().unwrap(), 77);
+                r.enter(n % 4);
+                let (mut lost, mut t) = (vec![], 0u32);
+                let mut paths = [const { None }; HEROES];
+                while t < 60 * 60 * 15 && !matches!(r.scene, Scene::Clear | Scene::Won) && lost.len() < 12 {
+                    let mut input = Input::default();
+                    for i in 0..r.heroes {
+                        let play = r.scene == Scene::Play;
+                        input.pads[i] =
+                            if play { walker(&r, i, t, &mut paths[i]) } else { u16::from(t.is_multiple_of(8)) * 4 };
+                    }
+                    let before = r.scene;
+                    r.tick(&input);
+                    if matches!(r.scene, Scene::Continue) && before != r.scene {
+                        lost.push((t / 60, r.rules.kills, r.rules.timer / 60));
+                    }
+                    t += 1;
+                }
+                println!(
+                    "stage {} with {}: {:?} after {} s, lost at (s, kills, clock) {lost:?}",
+                    n % 4 + 1,
+                    r.heroes,
+                    r.scene,
+                    t / 60
+                );
+            });
+        }
+    });
+}
