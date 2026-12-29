@@ -62,7 +62,13 @@ fn campaign(runs: std::ops::Range<u32>) {
         let data = catalog().unwrap();
         let (stage, count) = (n as usize % 4, 1 + n as usize / 4 % HEROES);
         let heroes = &[10, 16, 26, 30][..count];
-        let mut r = Raid::new(heroes, [3, 26, 14, 8], data.combat.clone(), data.land.clone().unwrap(), 5000 + n * 1977);
+        let mut r = Raid::new(
+            heroes,
+            crate::mission::bosses(&data, n << 8),
+            data.combat.clone(),
+            data.land.clone().unwrap(),
+            5000 + n * 1977,
+        );
         r.enter(stage);
         let (mut all, mut tight) = (0, 0);
         let t = play(&mut r, 60 * 60 * 12, |r| {
@@ -133,7 +139,13 @@ fn how_hard_the_stages_are() {
             s.spawn(move || {
                 let data = catalog().unwrap();
                 let heroes = &[10, 16, 26, 30][..1 + n / 4 * 3];
-                let mut r = Raid::new(heroes, [3, 26, 14, 8], data.combat.clone(), data.land.clone().unwrap(), 77);
+                let mut r = Raid::new(
+                    heroes,
+                    crate::mission::bosses(&data, 0),
+                    data.combat.clone(),
+                    data.land.clone().unwrap(),
+                    77,
+                );
                 r.enter(n % 4);
                 let (mut lost, mut t) = (vec![], 0u32);
                 let mut paths = [const { None }; HEROES];
@@ -192,7 +204,7 @@ fn device(stage: usize, port: u16, seat: usize, guests: usize, lost: u32, ready:
         let r = raid.get_or_insert_with(|| {
             let mut r = Raid::new(
                 &[10, 16, 26, 30][..=guests],
-                [3, 26, 14, 8],
+                crate::mission::bosses(&data, net.setup.seed),
                 data.combat.clone(),
                 land.clone(),
                 net.setup.seed,
@@ -290,4 +302,19 @@ fn join_the_game() {
         }
     }
     assert!(n > 0, "the match never began");
+}
+
+#[test]
+fn the_right_bosses_wait() {
+    let Some(data) = catalog() else { return };
+    let names: Vec<_> = data.roster.iter().map(|p| p.name.as_str()).collect();
+    println!("{names:?}");
+    for seed in 0..200u32 {
+        let ids = crate::mission::bosses(&data, seed << 8);
+        let [first, second, third, last] = ids.map(|i| names[i].to_uppercase());
+        assert!(second.starts_with("KUMA"), "{second}");
+        assert!(third.starts_with("KAZUYA"), "{third}");
+        assert!(last.starts_with("HEIHACHI"), "{last}");
+        assert!(!["KUMA", "KAZUYA", "HEIHACHI", "JINPACHI"].iter().any(|n| first.starts_with(n)), "{first}");
+    }
 }

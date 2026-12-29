@@ -12,7 +12,9 @@ use kumite_sdk::{self as sdk, Input, button};
 
 /// Who waits at the end of each stage. The first is anybody but the others.
 pub fn bosses(data: &Catalog, seed: u32) -> [usize; STAGES] {
-    let find = |name: &str| data.roster.iter().position(|p| p.name.eq_ignore_ascii_case(name)).unwrap_or(0);
+    // The roster has full names, like KAZUYA MISHIMA.
+    let called = |p: &str, name: &str| p.split(' ').next().is_some_and(|first| first.eq_ignore_ascii_case(name));
+    let find = |name: &str| data.roster.iter().position(|p| called(&p.name, name)).unwrap_or(0);
     let known = ["Kuma", "Kazuya", "Heihachi"].map(find);
     // Jinpachi would be far too strong for the first stage.
     let last = data.roster.len().saturating_sub(1);
