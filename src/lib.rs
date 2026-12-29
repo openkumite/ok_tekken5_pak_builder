@@ -54,13 +54,13 @@ pub const GAME: Game = Game {
         Input {
             id: ARENAS,
             name: "Tekken 4",
-            about: "PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328). Adds only its 13 arenas with their crowds and breakable objects. Tekken 5 is complete without it.",
+            about: "PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328). Adds its 13 arenas with their crowds and breakable objects, and the four stages of Tekken Force. Tekken 5 is complete without it.",
             choose: "Choose the disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
             required: false,
             kind: InputKind::Image,
             types: &[],
-            // The arenas pass through a pak of their own first.
-            bytes: 630_000_000,
+            // Arenas and Tekken Force, which pass through files of their own first.
+            bytes: 870_000_000,
             optional: &[Part { id: "music", name: "Music", bytes: 200_000_000 }],
         },
     ],

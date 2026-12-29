@@ -2,9 +2,9 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Rebuild your pak from the disc for version 0.8.0.** The builder now uses pak data version 6, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 13, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
+**Rebuild your pak from the disc for version 0.8.0.** The builder now uses pak data version 6, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 14, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
 
-- An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects and music. See [arenas from Tekken 4](#arenas-from-tekken-4).
+- An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects and music, and [Tekken Force](#tekken-force) with all four stages. See [the Tekken 4 disc](#tekken-4-disc).
 - Devil Within has a playable opening encounter for one to four players and a free camera for all five stages. See [controls and room list](#tekken-devil-within).
 - VS Battle plays disc camera, face, hand, speech and subtitle tracks for both entrances. The camera follows launches and lateral movement, fighters track their opponent, and loose clothing moves during fights, Story scenes and gallery playback.
 - Combat format 11 adds Hwoarang’s right stance and follow-ups. Press both kicks together to switch stances. Hold back through a forward right kick to stay in left stance.
@@ -23,9 +23,9 @@ cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso"
 openkumite out/t5.pak
 ```
 
-### Arenas from Tekken 4
+### Tekken 4 disc
 
-A second disc is optional. **Tekken 4** for PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328), adds its 13 arenas to every mode where you choose an arena: VS and Team Battle, Practice, Four players and Network play. It adds arenas only. Fighters, movies and modes come from the Tekken 5 disc, which is complete without it.
+A second disc is optional. **Tekken 4** for PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328), adds its 13 arenas to every mode where you choose an arena: VS and Team Battle, Practice, Four players and Network play. It also adds the [Tekken Force](#tekken-force) mode with its soldiers. Everything else comes from the Tekken 5 disc, which is complete without it. The second disc adds about 0.9 GB to the pak.
 
 ```sh
 cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso" --t4 "/path/to/Tekken 4.iso"
@@ -49,13 +49,25 @@ On first launch, choose a difficulty with Up or Down and press **Enter**. The ga
 - **VS Battle** starts with two local players. Use Left or Right on the menu row to switch to the CPU. Choose both fighters and the arena. Win two rounds by knockout or leading on health when time runs out.
 - **Team Battle** takes three picks per side. The losing side sends in its next fighter after each round.
 - **4 Players** puts four fighters in one arena, two against two or everyone for themselves. See [Four players](#four-players).
-- **Network Play** runs a 1 VS 1, 2 VS 2 or Free for All match, or Devil Within, between devices. See [Network play](#network-play).
+- **Network Play** runs a 1 VS 1, 2 VS 2 or Free for All match, Devil Within or Tekken Force, between devices. See [Network play](#network-play).
 - **Practice** starts in Freestyle. See the controls below.
+- **Tekken Force** needs the Tekken 4 disc. Use Left or Right on its menu row to set one to four players. See [Tekken Force](#tekken-force).
 - **Tekken Devil Within** starts in Laboratory A. Use Left or Right on its menu row to switch between Play, Co-op and five stage previews.
 - **Customize** opens the motion gallery. Orbit and zoom with the arrows. U / I step through clips, K changes arena and J pauses. While paused, U / I jump ten clips and K cycles through accessories. Enter returns to fighter selection.
 - **Options** sets CPU difficulty. **Arcade History** is still unavailable.
 
 On the first row, hold **H** and press **K** for a quick fight or **J** for a CPU demo. Press Enter to take control during a demo. In VS Battle, press Start or an attack button to advance past the matchup screen. Each further press skips one entrance.
+
+### Tekken Force
+
+The four stages of Tekken 4, played with the fighters of Tekken 5: Military Installation, Temple Ruins, Corridor and Mishima Fortress. Defeat the soldiers of each area before time runs out. A boss ends every stage: any other fighter in the first, then Kuma, Kazuya and Heihachi.
+
+- Fighters keep their own moves. L1 and R1 turn to the next opponent and holding R2 guards, unless your button settings give these an attack.
+- Cases on the floor restore life, charge the next blow or give points. The time and life left and the cases found count as a bonus at the end of a stage.
+- One to four players share a picture, or play over the network with a picture each. The number of soldiers stays the same, so a group has it easier.
+- After a defeat or when time runs out, press a button during the countdown to repeat the stage.
+
+The [combat notes](docs/combat.md#tekken-force) list what differs from the original.
 
 ### Tekken Devil Within
 

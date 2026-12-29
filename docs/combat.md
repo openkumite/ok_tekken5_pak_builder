@@ -1,6 +1,6 @@
 # Local combat in version 0.8
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 13 uses pak data version 6. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 14 uses pak data version 6. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
@@ -296,6 +296,22 @@ These points are simplified:
 - Flowing water and sand in Beach and Jungle stand still.
 - Ambient sounds, floor mist and steam are missing.
 - Members of a large crowd take turns to move, each at 20 poses a second.
+
+## Tekken Force
+
+The [builder](../src/assault.rs) copies the four Tekken Force stages that the Tekken 4 converter writes and collects their walls, floors, barriers and event scripts in `assets/t4/force.t5`. The [soldier reader](../src/soldiers.rs) turns the six kinds of soldiers into the move tables of this game, with their strikes, reactions and motions from the Tekken 4 disc.
+
+The [script](../game/src/force.rs) runs the areas, triggers, doors, items and entrances of the disc at 60 ticks a second. The [simulation](../game/src/raid.rs) places up to four players, twelve soldiers and a boss on the uneven floor and fights every pair with the rules of this game. The [bot](../game/src/raid_bot.rs) of the tests plays all four stages to the end with one to four players.
+
+These points differ from the original:
+
+- Life and the soldiers' damage are scaled to the life bars of Tekken 5.
+- The bosses are the fighters of Tekken 5 with their own moves and CPU.
+- Items appear as plain cases, because the converter does not write their models.
+- The camera is our own. It keeps every player in the picture and swings away from walls.
+- A soldier or player that a door cuts off is brought back, and a door that locked a player out opens again. This keeps a group from getting stuck.
+
+The network game sends pads through the same link as the fights and compares a hash of the players, soldiers, clock, score and random seed.
 
 ## Belts and clothing
 
