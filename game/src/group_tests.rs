@@ -134,9 +134,10 @@ fn the_group_camera_never_looks_past_the_floor_of_the_cathedral() -> Result<()> 
 fn the_last_two_opponents_get_the_camera_of_a_duel() -> Result<()> {
     let data = disc_combat()?.unwrap_or_else(example);
     let all = data.fighters.len();
+    let arena = 9.min(data.arenas.len() - 1);
     let aspect = 20. / 9.;
     for (rule, fallen) in [(Rule::Teams, [0, 1]), (Rule::Teams, [2, 1]), (Rule::All, [0, 2])] {
-        let mut m = Melee::new(rule, [0, 1, 2, 3].map(|i| i % all), [true; 4], data.clone(), 9);
+        let mut m = Melee::new(rule, [0, 1, 2, 3].map(|i| i % all), [true; 4], data.clone(), arena);
         m.f.phase = Phase::Play;
         for _ in 0..60 {
             m.tick(&Input::default());
