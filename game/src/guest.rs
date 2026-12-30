@@ -753,6 +753,31 @@ impl Guest {
         };
         let mut r = Reaction { motion, frames, slide, knockdown: falls, ..Reaction::default() };
         r.push[..push.len()].copy_from_slice(push);
+        // (another of this fighter gave it: what that very blow does)
+        let native = h.attack.native_damage;
+        let mut own = self.fight.book(0).strikes.values().filter(|m| format!("t5_{:04x}", m.motion) == h.attack.name);
+        if let (false, Some(m)) =
+            (h.blocked, own.clone().find(|m| i32::from(m.damage) == native).or_else(|| own.next()))
+        {
+            let known = |r: &Reaction| r.motion != 0;
+            let crouch = p.action.low();
+            let exact = if air {
+                m.airborne
+            } else {
+                let counter = [crouch.then_some(m.crouch_counter), Some(m.counter)].map(|r| r.filter(|_| h.counter));
+                let clean =
+                    m.clean.as_ref().filter(|c| i32::from(c.damage) == native && c.damage != m.damage).map(|c| c.hit);
+                let hit = [clean, crouch.then_some(m.crouch_hit), Some(m.hit)];
+                counter.into_iter().chain(hit).flatten().find(known)
+            };
+            // (who is out falls, whatever it does to others)
+            if let Some(exact) = exact.filter(|r| known(r) && (r.knockdown || self.health > 0)) {
+                r = exact;
+                if r.knockdown && r.frames == 0 {
+                    r.frames = self.fight.book(0).reactions.get(&r.motion).map_or(0, |c| c.travel.len() as u16);
+                }
+            }
+        }
         let shown = p.motion(self.fight.book(0));
         let target = &mut self.fight.players[0];
         let facing = p.facing(ahead);
