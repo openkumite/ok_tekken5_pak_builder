@@ -2,9 +2,11 @@
 //! turn the same joints about the same axes, and even share some motions. So
 //! each motion becomes the 23 tracks of Tekken 5, and the move tables become
 //! the same books as those of its own fighters.
+use crate::flashes::Table;
 use crate::{
     book::{
-        Book, CleanHit, Cue, DirectionChange, IMPULSE_TICKS, Link, Reaction, Receiver, Sequence, State, Strike, Throw,
+        Book, CleanHit, Cue, DirectionChange, Flash, Flashes, GROUND, IMPULSE_TICKS, Link, Reaction, Receiver,
+        Sequence, Show, State, Strike, Throw,
     },
     combat::{bake, receive, rise, stance},
     drape::{Loose, Push, Shade, Strand, Wings},
@@ -116,6 +118,7 @@ pub const GUESTS: [Guest; 7] = [
 // A costume of Devil with a name and a portrait of its own.
 const ANGEL: u16 = 666;
 const ANGEL_BODY: usize = 38;
+const ROGER: usize = 22;
 // Another costume of Roger Jr.
 pub const ALEX: u16 = 570;
 
@@ -449,6 +452,8 @@ struct Basics {
     intro: u16,
     // A second stance, on the floor.
     floor: Option<u16>,
+    // Tekken 3, whose moves have fewer kinds of timed events.
+    old: bool,
     // What the things that fly are, by their number at the end of a limb.
     flights: &'static [(usize, usize, u8)],
 }
@@ -460,6 +465,7 @@ const TAG: Basics = Basics {
     win: 4770,
     intro: 4,
     floor: None,
+    old: false,
     // Devil and True Ogre.
     flights: &[(29, 24, BEAM), (20, 24, BREATH)],
 };
@@ -479,6 +485,7 @@ const THIRD: Basics = Basics {
     win: 3431,
     intro: 0,
     floor: None,
+    old: true,
     flights: &[(17, 26, FIRE), (17, 27, GAS), (19, 25, MIST), (19, 28, MIST)],
 };
 const DOCTOR: Basics = Basics { stand: 40, crouch: 3583, floor: Some(3), ..THIRD };
@@ -768,6 +775,7 @@ impl Fighter<'_> {
             links: self.links(m)?,
             automatic: self.follows(alias, m)?,
             flight,
+            flashes: self.flashes(m),
             ..Strike::default()
         };
         if first == 0 {
@@ -824,8 +832,16 @@ impl Fighter<'_> {
             let last = self.end(m)?;
             let rest = if last.exec == 0 { m.next.alias } else { last.dest };
             let rest = if self.get(rest).is_some_and(|m| m.active[0] == 0) { rest } else { self.basics.stand };
-            let mut state =
-                State { step: None, attacks: self.links(m)?, next: vec![], end: self.length(m)?.max(1), rest };
+            let mut state = State {
+                step: None,
+                body: vec![],
+                grabs: vec![],
+                attacks: self.links(m)?,
+                next: vec![],
+                end: self.length(m)?.max(1),
+                rest,
+                away: false,
+            };
             todo.push_back(rest);
             for c in self.cancels(m)? {
                 let dash = matches!(c.cmd, 0x8001 | 0x8002);
@@ -848,6 +864,7 @@ impl Fighter<'_> {
                     last: c.win_end,
                     to: c.dest,
                     within: None,
+                    side: 0,
                 });
             }
             states.insert(id, state);
@@ -889,6 +906,31 @@ impl Fighter<'_> {
         })
     }
     // APPROACH is the side the opponent shows: 2 front, 3 back, 4 and 5 sides.
+    // The effects of a move at the joints of its fighter. The spray
+    // of a hit, 8, is left out: the game shows that at every contact.
+    fn flashes(&self, m: &Move) -> Vec<Flash> {
+        let mut out = vec![];
+        for p in m.properties.iter().flatten() {
+            let list: &[Show] = match p.op {
+                4 | 10 => &[Show::Shared(9)],
+                6 => &[Show::Own(0)],
+                7 => &[Show::Theirs(0)],
+                9 => &[Show::Shared(7), Show::Shared(8)],
+                // Tekken 3 has damage there.
+                11 if !self.basics.old => &[Show::Shared(5), Show::Shared(6)],
+                _ => continue,
+            };
+            let slot = usize::try_from(p.arg).unwrap_or(0);
+            let joint = match slot {
+                _ if p.op == 4 => GROUND,
+                // Past the joints there are a blade and what is in the head.
+                22 => BONE[6] as u8,
+                _ => BONE.get(slot).map_or(BONE[HEAD], |&b| b) as u8,
+            };
+            out.extend(list.iter().map(|&show| Flash { at: p.frame, joint, show }));
+        }
+        out
+    }
     fn throw(&self, command: &Sequence, approach: u8) -> Result<Option<Throw>> {
         let grab = self.named(command.input.to)?;
         let cancels = self.cancels(grab)?;
@@ -906,7 +948,8 @@ impl Fighter<'_> {
         ensure!(!path.is_empty(), "empty throw");
         // The hits are timed on either of the two.
         let mut hits = vec![];
-        for (side, op) in [(m, 12), (v, 13)] {
+        let damage = if self.basics.old { 11 } else { 12 };
+        for (side, op) in [(m, damage), (v, damage + 1)] {
             for p in side.properties.iter().flatten().filter(|p| p.op == op && usize::from(p.frame) < path.len()) {
                 let damage = if p.arg == 0 { i32::from(hit.damage) } else { p.arg };
                 if (1..256).contains(&damage) {
@@ -943,6 +986,15 @@ impl Fighter<'_> {
             victim: victim.iter().take(path.len()).copied().collect(),
             path,
             hits,
+            flashes: [self.flashes(m), self.flashes(v)],
+            target: crate::book::STANDING,
+            others: vec![],
+            around: [None; 3],
+            lead: None,
+            clip: 0,
+            next: vec![],
+            escapes: vec![],
+            then: vec![],
         }))
     }
     // The last command of the stance with this code is the plain one.
@@ -1075,6 +1127,8 @@ impl Fighter<'_> {
                     let frames = self.tag.motion(r.motion & 0x3fff)?;
                     let mut clip = receive(self.bones, self.scale, &frames, None)?;
                     clip.frames = frames.to_vec();
+                    let mut of = self.tag.moves.iter().filter(|m| m.motion == r.motion & 0x3fff);
+                    clip.flashes = of.find_map(|m| Some(self.flashes(m)).filter(|l| !l.is_empty())).unwrap_or_default();
                     reactions.insert(r.motion, clip);
                 }
             }
@@ -1524,6 +1578,9 @@ fn loosen(
         let on = up(n).map_or(0, |p| hold(p).0);
         out.wolf.push(Shade { bone: bone(n)?, parent: on, of: turn(of), before: turn(before) });
     }
+    if !out.wolf.is_empty() {
+        out.aura = crate::flashes::WOLF.iter().map(|&n| bone(n)).collect::<Result<_>>()?;
+    }
     Ok(out)
 }
 
@@ -1561,7 +1618,8 @@ pub fn wanted(path: &str) -> Option<String> {
     let numbered = |dir: &str| path.strip_prefix(dir).and_then(|p| p.get(..3)?.parse::<u16>().ok());
     // Pictures 3 are the faces, the later ones the portraits.
     let picture = numbered("pictures/").is_some_and(|n| n == 3 || (143..=182).contains(&n))
-        || matches!(path, "pictures/effects/character_22.png" | "pictures/effects/character_31.png");
+        || path == "pictures/effects/effects.json"
+        || path.starts_with("pictures/effects/character_");
     let voice = numbered("audio/sfx/").is_some_and(|n| all_models().any(|m| m == n + 1));
     let body = ["model_", "hands_", "face_"].iter().find_map(|k| numbered(&format!("characters/{k}")));
     let body = body.is_some_and(|n| all_models().any(|m| m == n));
@@ -1713,7 +1771,15 @@ fn join(index: &mut Value, tag: &str, face: String, name: Value, win: Value) {
 }
 
 /// Gon and Dr. Bosconovitch, behind all others.
-pub fn visitors(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut Value) -> Result<Vec<Book>> {
+pub fn visitors(
+    from: &dyn Vfs,
+    to: &dyn Vfs,
+    common: &Bank,
+    like: &Book,
+    index: &mut Value,
+    flashes: &mut Flashes,
+) -> Result<Vec<Book>> {
+    let effects = Table::read(from)?;
     let frame = Picture::read(&to.read("t5/textures/0081_120.png")?)?;
     let sounds: Value = read(from, "gamedata/sound.json")?;
     let samples: Value = read(from, "audio/index.json")?;
@@ -1783,6 +1849,8 @@ pub fn visitors(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index:
                 "stance": format!("a_{:04}", book.stand), "clips": clips, "loose": body.loose,
             }));
         }
+        let file = format!("t3/flashes/{}_0.png", v.character);
+        flashes.own.push([(0, vec![effects.layer(v.models[0], from, to, file)?])].into());
         books.extend(book);
     }
     // Pairs of ticks show one of these cells each.
@@ -1796,7 +1864,15 @@ pub fn visitors(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index:
 /// Convert the guests. Their books go behind the fighters of this game and
 /// their costumes behind its own. LIKE lends the tumbles into a wall, which
 /// Tekken Tag does not know.
-pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut Value) -> Result<Vec<Book>> {
+pub fn add(
+    from: &dyn Vfs,
+    to: &dyn Vfs,
+    common: &Bank,
+    like: &Book,
+    index: &mut Value,
+    flashes: &mut Flashes,
+) -> Result<Vec<Book>> {
+    let effects = Table::read(from)?;
     let start = joined(index);
     let tag = Tag::open(from)?;
     let models: Models = read(from, "gamedata/movesets/index.json")?;
@@ -1904,6 +1980,12 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
                 "stance": format!("a_{:04}", book.stand), "clips": clips, "loose": body.loose,
             }));
         }
+        let file = |n: usize| format!("ttt/flashes/{k}_{n}.png");
+        let aura = effects.aura(g.models[0], from, to, file)?;
+        if !aura.is_empty() {
+            flashes.aura = Some((u8::try_from(flashes.own.len())?, aura));
+        }
+        flashes.own.push([(0, vec![effects.layer(g.models[0], from, to, file(0))?])].into());
         books.extend(book);
     }
     // The cells for the eyes, for the beam and for its end.
@@ -1912,6 +1994,10 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &Bank, like: &Book, index: &mut
     flight(to, index, BREATH, &sheet(22)?.cells(64, 41..71, 128)?)?;
     let extra = alex(from, to, find(ALEX)?, index).context("adding Alex")?;
     index["guests"]["alex"] = extra;
+    // He has the moves of Roger Jr., and one effect for all of them.
+    let layer = effects.layer(ALEX, from, to, "ttt/flashes/alex_0.png".into())?;
+    let numbers = flashes.own.get(ROGER).into_iter().flat_map(|own| own.keys());
+    flashes.alex = numbers.map(|&n| (n, vec![layer.clone()])).collect();
     Ok(books)
 }
 
@@ -1937,6 +2023,7 @@ fn walls(b: &mut Book, like: &Book) {
             lift: r.lift,
             frames: r.frames.clone(),
             travel: r.travel.clone(),
+            flashes: r.flashes.clone(),
         });
     }
     let tumble = b.tumble;
@@ -2134,6 +2221,31 @@ mod tests {
         Ok(())
     }
 
+    /// OK_TTT and OK_T3 are folders with the converted discs.
+    #[test]
+    fn every_guest_of_both_discs_has_an_effect() -> Result<()> {
+        let out = ok_converter_common::io::StdFs(std::env::temp_dir().join("flashes"));
+        let own = GUESTS.iter().map(|g| g.models[0]).chain([ALEX]);
+        let discs: [(&str, Vec<u16>); 2] =
+            [("OK_TTT", own.collect()), ("OK_T3", crate::third::VISITORS.iter().map(|v| v.models[0]).collect())];
+        for (name, models) in discs {
+            let Some(path) = std::env::var_os(name) else { continue };
+            let from = ok_converter_common::io::StdFs(path.into());
+            let table = Table::read(&from)?;
+            for id in models {
+                let l = table.layer(id, &from, &out, format!("{id}_0.png"))?;
+                let sheet = Picture::read(&out.read(&l.file)?)?;
+                eprintln!("{id}: {} pictures of {}, {} particles, {} ticks", l.frames, sheet.w / 8, l.count, l.life);
+                assert!(l.added && l.count > 0 && (20..70).contains(&l.life));
+                assert!(l.path.iter().flatten().all(|p| (0..l.frames as i16).contains(&p[5])));
+                let shown = |p: &&[i16; 6]| p[3] > 100 && p[4] > 200;
+                assert!(l.path.iter().filter(|t| t.iter().any(|p| shown(&p))).count() > 12, "{id} hardly shows");
+                let aura = table.aura(id, &from, &out, |n| format!("{id}_{n}.png"));
+                assert_eq!(aura.map_or(0, |a| a.len()), if id == 693 { 4 } else { 0 });
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn guests_of_the_disc() -> Result<()> {
         let Some((files, common)) = disc() else { return Ok(()) };
@@ -2215,9 +2327,11 @@ mod tests {
         let mut combat: crate::book::Combat = postcard::from_bytes(&to.read("t5/combat.t5")?)?;
         let mut index: Value = serde_json::from_slice(&to.read("manifest.json")?)?;
         combat.fighters.truncate(33);
+        let mut flashes = std::mem::take(&mut combat.flashes);
+        flashes.own.truncate(33);
         index["fighters"].as_array_mut().context("no fighters")?.truncate(80);
         index["guests"] = Value::Null;
-        let mut books = add(&from, &to, &Bank::parse(&common)?, &combat.fighters[0], &mut index)?;
+        let mut books = add(&from, &to, &Bank::parse(&common)?, &combat.fighters[0], &mut index, &mut flashes)?;
         assert_eq!(books.len(), GUESTS.len());
         for (g, b) in GUESTS.iter().zip(&books) {
             let lost = |c: &&crate::book::Command| crate::moves::status(b, c) == "Partial input support";
@@ -2229,10 +2343,13 @@ mod tests {
         assert_eq!(index["fighters"].as_array().map(Vec::len), Some(80 + costumes));
         if let Some(third) = std::env::var_os("OK_T3") {
             let third = ok_converter_common::io::StdFs(third.into());
-            books.extend(visitors(&third, &to, &Bank::parse(&common)?, &combat.fighters[0], &mut index)?);
+            books.extend(visitors(&third, &to, &Bank::parse(&common)?, &combat.fighters[0], &mut index, &mut flashes)?);
             assert_eq!(index["fighters"].as_array().map(Vec::len), Some(84 + costumes));
             assert_eq!(joined(&index), books.len());
         }
+        assert_eq!(flashes.own.len(), 33 + books.len());
+        assert_eq!(flashes.alex.is_empty(), flashes.own[ROGER].is_empty());
+        combat.flashes = flashes;
         combat.fighters.extend(books);
         to.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
         to.write("manifest.json", &serde_json::to_vec(&index)?)

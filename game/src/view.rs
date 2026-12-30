@@ -11,6 +11,10 @@ mod borrowed;
 mod brawl;
 #[path = "cloth.rs"]
 pub(crate) mod cloth;
+#[path = "cracks.rs"]
+mod cracks;
+#[path = "flashes.rs"]
+mod flashes;
 #[path = "flight.rs"]
 mod flight;
 #[path = "gaze.rs"]
@@ -23,6 +27,7 @@ mod layers;
 mod mannequin;
 #[path = "raid_view.rs"]
 mod raid_view;
+use flashes::Doing;
 use flight::Flight;
 #[path = "scenery.rs"]
 mod scenery;
@@ -86,6 +91,71 @@ fn wall_lens(data: &crate::book::Combat, arena: usize, fighters: &[Vec2], mid: V
     let clearance = if arena == 6 { 1.25 } else { 0.25 * smooth(d - exit) };
     let near = (d - exit + clearance).min(d - front - 1.15).max(0.04);
     (near, 0.72 * smooth((d - exit) / d.max(0.1)))
+}
+
+// The angle of the lens over the height, and how far it stands from the middle
+// of two fighters.
+fn reach(f: &crate::fight::Fight, aspect: f32, fighting: bool) -> (f32, f32) {
+    let ((mid, distance), screen) = (f.framing(), f.screen_axis());
+    // Convert the USA camera's horizontal angle at 4:3
+    // to the vertical field of view used by OpenKumite.
+    let mut fov = vertical(if fighting { crate::fight::FIGHT_FOV } else { 42.2 });
+    if fighting && aspect < 4. / 3. {
+        fov = 2. * ((fov * 0.5).tan() * (4. / 3.) / aspect.max(0.01)).atan();
+    }
+    let half_width = (fov * 0.5).tan() * aspect.max(0.25);
+    let fit = f.players.iter().map(|p| {
+        let delta = p.pos - mid;
+        let margin = if fighting { 0.20 } else { 0.8 };
+        delta.dot(screen.perp()) + (delta.dot(screen).abs() + margin) / half_width
+    });
+    // Keep both ears and feet inside the frame in bear
+    // matchups, including the landing of the round crane.
+    let minimum = if f.players.iter().any(|p| matches!(p.fighter, 12 | 13)) { 5.12 } else { 4.10 };
+    let desired = if fighting { f.camera().0 } else { 4.10 + 0.66 * (distance - 1.).max(0.) };
+    (fov, fit.fold(0., f32::max).max(desired).max(minimum))
+}
+
+struct Shot {
+    d: f32,
+    height: f32,
+    fov: f32,
+    elevation: f32,
+    level: f32,
+}
+impl Shot {
+    fn grapple(&mut self, f: &crate::fight::Fight) {
+        let Some(pair) = f.pair else { return };
+        let distance = f.framing().1;
+        let book = f.book(pair.attacker);
+        let grab = &book.throws[pair.hand];
+        let frame = f.players[pair.attacker].frame;
+        let index = usize::from(frame);
+        let frames = grab.path.len().max(1);
+        let t = f32::from(frame) / frames as f32;
+        let weight = smooth(f32::from(frame) / 10.) * smooth(frames.saturating_sub(index) as f32 / 14.);
+        if let Some(receiver) = grab.victim.get(index) {
+            let hips = (receiver[0][1] + receiver[1][1]) * 0.001;
+            let rise = (hips - 1.04).max(0.) * 0.48;
+            self.height += weight * (1. + rise - self.height);
+            self.level = weight;
+            self.d += weight * (4.2 + (distance - 1.8).max(0.) * 0.85 + rise * 1.3 - self.d);
+            // The throw camera in the 4:3 recording holds about
+            // 42 horizontal degrees and follows the hips level.
+            self.fov += weight * (vertical(42.2) - self.fov);
+        }
+        if let Some(slot) = book.positional.iter().position(|&h| h == Some(pair.hand)) {
+            let arc = (t * std::f32::consts::PI).sin().powi(2);
+            self.elevation = arc * if slot == 0 { 0.46 } else { 1.03 };
+            self.d -= 0.29 * arc;
+            self.height -= 0.20 * arc;
+        }
+    }
+}
+
+fn jolt(f: &crate::fight::Fight) -> f32 {
+    let hit = f.impact.filter(|h| !h.blocked && h.age < 7);
+    hit.map_or(0., |h| 0.035 * (h.age as f32 * 2.1).sin() * (1. - h.age as f32 / 7.)) + scenery::shake(f)
 }
 
 fn smooth(t: f32) -> f32 {
@@ -335,8 +405,8 @@ pub fn portraits(data: &Catalog) -> Result<()> {
             ensure!(sdk::texture(base + slot, [img.width(), img.height()], true, &img), "Cannot load {file}");
         }
     }
+    flight::load(data.guests.as_ref().map_or(&[], |g| &g.flights))?;
     if let Some(g) = &data.guests {
-        flight::load(&g.flights)?;
         let plates = [&g.names, &g.wins].map(|list| list.iter().map(|p| &p.file));
         let [names, wins] = plates;
         for (k, file) in g.faces.iter().enumerate() {
@@ -510,10 +580,13 @@ pub struct Model {
     herd: herd::Herd,
     /// Half the distance between the fighters.
     pub half: f32,
+    heaps: scenery::Heaps,
     // Where the doors of a Tekken Force stage are. None: broken.
     doors: Vec<Option<Mat4>>,
     // The lens of the next picture, if nothing moves it after the arena.
     sight: Option<batch::Sight>,
+    // How much more the picture shows on each side than the original.
+    wide: f32,
 }
 impl Drop for Model {
     fn drop(&mut self) {
@@ -852,8 +925,10 @@ impl Model {
             skins: vec![],
             herd: Default::default(),
             half: 1.,
+            heaps: Default::default(),
             doors: vec![],
             sight: None,
+            wide: 0.,
         };
         let m = &mut this.data;
         let mut looks = vec![None; m.images.len()];
@@ -952,12 +1027,17 @@ impl Model {
         }
         // One mesh for each texture of a fighter.
         let joined = if actor { garments(m)? } else { (0..m.prims.len()).map(|i| vec![i]).collect() };
-        for (i, joined) in joined.iter().enumerate() {
+        let mut list = vec![];
+        for joined in joined {
+            let node = m.prims[joined[0]].node as usize;
+            let states =
+                if actor { vec![State::Always] } else { scenery::states(file, &m.nodes[node].name, props, doors) };
+            list.extend(states.into_iter().map(|s| (joined.clone(), s)));
+        }
+        for (i, (joined, state)) in list.iter().enumerate() {
+            let state = *state;
             let p = &m.prims[joined[0]];
             let node = p.node as usize;
-            let state =
-                if actor { Some(State::Always) } else { scenery::state(file, &m.nodes[node].name, props, doors) };
-            let Some(state) = state else { continue };
             let loose = matches!(state, State::Loose | State::Piece(..) | State::Door(_));
             let spec = &info.nodes[node];
             let skin = spec["skin"].as_u64().map(|v| v as usize);
@@ -993,6 +1073,9 @@ impl Model {
             } else {
                 Default::default()
             };
+            if foreign && skin.is_some() {
+                rules = rules.person();
+            }
             let fog = if extras["fog"] == true { 16. } else { 0. };
             let dynamic = m.nodes[node].name == crate::within::DOOR_NAME
                 || rules.moves()
@@ -1073,7 +1156,11 @@ impl Model {
                 // panels inside the ring. Only the perimeter props
                 // belong to the camera cutaway, starting beyond 8 m.
                 let perimeter = !cove || centre.length_squared() >= 8. * 8.;
-                (perimeter && max.y > 0.04 && min.y < 4.).then_some(centre)
+                // The lens looks over a kerb. Without it there is a hole.
+                let low = if foreign { 0.4 } else { 0.04 };
+                // The far city is one part for each picture, all around the ring.
+                let around = foreign && (max - min).max_element() > 24.;
+                (perimeter && !around && max.y > low && min.y < 4.).then_some(centre)
             } else {
                 None
             };
@@ -1124,6 +1211,11 @@ impl Model {
                 owners,
             });
         }
+        let centre = |p: &Part| {
+            let points = p.source.iter().map(|&i| Vec3::from(m.vertices[i].pos));
+            points.sum::<Vec3>() / p.source.len().max(1) as f32
+        };
+        this.heaps = scenery::Heaps::new(props, this.parts.iter().map(|p| (p.state, centre(p))));
         m.indices.clear();
         m.prims.clear();
         Ok(this)
@@ -1332,7 +1424,7 @@ impl Model {
             if !wear.shows(p.state) {
                 continue;
             }
-            let opacity = if foreign { p.rules.opacity(s, p.obstacle, plane) } else { 1. };
+            let opacity = if foreign { p.rules.opacity(s, p.obstacle, plane, self.wide) } else { 1. };
             if opacity <= 1. / 255. {
                 continue;
             }
@@ -1352,7 +1444,8 @@ impl Model {
                     },
                     state if wear.flies(state) => {
                         let points = p.source.iter().map(|&i| Vec3::from(m.vertices[i].pos));
-                        wear.throw(p.node, points.sum::<Vec3>() / p.source.len().max(1) as f32)
+                        let centre = points.sum::<Vec3>() / p.source.len().max(1) as f32;
+                        wear.throw(p.node, centre, self.heaps.way(state, wear.prop).map(|way| centre + way))
                     }
                     _ => Mat4::IDENTITY,
                 };
@@ -1576,6 +1669,7 @@ pub struct View {
     troop: raid_view::Troop,
     studio: mannequin::Studio,
     shade: shade::Shade,
+    flashes: flashes::Flashes,
 }
 impl View {
     fn model(&mut self, slot: usize, file: &str) -> Result<&mut Model> {
@@ -1706,7 +1800,12 @@ impl View {
         for (slot, file, outfit) in cast(data, g) {
             let shades = outfit.map(|v| v.0);
             if self.slots[slot].as_ref().is_none_or(|m| m.file != file || m.shades != shades) {
-                self.dressed(slot, file, outfit)?;
+                // An arena needs the list of what breaks in it.
+                if slot == 0 && data.stages[g.arena].file == file {
+                    self.arena(data, g.arena)?;
+                } else {
+                    self.dressed(slot, file, outfit)?;
+                }
                 return Ok(false);
             }
         }
@@ -1836,8 +1935,7 @@ impl View {
         }
         let mut points = [[0.; 3]; 2];
         if let Some(m) = melee {
-            self.brawl(data, g, m, aspect, &mut s)?;
-            points = brawl::ends(m);
+            points = self.brawl(data, g, m, aspect, &mut s)?;
         } else if let Some(f) = active {
             let axis = f.axis();
             let screen = f.screen_axis();
@@ -1850,30 +1948,10 @@ impl View {
                 && !matches!(cut, Some(Cut::Victory(_)));
             // Stay on one lens from the round opening through the KO follow-through.
             let fighting = playing && f.pair.is_none() && matches!(cut, None | Some(Cut::Finish));
-            let (radius, target_y, eye_y) = f.camera();
+            let (_, target_y, eye_y) = f.camera();
             let mut d = ((distance + 1.77) / (aspect * 0.606)).max(4.47 + 0.10 * distance);
             if playing {
-                // Convert the USA camera's horizontal angle at 4:3
-                // to the vertical field of view used by OpenKumite.
-                s.fov = vertical(if fighting { crate::fight::FIGHT_FOV } else { 42.2 });
-                if fighting && aspect < 4. / 3. {
-                    s.fov = 2. * ((s.fov * 0.5).tan() * (4. / 3.) / aspect.max(0.01)).atan();
-                }
-                let half_width = (s.fov * 0.5).tan() * aspect.max(0.25);
-                let fit = f
-                    .players
-                    .iter()
-                    .map(|p| {
-                        let delta = p.pos - mid;
-                        let margin = if fighting { 0.20 } else { 0.8 };
-                        delta.dot(screen.perp()) + (delta.dot(screen).abs() + margin) / half_width
-                    })
-                    .fold(0., f32::max);
-                // Keep both ears and feet inside the frame in bear
-                // matchups, including the landing of the round crane.
-                let minimum = if f.players.iter().any(|p| matches!(p.fighter, 12 | 13)) { 5.12 } else { 4.10 };
-                let desired = if fighting { radius } else { 4.10 + 0.66 * (distance - 1.).max(0.) };
-                d = fit.max(desired).max(minimum);
+                (s.fov, d) = reach(f, aspect, fighting);
             }
             if preview {
                 d *= 1.012;
@@ -1918,40 +1996,13 @@ impl View {
                 yaw = fade * if i == 0 { -1.15 } else { 1.15 };
                 height += fade * 0.14;
             }
-            let shake = f
-                .impact
-                .filter(|h| !h.blocked && h.age < 7)
-                .map_or(0., |h| 0.035 * (h.age as f32 * 2.1).sin() * (1. - h.age as f32 / 7.));
-            let shake = shake + scenery::shake(f);
+            let shake = jolt(f);
             // Follow the receiver through the lift without zooming in
             // every time the hips cross during a grapple.
-            let mut elevation = 0.;
-            let mut level = 0.;
-            if let Some(pair) = f.pair {
-                let book = f.book(pair.attacker);
-                let grab = &book.throws[pair.hand];
-                let frame = f.players[pair.attacker].frame;
-                let index = usize::from(frame);
-                let frames = grab.path.len().max(1);
-                let t = f32::from(frame) / frames as f32;
-                let weight = smooth(f32::from(frame) / 10.) * smooth(frames.saturating_sub(index) as f32 / 14.);
-                if let Some(receiver) = grab.victim.get(index) {
-                    let hips = (receiver[0][1] + receiver[1][1]) * 0.001;
-                    let rise = (hips - 1.04).max(0.) * 0.48;
-                    height += weight * (1. + rise - height);
-                    level = weight;
-                    d += weight * (4.2 + (distance - 1.8).max(0.) * 0.85 + rise * 1.3 - d);
-                    // The throw camera in the 4:3 recording holds about
-                    // 42 horizontal degrees and follows the hips level.
-                    s.fov += weight * (vertical(42.2) - s.fov);
-                }
-                if let Some(slot) = book.positional.iter().position(|&h| h == Some(pair.hand)) {
-                    let arc = (t * std::f32::consts::PI).sin().powi(2);
-                    elevation = arc * if slot == 0 { 0.46 } else { 1.03 };
-                    d -= 0.29 * arc;
-                    height -= 0.20 * arc;
-                }
-            }
+            let mut shot = Shot { d, height, fov: s.fov, elevation: 0., level: 0. };
+            shot.grapple(f);
+            let Shot { mut elevation, level, .. } = shot;
+            (d, height, s.fov) = (shot.d, shot.height, shot.fov);
             if awaiting {
                 mid = Vec2::ZERO;
                 // Pull back over the countdown and hold the wide shot at Game Over.
@@ -2044,12 +2095,16 @@ impl View {
                 elevation += rise * weight;
             }
             s.eye = [eye.x, eye_height + elevation, eye.y];
-            s.target = [mid.x, height + shake, mid.y];
+            let solid = playing && borrowed::walled(&f.data, g.arena);
+            let look = brawl::above_the_cut(solid, s.eye[1], height + shake, d, s.fov, s.clip[0]);
+            s.target = [mid.x, look, mid.y];
             if !preview {
                 let toward = (eye - mid).normalize_or(screen.perp());
+                let panels = self.flashes.ground.panels(f.ticks);
                 let stage = self.arena(data, g.arena)?;
                 stage.half = (f.players[0].pos - f.players[1].pos).length() * 0.5;
-                stage.stage(&mut s, Some((mid, toward)), Wear::new(f))?;
+                stage.wide = borrowed::wide(s.fov, aspect);
+                stage.stage(&mut s, Some((mid, toward)), Wear { panels, ..Wear::new(f) })?;
             }
             let actors = if let Some((side, clip, t)) = cue
                 && let Some(bank) = data.arcade.scenes.get(f.players[side].fighter).and_then(|s| s.acting.as_ref())
@@ -2067,6 +2122,8 @@ impl View {
             } else {
                 entrance.map(|(side, _)| side)
             };
+            let who = [0, 1].map(|i| data.flair(f.players[i].fighter, data.model(g.picks[i])));
+            self.flashes.begin(data, &who, g.arena, f.ticks, f.players[0].pos)?;
             for (i, p) in f.players.iter().enumerate() {
                 if solo.is_some_and(|side| side != i) {
                     continue;
@@ -2186,6 +2243,19 @@ impl View {
                     let gap = f.players[0].pos.distance(f.players[1].pos);
                     flights.extend(Flight::of(m, p.frame, head.eyes(), facing, gap));
                 }
+                if (playing || preview) && !awaiting {
+                    let who = [i, 1 - i].map(|i| who[i]);
+                    let doing = match f.pair {
+                        Some(pair) => {
+                            let side = usize::from(i != pair.attacker);
+                            let throw = &f.book(pair.attacker).throws[pair.hand];
+                            Some(Doing::held(throw, pair.hand, pair.frame, side, who))
+                        }
+                        None => Doing::of(p, book, &f.data.fighters[p.origin()], who),
+                    };
+                    let joints = flashes::joints(&fighter.data, &bones);
+                    self.flashes.watch(&data.combat.flashes, i, doing, &joints, facing);
+                }
                 let tick = if awaiting { g.time } else { s.tick };
                 points[i] = if acting.shot.is_some() {
                     let root = bones[0].transform_point3(Vec3::ZERO);
@@ -2213,6 +2283,9 @@ impl View {
                     let aim = gaze::aim(&f.players[i], heads[i], heads[1 - i].map(gaze::Head::focus));
                     fighter.poser.gaze.apply(&fighter.data, &mut bones, aim, sample, playback);
                     fighter.drape(data.model(g.picks[i]), &mut bones, sample, playback)?;
+                    if let Some(rig) = &data.model(g.picks[i]).loose {
+                        self.flashes.glow(&data.combat.flashes, who[i], &rig.aura, &fighter.data, &bones);
+                    }
                     let tint = f.analysis_tint(i);
                     fighter.animate(&mut s, &bones, &[], tint)?;
                 }
@@ -2225,6 +2298,10 @@ impl View {
                 scenery::dust(&mut s, hit, f.ticks);
             }
             flight::draw(&mut s, &flights);
+            if playing || preview {
+                self.flashes.struck(&data.combat.flashes, f.impact, 0.);
+                self.flashes.draw(&data.combat.flashes, &mut s)?;
+            }
         } else if g.page == Page::Rankings {
             let angle = g.time as f32 * 0.0028;
             s.eye = [3.1 * angle.sin(), 1.32, 3.1 * angle.cos()];
@@ -2258,6 +2335,35 @@ impl View {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn the_city_stays_behind_a_duel_at_the_wall() -> anyhow::Result<()> {
+        use crate::fight::melee::{Melee, Rule};
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let ids = [0, 3, 12, 6];
+        let mut view = View::default();
+        let mut g = Session { page: crate::Page::Melee, ..Default::default() };
+        g.party.picks = ids.map(|id| crate::Pick { id, costume: 0 });
+        g.party.arena = 22;
+        let mut m = Melee::new(Rule::Teams, ids, [true; 4], data.combat.clone(), 22);
+        m.f.difficulty = 4;
+        m.f.set_seed(424);
+        for _ in 0..1181 {
+            m.tick(&kumite_sdk::Input::default());
+        }
+        g.party.melee = Some(m);
+        // The lens backs into the shop window here and cuts what is before it.
+        for _ in 0..20 {
+            g.party.melee.as_mut().unwrap().tick(&kumite_sdk::Input::default());
+            let s = view.draw(&data, &g, 16. / 9.)?;
+            assert!(s.clip[0] > 0.25, "the lens is not at the wall");
+            let wide = |p: &&Part| p.ball.is_some_and(|b| b.radius > 60.) && p.rules.steady();
+            let city: Vec<_> = view.slots[0].as_ref().unwrap().parts.iter().filter(wide).map(|p| p.id).collect();
+            assert!(city.len() > 3, "{} wide parts", city.len());
+            assert!(city.iter().all(|id| s.meshes.contains(id)), "a part of the city is gone");
+        }
+        Ok(())
+    }
 
     pub(crate) fn disc_catalog() -> Result<Option<Catalog>> {
         use std::{fs::File, io::BufReader};
@@ -2554,7 +2660,7 @@ pub(crate) mod tests {
                 // vanish in a cloud of pieces or get a crack.
                 let has = |state| arena < crate::ARENAS || stage.parts.iter().any(|p| p.state == state);
                 let both = [has(State::Intact(k)), has(State::Broken(k))];
-                let piece = |p: &Part| matches!(p.state, State::Piece(pool, home) if (pool | home) & (1 << k) != 0);
+                let piece = |p: &Part| matches!(p.state, State::Piece(_, pieces) if pieces & (1 << k) != 0);
                 assert!(both[0] || both[1] || stage.parts.iter().any(piece), "arena {arena}, prop {k}");
                 for broken in [false, true] {
                     let wear = Wear { broken: u32::from(broken) << k, ..Default::default() };
@@ -2563,6 +2669,80 @@ pub(crate) mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn an_arena_loaded_ahead_of_the_fight_can_break() -> Result<()> {
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let breaks =
+            |m: &Model| m.parts.iter().filter(|p| p.state != State::Always).map(|p| p.state).collect::<Vec<_>>();
+        let mut seen = 0;
+        for arena in 0..data.stages.len() {
+            let props = &data.combat.props[arena];
+            if props.is_empty() {
+                continue;
+            }
+            let file = &data.stages[arena].file;
+            let want = breaks(&Model::parse(read(file)?, file, false, None, props, &[])?);
+            for group in [false, true] {
+                let mut view = View::default();
+                let mut g = Session { page: Page::Battle, arena, ..Default::default() };
+                let f = crate::fight::Fight::new(crate::Mode::Versus, [0, 1], data.combat.clone(), arena);
+                g.game = Some(f);
+                if group {
+                    use crate::fight::melee::{Melee, Rule};
+                    g.page = Page::Melee;
+                    g.party.arena = arena;
+                    g.party.melee = Some(Melee::new(Rule::Teams, [0, 3, 12, 6], [true; 4], data.combat.clone(), arena));
+                }
+                // The arena comes first.
+                view.prepare(&data, &g)?;
+                let stage = view.slots[0].as_ref().context("no arena")?;
+                assert!(&stage.file == file && breaks(stage) == want, "arena {arena}, group {group}");
+            }
+            seen += usize::from(!want.is_empty());
+        }
+        assert!(seen > 0, "no arena breaks");
+        Ok(())
+    }
+
+    #[test]
+    fn the_pieces_of_an_object_fly_from_where_it_stood() -> Result<()> {
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let mut seen = 0;
+        for arena in crate::ARENAS..data.stages.len() {
+            let props = &data.combat.props[arena];
+            let mut stage = Model::load_with(&data.stages[arena].file, 0, None, props, &[])?;
+            for (k, prop) in props.iter().enumerate() {
+                let (min, max) = (Vec2::from(prop.min), Vec2::from(prop.max));
+                let at = (min + max) * 0.5;
+                let hit = Vec3::new(at.x, 1., at.y);
+                for age in [1, 40] {
+                    let wear =
+                        Wear { broken: 1 << k, burst: Some((hit, Vec2::X, age)), prop: k as u8, ..Default::default() };
+                    let s = Scene::new([at.x, 2., at.y + 5.], [at.x, 1., at.y], 0.62);
+                    for i in stage.scenery(&s, None, wear)? {
+                        let p = &stage.parts[i];
+                        if !matches!(p.state, State::Piece(..)) || stage.heaps.way(p.state, k as u8).is_none() {
+                            continue;
+                        }
+                        let sum: Vec3 = p.vertices.iter().map(|v| Vec3::from(v.pos)).sum();
+                        let place = sum / p.vertices.len() as f32;
+                        let place = Vec2::new(place.x, place.z);
+                        // As far as the edge of the box, and a flight of at most 40 ticks.
+                        let off = (place - place.clamp(min, max)).length();
+                        assert!(
+                            off < if age == 1 { 1.2 } else { 2.8 },
+                            "arena {arena}, prop {k}, age {age}: {off} m away"
+                        );
+                        seen += 1;
+                    }
+                }
+            }
+        }
+        assert!(seen > 400, "{seen} pieces");
+        println!("{seen} pieces");
         Ok(())
     }
 
@@ -2588,10 +2768,20 @@ pub(crate) mod tests {
                     s.tick = (k * 12 + side) as u32;
                     borrowed::light(&mut s, data.stages[arena].air.as_ref().unwrap());
                     s.clip[0] = near.max(s.clip[0]);
-                    let wear = Wear { broken: if side % 2 == 0 { 0 } else { u32::MAX }, ..Default::default() };
+                    let broken = if side % 3 == 2 { u32::MAX } else { 0 };
+                    let cracked = if side % 3 > 0 { u32::MAX } else { 0 };
+                    let wear = Wear { broken, cracked, ..Default::default() };
                     stage.stage(&mut s, Some((mid, toward)), wear)?;
                     let ids: std::collections::HashSet<_> = s.meshes.iter().collect();
                     assert_eq!(ids.len(), s.meshes.len(), "a part of arena {arena} is drawn twice");
+                    let before = |p: &&Part| {
+                        p.skin.is_some()
+                            && p.obstacle.is_some_and(|at| {
+                                (at - mid).dot(toward) > 0.6 && (at - mid).perp_dot(toward).abs() < 3.5
+                            })
+                    };
+                    let person = stage.parts.iter().filter(before).find(|p| ids.contains(&p.id));
+                    assert!(person.is_none(), "somebody of arena {arena} stands before the lens");
                     (least, most, lens) = (least.min(ids.len()), most.max(ids.len()), lens.max(near));
                 }
             }
@@ -2777,6 +2967,7 @@ pub(crate) mod tests {
             height: 1.25,
             age: 0,
             blocked: false,
+            by: None,
         };
         sparks(&mut scene, hit, true);
         let (first, position) = scene.flash.unwrap();

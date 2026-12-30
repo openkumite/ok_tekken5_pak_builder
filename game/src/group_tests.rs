@@ -84,6 +84,125 @@ fn the_last_team_takes_the_round_and_the_match() {
 }
 
 #[test]
+fn everybody_enters_once_before_the_first_round() {
+    let mut m = Melee::new(Rule::Teams, [0; 4], [false, true, true, true], example(), 0);
+    let clip = |frames| Some(crate::arcade::Clip { frames, ..Default::default() });
+    m.open([clip(30), clip(50), None, clip(40)]);
+    let mut seen = [0; 4];
+    // Only a new press skips, and not that of a computer.
+    let pads = |t: u16| [if t < 10 || t == 40 { 1 } else { 0 }, t % 2, 0, 0];
+    m.seats[0].previous_for_test(1);
+    for t in 0..400 {
+        let Some((i, _)) = m.entrance() else { break };
+        seen[i] += 1;
+        m.tick(&press(pads(t)));
+    }
+    assert_eq!(seen, [30, 11, 120, 40]);
+    assert!(matches!(m.f.phase, Phase::Ready(_)));
+    m.f.phase = Phase::Result(150);
+    m.tick(&press([0; 4]));
+    assert!(matches!(m.f.phase, Phase::Ready(_)), "the next round begins at once");
+}
+
+#[test]
+fn the_group_camera_never_looks_past_the_floor_of_the_cathedral() -> Result<()> {
+    let Some(data) = disc_combat()? else { return Ok(()) };
+    let aspect = 20. / 9.;
+    // Two at the window and two farther in.
+    for (z, x) in [(-9.4, 0.), (-8.6, 1.), (-9., -3.)] {
+        let mut m = Melee::new(Rule::Teams, [0, 1, 2, 3], [true; 4], data.clone(), 8);
+        for (i, s) in m.seats.iter_mut().enumerate() {
+            s.player.pos = Vec2::new(x + (i % 2) as f32 * 2., z + (i / 2) as f32 * 1.5);
+        }
+        m.lens.mid = Vec2::new(x + 1., z + 0.75);
+        m.lens.right = -Vec2::X;
+        let l = crate::view::group_lens(&m, aspect);
+        assert!(l.eye.z < -11., "the camera is behind the window: {}", l.eye.z);
+        let forward = (l.target - l.eye).normalize();
+        let right = forward.cross(glam::Vec3::Y).normalize();
+        let slope = (l.fov * 0.5).tan();
+        for side in [-1., 0., 1.] {
+            let v = forward - right.cross(forward) * slope + right * (slope * aspect * side);
+            let at = l.eye - v * (l.eye.y / v.y);
+            assert!(at.z > -10.08, "no floor at {at}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn the_last_two_opponents_get_the_camera_of_a_duel() -> Result<()> {
+    let data = disc_combat()?.unwrap_or_else(example);
+    let all = data.fighters.len();
+    let aspect = 20. / 9.;
+    for (rule, fallen) in [(Rule::Teams, [0, 1]), (Rule::Teams, [2, 1]), (Rule::All, [0, 2])] {
+        let mut m = Melee::new(rule, [0, 1, 2, 3].map(|i| i % all), [true; 4], data.clone(), 9);
+        m.f.phase = Phase::Play;
+        for _ in 0..60 {
+            m.tick(&Input::default());
+        }
+        for i in fallen {
+            assert!(m.duel.is_none(), "three are left");
+            m.seats[i].player.hp = 0;
+            m.tick(&Input::default());
+        }
+        let (mut last, mut full) = (None, 0);
+        for t in 0..1200 {
+            m.tick(&Input::default());
+            if m.f.phase != Phase::Play {
+                break;
+            }
+            let Some(d) = m.duel else { continue };
+            assert!(d.seats.iter().all(|&i| m.alive(i)) && d.seats.iter().all(|i| !fallen.contains(i)));
+            let lens = crate::view::group_lens(&m, aspect);
+            for i in d.seats {
+                let p = m.seats[i].player.pos;
+                let [x, _] = lens.project(glam::Vec3::new(p.x, 1.2, p.y), aspect).context("behind the camera")?;
+                assert!((0. ..1280.).contains(&x), "tick {t} seat {i} at {x}");
+            }
+            if d.age >= 60 && m.grips.is_empty() {
+                full += 1;
+                // The same distance and height as in VS Battle.
+                let d = Vec2::new(lens.eye.x - lens.target.x, lens.eye.z - lens.target.z).length();
+                assert!((lens.target.y - m.f.camera().1).abs() < 0.05 && d >= 4.09, "tick {t}: {d}");
+            }
+            let held = m.grips.is_empty();
+            if let Some((old, free)) = last.replace((lens.eye, held))
+                && free == held
+            {
+                assert!(lens.eye.distance(old) < 0.35, "jumps by {} at {t}", lens.eye.distance(old));
+            }
+        }
+        assert!(full > 60, "{full}");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_winner_who_stands_celebrates_to_the_end() {
+    for (rule, beaten, winners) in [(Rule::Teams, vec![1, 3], vec![0, 2]), (Rule::All, vec![0, 1, 3], vec![2])] {
+        let mut m = duel(rule);
+        // One of them lies on the floor and gets up for it.
+        m.seats[2].player.action = Action::Ground(crate::fight::Landing::Hit(0x8140));
+        for i in beaten {
+            m.seats[i].player.hp = 0;
+        }
+        m.tick(&press([0; 4]));
+        let mut last = [0; 4];
+        for t in 0..150 {
+            assert!(matches!(m.f.phase, Phase::Result(_)));
+            m.tick(&press([0; 4]));
+            for &i in winners.iter().filter(|_| (100..148).contains(&t)) {
+                let p = &m.seats[i].player;
+                assert_eq!(p.action, Action::Win, "seat {i} at {t}");
+                assert!(p.frame > last[i], "seat {i} holds its pose at {t}");
+                last[i] = p.frame;
+            }
+        }
+    }
+}
+
+#[test]
 fn the_clock_gives_the_round_to_the_healthier_side() {
     let mut m = four(Rule::Teams);
     m.seats[0].player.hp = 20;
@@ -588,5 +707,67 @@ fn four_players_choose_on_the_pages_of_the_disc() -> Result<()> {
     assert_eq!(g.party.lineup.step, Step::Mode);
     g.tick(&data, &press(0, Key::Back));
     assert_eq!(g.page, Page::Menu);
+    Ok(())
+}
+
+#[test]
+fn an_entrance_never_cuts_the_fighter_open() -> Result<()> {
+    let Some(data) = crate::view::tests::disc_catalog()? else { return Ok(()) };
+    let mut view = crate::view::View::default();
+    let mut g = crate::Session { page: crate::Page::Melee, ..Default::default() };
+    g.party.picks = [0, 3, 12, 6].map(|id| crate::Pick { id, costume: 0 });
+    g.party.cpu = [true; 4];
+    // Where a wall can stand between the lens and the four.
+    for arena in [0, 6, 22] {
+        g.party.arena = arena;
+        g.set_party(&data);
+        let mut seen = [0; 4];
+        for t in 0..4000 {
+            let Some((i, _)) = g.party.melee.as_ref().and_then(Melee::entrance) else { break };
+            if t % 30 == 0 {
+                let s = view.draw(&data, &g, 16. / 9.)?;
+                assert!(
+                    s.clip[0] <= if arena < 18 { 0.05 } else { 0.25 },
+                    "arena {arena}, fighter {i}: cut at {}",
+                    s.clip[0]
+                );
+                seen[i] += 1;
+            }
+            g.party.melee.as_mut().unwrap().tick(&Input::default());
+        }
+        assert!(seen.iter().all(|&n| n > 0), "{seen:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn the_floor_fills_the_picture_of_a_duel_at_every_borrowed_wall() -> Result<()> {
+    let Some(data) = disc_combat()? else { return Ok(()) };
+    let mut raised = 0;
+    for arena in crate::ARENAS..data.arenas.len() {
+        for wall in &data.arenas[arena] {
+            for side in 0..12 {
+                let mut m = Melee::new(Rule::Teams, [0, 1, 2, 3], [true; 4], data.clone(), arena);
+                let across = Vec2::from_angle(side as f32 * std::f32::consts::TAU / 12.);
+                for (i, s) in m.seats.iter_mut().enumerate() {
+                    s.player.pos = Vec2::from(wall.a) * 0.8 + across * [-0.8, 0.8][usize::from(i > 1)];
+                    s.player.hp = if i % 2 == 0 { s.player.hp } else { 0 };
+                }
+                for _ in 0..90 {
+                    m.tick(&Input::default());
+                }
+                for aspect in [4. / 3., 20. / 9.] {
+                    let l = crate::view::group_lens(&m, aspect);
+                    let forward = (l.target - l.eye).normalize();
+                    let up = forward.cross(glam::Vec3::Y).normalize().cross(forward);
+                    let edge = forward - up * (l.fov * 0.5).tan();
+                    raised += usize::from(l.near > 1.);
+                    let depth = if edge.y < 0. { (l.eye.y - 0.22) / -edge.y } else { f32::INFINITY };
+                    assert!(depth >= l.near, "arena {arena}: the floor at {depth} is cut at {}", l.near);
+                }
+            }
+        }
+    }
+    assert!(raised > 100, "only {raised} lenses stood at a wall");
     Ok(())
 }

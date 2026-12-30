@@ -203,7 +203,9 @@ impl Fight {
         let hips = metres(slot, usize::from(p.frame.saturating_sub(1))).unwrap_or(base) + p.raise();
         let prop = self.nearest_prop(point);
         if let Some(k) = prop {
-            self.broken |= 1 << k;
+            let tough = data.props[self.arena][usize::from(k)].tough;
+            let worn = if tough && self.cracked & (1 << k) == 0 { &mut self.cracked } else { &mut self.broken };
+            *worn |= 1 << k;
         }
         self.thud = Some(Thud {
             tick: self.ticks,

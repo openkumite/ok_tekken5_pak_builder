@@ -600,7 +600,7 @@ impl Room {
 
     // The ticks that both sides hold still.
     fn contact(&mut self, point: Vec2, height: f32, blocked: bool, kick: bool) -> u8 {
-        self.impact = Some(Impact { point, height: FLOOR + height, blocked, age: 0, drift: Vec2::ZERO });
+        self.impact = Some(Impact { point, height: FLOOR + height, blocked, by: None, age: 0, drift: Vec2::ZERO });
         let still = if blocked {
             2
         } else if kick {

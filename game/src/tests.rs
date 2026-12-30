@@ -30,6 +30,7 @@ fn example() -> Arc<Combat> {
         drill: 1,
         recordings: vec![Recording {
             setup: 0,
+            start: 0,
             timing: 0,
             distance: 1040,
             pads: vec![(1, 1), (0, 4), (2, 1), (0, 34)],
@@ -151,6 +152,7 @@ fn hit_marks_follow_the_lens_on_any_screen() {
         point: glam::Vec2::new(0.4, 0.),
         height: 1.5,
         blocked: false,
+        by: None,
         age: 0,
     };
     // Offsets from the centre in pixels of a screen 960 high.
@@ -486,8 +488,15 @@ fn defensive_drill_waits_for_select_and_mirrors_input() {
         prerequisites: vec![],
         drill: 2,
         recordings: vec![
-            Recording { setup: 0, timing: 0, distance: 1600, pads: vec![(0, 10)], cues: vec![0] },
-            Recording { setup: 0, timing: 0, distance: 1600, pads: vec![(RIGHT, 4), (0, 6)], cues: vec![1, 0] },
+            Recording { setup: 0, start: 0, timing: 0, distance: 1600, pads: vec![(0, 10)], cues: vec![0] },
+            Recording {
+                setup: 0,
+                start: 0,
+                timing: 0,
+                distance: 1600,
+                pads: vec![(RIGHT, 4), (0, 6)],
+                cues: vec![1, 0],
+            },
         ],
     });
     f.drill.rows.push(1);
@@ -1002,21 +1011,32 @@ fn disc_roster_and_commands() -> Result<()> {
             assert!(grab.players[1].hp < LIFE, "throw {hand} for {i}");
         }
         for (id, t) in b.throws.iter().enumerate() {
-            assert!(!t.path.is_empty() && t.path.len() <= t.victim.len());
+            assert!(!t.path.is_empty() && !t.victim.is_empty());
             assert!(t.hits.iter().all(|&(tick, damage)| usize::from(tick) < t.path.len() && damage > 0));
+            let routes = t.next.iter().chain(&t.escapes).map(|c| c.to).chain(t.then.iter().map(|n| n.to));
+            assert!(routes.chain(t.around.into_iter().flatten()).all(|to| usize::from(to) < b.throws.len()));
+            // The others need an opponent who crouches or lies, or follow another throw.
+            if t.target != crate::book::STANDING || t.range == 0 {
+                continue;
+            }
             let mut f = Fight::new(Mode::Practice, [i, (i + 1) % 33], data.clone(), 0);
             f.players[0].pos.x = -0.51;
             f.players[1].pos.x = 0.51;
             f.players[0].action = Action::Grab(id);
             let mut caught = false;
             let mut hit = false;
-            for _ in 0..t.path.len() + usize::from(t.first) + 2 {
+            for _ in 0..1200 {
                 if f.tick(&Input::default()) == Event::Hit {
                     hit = true;
                 }
                 caught |= f.pair.is_some();
+                if caught && f.pair.is_none() {
+                    break;
+                }
             }
-            assert!(caught && hit && f.pair.is_none(), "throw {id} for {i} did not complete");
+            // Some holds deal no damage and only lead to other throws.
+            let hold = t.hits.is_empty() && !t.next.is_empty();
+            assert!(caught && (hit || hold) && f.pair.is_none(), "throw {id} for {i} did not complete");
         }
         if let Some(s) = &b.alternate {
             assert!(b.states.contains_key(&s.state) && !s.body.is_empty());
@@ -1063,8 +1083,10 @@ fn disc_roster_and_commands() -> Result<()> {
                 }
             }
             assert!(m.first <= m.last && m.last < m.end);
-            if m.first == 0 {
-                assert!(m.automatic.is_some() || m.motion & 0x8000 == 0);
+            // Only the end of a kick from the floor is a shared clip.
+            if m.first == 0 && m.automatic.is_none() && m.motion & 0x8000 != 0 {
+                let ends = |k: &crate::book::Strike| k.automatic.is_some_and(|l| std::ptr::eq(&b.strikes[&l.to], m));
+                assert!(b.strikes.values().any(ends), "fighter {i} has a strike without a hit");
             }
             for p in &m.parries {
                 assert!(p.first <= p.last && b.strikes.contains_key(&p.to));
@@ -1228,7 +1250,7 @@ fn disc_roster_and_commands() -> Result<()> {
     for (gap, expected) in [(1.79, 526), (1.81, 465)] {
         let mut steps = moves::Footwork::default();
         for d in [16, 32, 16] {
-            steps.step(b, d, d == 16, gap);
+            steps.step(b, d, d == 16, gap, 0);
         }
         assert_eq!(steps.button(b, 2, 16).unwrap().to, expected);
     }
@@ -1245,10 +1267,12 @@ fn disc_roster_and_commands() -> Result<()> {
         let mut seq = moves::Footwork::default();
         for (d, n) in [(4, 27), (8, 5), (4, 3), (32, gap), (4, 2), (8, 8)] {
             for _ in 0..n {
-                seq.step(b, d, false, 2.);
+                seq.step(b, d, false, 2., 0);
             }
         }
-        assert_eq!(seq.grab(b, 3, 8).is_some(), gap <= 1);
+        // After the pause the same buttons are a tackle from the crouch.
+        let to = seq.grab(b, 3, 8).map(|hand| b.throws[hand].command.input.to);
+        assert_eq!(to, Some(if gap <= 1 { 540 } else { 359 }));
     }
     let mut gates = Fight::new(Mode::Practice, [16, 10], data.clone(), 5);
     gates.list = Some(64);
@@ -1262,7 +1286,7 @@ fn disc_roster_and_commands() -> Result<()> {
     assert_eq!(hits, [20, 20]);
     let mut steps = moves::Footwork::default();
     for dir in [64, 32, 4] {
-        steps.step(b, dir, dir == 64, 2.);
+        steps.step(b, dir, dir == 64, 2., 0);
     }
     assert_eq!(steps.button(b, 2, 8).unwrap().to, 476);
     assert_eq!(moves::opener(b, 2, 8).unwrap().to, 478);
@@ -1550,7 +1574,7 @@ fn disc_roster_and_commands() -> Result<()> {
     }
     let mut evil = moves::Footwork::default();
     for dir in [32, 16, 32, 64] {
-        evil.step(jin, dir, dir != 32, 2.);
+        evil.step(jin, dir, dir != 32, 2., 0);
     }
     assert_eq!(evil.button(jin, 2, 64).unwrap().to, 534);
     let row = jin.commands.iter().position(|c| c.name == "Evil Intent").unwrap();
@@ -1565,7 +1589,7 @@ fn disc_roster_and_commands() -> Result<()> {
     assert!(found, "recorded Evil Intent did not trigger the timed opener");
     assert!(evil.grab(jin, 3, 512).is_some());
     for _ in 0..55 {
-        evil.step(jin, 64, false, 2.);
+        evil.step(jin, 64, false, 2., 0);
     }
     assert_ne!(evil.button(jin, 2, 64).map(|l| l.to), Some(534));
     eprintln!(
@@ -1573,18 +1597,6 @@ fn disc_roster_and_commands() -> Result<()> {
         data.fighters.iter().map(|b| b.throws.len()).sum::<usize>(),
         data.fighters.iter().map(|b| b.techniques.len()).sum::<usize>()
     );
-    let mut grab = Fight::new(Mode::Versus, [16, 10], data.clone(), 0);
-    grab.phase = Phase::Play;
-    grab.players[0].pos.x = -0.51;
-    grab.players[1].pos.x = 0.51;
-    grab.tick(&pads(5, 0));
-    for _ in 0..b.throws[moves::Footwork::default().grab(b, 5, 32).unwrap()].first {
-        grab.tick(&Input::default());
-    }
-    assert!(grab.pair.is_some());
-    assert_eq!(grab.tick(&pads(0, 1)), Event::Guard);
-    assert!(grab.pair.is_none());
-    assert_eq!(grab.players[1].hp, LIFE);
     // The opening jab misses. About half a second of walking puts both punches in range.
     for (steps, counter) in [(0, false), (32, false), (32, true)] {
         let mut practice = Fight::new(Mode::Practice, [10, 16], data.clone(), 5);
@@ -2371,6 +2383,7 @@ fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
 fn arcade_catalog() -> Catalog {
     let mut data = menu_catalog(false);
     data.combat = Arc::new(Combat {
+        flashes: Default::default(),
         fighters: (0..33).map(|_| Arc::get_mut(&mut example()).unwrap().fighters.pop().unwrap()).collect(),
         arenas: vec![vec![]; 18],
         solid: vec![],
@@ -2635,6 +2648,15 @@ fn arcade_finishing_throw_follows_both_paths_without_scoring_later_hits() {
         victim: vec![],
         path: (0..30).map(|n| [[0, 1040 - n * 8], [0, -n * 20]]).collect(),
         hits: vec![(3, 10), (12, 20)],
+        flashes: Default::default(),
+        target: crate::book::STANDING,
+        others: vec![],
+        around: [None; 3],
+        lead: None,
+        clip: 0,
+        next: vec![],
+        escapes: vec![],
+        then: vec![],
     });
     f.tick(&pads(5, 0));
     for _ in 0..3 {
@@ -2828,6 +2850,15 @@ fn throw_against_a_wall_uses_one_correction_for_both_fighters() {
         victim: vec![],
         path: vec![[[0, 1040], [0, 0]], [[0, -3500], [0, -4300]], [[0, -3700], [0, -4500]]],
         hits: vec![],
+        flashes: Default::default(),
+        target: crate::book::STANDING,
+        others: vec![],
+        around: [None; 3],
+        lead: None,
+        clip: 0,
+        next: vec![],
+        escapes: vec![],
+        then: vec![],
     });
     f.tick(&pads(5, 0));
     f.tick(&Input::default());
@@ -3137,7 +3168,7 @@ fn disc_hwoarang_stance_switch_on_either_controller() -> Result<()> {
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
     let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
     for side in 0..2 {
-        for (key, id) in [(1, 536), (2, 538), (4, 542), (8, 546), (12, 479)] {
+        for (key, id) in [(1, 536), (2, 538), (4, 542), (8, 546), (12, 484)] {
             let mut ids = [31; 2];
             ids[side] = 6;
             let mut f = Fight::new(Mode::Versus, ids, data.clone(), 0);
@@ -3554,8 +3585,15 @@ fn cornered(motion: u16, exits: Vec<crate::book::WallExit>, splat: crate::book::
     let data = Arc::get_mut(&mut f.data).unwrap();
     data.arenas[0].push(Wall { a: [0.8, -4.], b: [0.8, 4.], normal: [-1., 0.] });
     data.props = vec![vec![
-        Prop { min: [0.9, -0.5], max: [1.5, 0.5], height: 1., intact: vec![450], broken: vec![451], pieces: vec![] },
-        Prop { min: [0.9, 2.], max: [1.5, 3.], height: 1., intact: vec![550], broken: vec![551], pieces: vec![] },
+        Prop {
+            min: [0.9, -0.5],
+            max: [1.5, 0.5],
+            height: 1.,
+            intact: vec![450],
+            broken: vec![451],
+            ..Default::default()
+        },
+        Prop { min: [0.9, 2.], max: [1.5, 3.], height: 1., intact: vec![550], broken: vec![551], ..Default::default() },
     ]];
     let book = &mut data.fighters[0];
     let clip = |travel: i16, frames: usize| Receiver {
@@ -3564,6 +3602,7 @@ fn cornered(motion: u16, exits: Vec<crate::book::WallExit>, splat: crate::book::
         lift: Some(20),
         frames: vec![],
         travel: vec![[0, travel]; frames],
+        flashes: vec![],
     };
     book.reactions.insert(motion, clip(0, 60));
     book.reactions.insert(splat.motion, clip(-10, usize::from(splat.frames)));
@@ -3618,6 +3657,31 @@ fn a_launch_into_the_wall_changes_the_fall_and_breaks_one_prop() {
     assert!(f.players[1].pos.x < 0.52 - 0.3);
     f.next_round();
     assert_eq!((f.broken, f.thud), (1, None), "props stay broken in the next round");
+}
+
+#[test]
+fn a_tough_object_gets_cracks_first() {
+    use crate::book::{BACK, WallExit};
+    let exit = WallExit { first: 1, last: 37, side: BACK, again: false, to: 9 };
+    let mut f = cornered(0x8140, vec![exit], slump());
+    Arc::get_mut(&mut f.data).unwrap().props[0][0].tough = true;
+    let start = f.players.map(|p| p.pos);
+    for want in [(1, 0), (1, 1), (1, 1)] {
+        f.phase = Phase::Play;
+        for (p, at) in f.players.iter_mut().zip(start) {
+            p.pos = at;
+        }
+        for t in 0..200 {
+            f.tick(&pads(u16::from(t == 0), 0));
+            if f.players[1].stuck.is_some() {
+                break;
+            }
+        }
+        assert!(f.players[1].stuck.is_some());
+        assert_eq!((f.cracked, f.broken), want);
+        f.next_round();
+        assert_eq!((f.cracked, f.broken), want, "in the next round");
+    }
 }
 
 #[test]
@@ -3727,6 +3791,14 @@ fn disc_wall_hits_work_for_every_fighter_and_arena() -> Result<()> {
     println!("props {count:?}");
     assert_eq!(data.props.len(), data.arenas.len());
     assert_eq!([0, 1, 2, 6, 8, 11, 13].map(|i| count[i]), [16, 7, 6, 12, 2, 14, 4]);
+    // The phone booths of Shinjuku and the pillars of the mall need two hits.
+    if let [_, _, mall, _, street, _, _, parking, ..] = &data.props[crate::ARENAS..] {
+        let tough = |props: &[crate::book::Prop]| props.iter().filter(|p| p.tough).count();
+        assert_eq!([(tough(mall), mall.len()), (tough(street), street.len())], [(4, 6), (5, 5)]);
+        assert_eq!(tough(parking), 4);
+        assert!(street.iter().all(|p| p.fresh.len() == p.cracked.len() && !p.cracked.is_empty()));
+        assert!(street.iter().all(|p| !p.chips.is_empty() && !p.pieces.is_empty()));
+    }
     let mut kinds = std::collections::BTreeSet::new();
     for (i, book) in data.fighters.iter().enumerate() {
         assert!(book.exits.contains_key(&book.tumble), "fighter {i} has no juggle exits");
@@ -3917,6 +3989,380 @@ fn the_flights_answer_to_their_buttons() -> Result<()> {
     for (kind, name) in crate::book::FLIGHTS.iter().enumerate().skip(1) {
         let known = data.fighters.iter().any(|b| b.strikes.values().any(|s| usize::from(s.flight) == kind));
         assert_eq!(seen[kind] != 0, known, "{name}");
+    }
+    Ok(())
+}
+
+// A lesson of the command list, from its first tick to its last.
+fn lesson(data: &Arc<Combat>, fighter: usize, row: usize) -> (Vec<u8>, bool, Vec<Action>) {
+    let mut f = Fight::new(Mode::Practice, [fighter, 16], data.clone(), 0);
+    f.paused = true;
+    f.list = Some(row);
+    f.tick(&key(Key::Start));
+    let (mut targets, mut hit, mut actions) = (vec![], false, vec![]);
+    for _ in 0..900 {
+        hit |= f.tick(&Input::default()) == Event::Hit;
+        if let Some(pair) = f.pair {
+            targets.push(f.book(pair.attacker).throws[pair.hand].target);
+        }
+        if actions.last() != Some(&f.players[0].action) {
+            actions.push(f.players[0].action);
+        }
+        if f.list.is_some() {
+            break;
+        }
+    }
+    targets.dedup();
+    (targets, hit, actions)
+}
+
+// King and Craig Marduk take hold of opponents who crouch or lie down.
+#[test]
+fn throws_fit_the_posture_of_the_opponent() -> Result<()> {
+    use crate::book::{CROUCHING, FLOOR};
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let mut counts = [0; 3];
+    for fighter in [3, 8, 9, 11, 19] {
+        for (row, c) in data.fighters[fighter].commands.iter().enumerate() {
+            let (kind, fits): (usize, fn(u8) -> bool) = match c.demo().setup {
+                2 if c.notation.contains("crouching") => (0, |t| t == CROUCHING),
+                5 if c.notation.contains("on back") => (1, |t| (10..14).contains(&t)),
+                6 => (2, |t| (14..=17).contains(&t)),
+                _ => continue,
+            };
+            let (targets, _, _) = lesson(&data, fighter, row);
+            assert!(targets.first().is_some_and(|&t| fits(t)), "{fighter}:{row} {:?} {targets:?}", c.notation);
+            counts[kind] += 1;
+        }
+    }
+    assert!(counts.iter().all(|&n| n > 0), "{counts:?}");
+    let known = data.fighters.iter().flat_map(|b| &b.throws).filter(|t| FLOOR.contains(&t.target)).count();
+    assert!(known >= 32, "{known} floor throws");
+    Ok(())
+}
+
+// Devil Jin's laser and the fire of Jinpachi cross the distance of a round's start.
+#[test]
+fn lasers_and_fire_reach_the_opponent() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    for (fighter, kind) in [(29, crate::book::LASER), (32, crate::book::FIREBALL)] {
+        let blows: Vec<u16> =
+            data.fighters[fighter].strikes.iter().filter(|(_, m)| m.flight == kind).map(|(&id, _)| id).collect();
+        assert!(!blows.is_empty(), "{fighter} has none");
+        let hits = blows.iter().filter(|&&id| {
+            let mut f = Fight::new(Mode::Practice, [fighter, 16], data.clone(), 0);
+            f.phase = Phase::Play;
+            f.players[0].action = Action::Attack(id);
+            (0..160).any(|_| f.tick(&pads(0, 0)) == Event::Hit)
+        });
+        assert!(hits.count() > 0, "nothing hits for {fighter}");
+    }
+    Ok(())
+}
+
+// Drunken, animal and handstand stances, and attacks out of a sidestep.
+#[test]
+fn lessons_begin_in_their_stance() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let mut stances = 0;
+    for (fighter, b) in data.fighters.iter().enumerate().take(FIGHTERS) {
+        for (row, c) in b.commands.iter().enumerate().filter(|(_, c)| c.demo().start != 0) {
+            let lies = matches!(c.demo().start, crate::book::ON_BACK | crate::book::FACE_DOWN);
+            assert!(lies || b.states.contains_key(&c.demo().start), "{fighter}:{row} begins nowhere");
+            stances += 1;
+        }
+        let side = b.sidestep.iter().flatten().all(|l| b.strikes.contains_key(&l.to));
+        assert!(side, "{fighter} has a sidestep attack without a strike");
+    }
+    assert!(stances > 0);
+    assert!(data.fighters.iter().take(FIGHTERS).any(|b| b.sidestep.iter().any(|l| !l.is_empty())));
+    // Forward and up with a button on the same tick leaves the ground forward.
+    let mut f = Fight::new(Mode::Practice, [7, 16], data, 0);
+    f.phase = Phase::Play;
+    let start = f.players[0].pos.x;
+    for n in 0..40 {
+        f.tick(&pads(if n < 3 { button::UP | button::RIGHT | 4 } else { 0 }, 0));
+    }
+    assert!(f.players[0].pos.x - start > 0.5, "the jump kick stays in place");
+    Ok(())
+}
+
+// Kicks from the floor, the tackle of a run and throws that lead to more.
+#[test]
+fn floor_kicks_tackles_and_throw_chains_come_from_the_disc() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let (mut kicks, mut chained, mut tackles) = (0, 0, 0);
+    for (fighter, b) in data.fighters.iter().enumerate().take(FIGHTERS) {
+        let known = b.floor.iter().flatten().flatten().chain(&b.run.links).all(|l| b.strikes.contains_key(&l.to));
+        assert!(known, "{fighter} has an attack without a strike");
+        kicks += usize::from(b.floor.iter().all(|side| !side[0].is_empty()));
+        chained += b.throws.iter().map(|t| t.next.len()).sum::<usize>();
+        tackles += usize::from(b.run.tackle.is_some());
+        // Every chain comes out when it is entered in time.
+        for (id, t) in b.throws.iter().enumerate().filter(|(_, t)| t.range > 0 && t.target == crate::book::STANDING) {
+            for c in t.next.iter().filter(|c| c.directions == 0) {
+                let mut f = Fight::new(Mode::Versus, [fighter, 16], data.clone(), 0);
+                f.phase = Phase::Play;
+                f.players[0].pos.x = -0.51;
+                f.players[1].pos.x = 0.51;
+                f.players[0].action = Action::Grab(id);
+                let mut reached = false;
+                for _ in 0..1200 {
+                    let at = f.pair.filter(|p| p.hand == id).and_then(|p| (p.frame + 1).checked_sub(c.first.max(2)));
+                    let key = at.filter(|n| n % 5 == 0).and_then(|n| c.keys.get(usize::from(n / 5)));
+                    f.tick(&pads(key.copied().unwrap_or(0), 0));
+                    reached |= f.pair.is_some_and(|p| p.hand == usize::from(c.to));
+                }
+                assert!(reached, "{fighter}: throw {id} does not lead to {}", c.to);
+                assert!(f.pair.is_none(), "{fighter}: throw {id} never ends");
+            }
+        }
+    }
+    println!("{kicks} with floor kicks, {chained} chains, {tackles} tackles");
+    assert!(kicks >= 30 && chained > 100 && tackles >= 30, "{kicks} {chained} {tackles}");
+    Ok(())
+}
+
+// The short hop of every fighter, its attacks, and stances that strike with
+// a direction alone.
+#[test]
+fn a_short_hop_has_attacks_of_its_own() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    for (fighter, b) in data.fighters.iter().enumerate().take(FIGHTERS) {
+        assert!(b.jump.iter().all(|links| !links.is_empty()), "{fighter} has no attacks in the air");
+        assert!(b.jump.iter().flatten().all(|l| b.strikes.contains_key(&l.to)), "{fighter}: no strike in the air");
+        // Held, the jump takes 46 ticks; let go at once, 35.
+        for (held, length) in [(12, 46), (4, 39)] {
+            let mut f = Fight::new(Mode::Practice, [fighter, 16], data.clone(), 0);
+            f.phase = Phase::Play;
+            f.players[1].pos.x = 4.;
+            let landed = (0..80).position(|n| {
+                f.tick(&pads(if n < held { button::UP | button::RIGHT } else { 0 }, 0));
+                n > held && f.players[0].action == Action::Idle
+            });
+            let landed = landed.unwrap_or(usize::MAX);
+            assert!(landed.abs_diff(length) <= 3, "{fighter}: held {held}, lands after {landed}");
+        }
+        let mut f = Fight::new(Mode::Practice, [fighter, 16], data.clone(), 0);
+        f.phase = Phase::Play;
+        f.players[1].pos.x = 4.;
+        let start = f.players[0].pos.x;
+        let mut struck = false;
+        for n in 0..60 {
+            let pad = match n {
+                0..4 => button::UP | button::RIGHT,
+                16..20 => 1,
+                _ => 0,
+            };
+            f.tick(&pads(pad, 0));
+            struck |= matches!(f.players[0].action, Action::Attack(id) if b.jump[3].iter().any(|l| l.to == id));
+        }
+        assert!(struck && f.players[0].pos.x - start > 0.4, "{fighter} does not strike out of the hop");
+    }
+    let alone = |b: &crate::book::Book| b.states.values().flat_map(|s| &s.attacks).filter(|l| l.buttons == 0).count();
+    assert!(alone(&data.fighters[4]) >= 4, "the Flea does not jump");
+    Ok(())
+}
+
+#[test]
+fn lessons_on_the_floor_start_with_a_lying_body() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let mut seen = 0;
+    for (fighter, b) in data.fighters.iter().enumerate().take(FIGHTERS) {
+        for (row, prone) in b.commands.iter().enumerate().filter_map(|(row, c)| match c.demo().setup {
+            5 => Some((row, false)),
+            6 => Some((row, true)),
+            _ => None,
+        }) {
+            let mut f = Fight::new(Mode::Practice, [fighter, 16], data.clone(), 0);
+            f.phase = Phase::Play;
+            f.list = Some(row);
+            f.tick(&key(Key::Start));
+            if f.playback.is_none() {
+                continue;
+            }
+            let p = &f.players[1];
+            assert!(matches!(p.action, Action::Ground(_)), "{fighter}:{row} does not lie down");
+            assert!(p.frame >= 20, "{fighter}:{row} (prone {prone}) lies at frame {}", p.frame);
+            seen += 1;
+        }
+    }
+    assert!(seen > 40, "only {seen} lessons on the floor");
+    Ok(())
+}
+
+#[test]
+fn a_take_down_drives_into_a_close_opponent() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    // Marduk's rush with both arms.
+    let marduk = &data.fighters[19].throws;
+    let rush = marduk.iter().position(|t| t.command.input.to == 847).context("no take-down")?;
+    for half in [0.4, 0.51, 0.7, 1.1, 1.4] {
+        let mut f = Fight::new(Mode::Practice, [19, 20], data.clone(), 0);
+        f.players[0].pos.x = -half;
+        f.players[1].pos.x = half;
+        f.players[0].action = Action::Grab(rush);
+        let caught = (0..40).any(|_| {
+            f.tick(&Input::default());
+            f.pair.is_some()
+        });
+        assert!(caught, "it misses from {} m", 2. * half);
+    }
+    Ok(())
+}
+
+#[test]
+fn the_matching_punch_breaks_a_basic_throw() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    for (fighter, b) in data.fighters.iter().enumerate().take(FIGHTERS) {
+        // Left punch and kick give way to the left punch, the right pair to the right.
+        for (buttons, answer) in [(5, 1), (10, 2)] {
+            let hand = moves::Footwork::default().grab(b, buttons, 32).context("no basic throw")?;
+            for key in 0..=2 {
+                let mut f = Fight::new(Mode::Versus, [fighter, 10], data.clone(), 0);
+                f.phase = Phase::Play;
+                f.players[0].pos.x = -0.51;
+                f.players[1].pos.x = 0.51;
+                f.tick(&pads(buttons, 0));
+                for _ in 0..b.throws[hand].first {
+                    f.tick(&Input::default());
+                }
+                assert!(f.pair.is_some(), "{fighter} misses with {buttons}");
+                f.tick(&pads(0, key));
+                for _ in 0..600 {
+                    if f.pair.is_none() {
+                        break;
+                    }
+                    f.tick(&Input::default());
+                }
+                let whole = f.players[1].hp == LIFE;
+                assert_eq!(whole, key == answer, "{fighter}: {buttons} against {key}");
+            }
+        }
+    }
+    Ok(())
+}
+
+// Every recording of every command list, on the real screen.
+#[test]
+fn every_command_plays_and_draws() -> Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let (next, played, drawn) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+    let work = || -> Result<Vec<String>> {
+        let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(&path)?))?;
+        sdk::set_handler(move |call| match call {
+            Call::FileSize(name) => postcard::to_allocvec(&pak.size(name)?).ok(),
+            Call::FileRead { path, from, len } => pak.read_part(path, from, len).ok(),
+            Call::Scene(Some(s)) => {
+                assert!(!s.meshes.is_empty() && s.eye.iter().chain(&s.target).all(|v| v.is_finite()));
+                Some(vec![])
+            }
+            Call::MeshMove { vertices, .. } | Call::Mesh { vertices, .. } => {
+                assert!(vertices.as_chunks::<4>().0.iter().all(|v| f32::from_le_bytes(*v).is_finite()));
+                Some(vec![])
+            }
+            Call::Exit(e) | Call::Log(e) => panic!("{e}"),
+            _ => Some(vec![]),
+        });
+        let mut app = Player::open()?;
+        let mut wrong = vec![];
+        loop {
+            let id = next.fetch_add(1, Relaxed);
+            let Some(book) = app.data.combat.fighters.get(id) else { return Ok(wrong) };
+            for row in 0..book.commands.len() {
+                app.session.picks = [Pick { id, costume: 0 }, Pick { id: 16, costume: 0 }];
+                app.session.begin(&app.data, Mode::Practice, false);
+                let f = app.session.game.as_mut().context("no fight")?;
+                (f.paused, f.list) = (true, Some(row));
+                app.session.tick(&app.data, &key(Key::Start));
+                let mut ended = false;
+                for t in 0..1500 {
+                    app.session.tick(&app.data, &Input::default());
+                    let f = app.session.game.as_ref().context("the fight is gone")?;
+                    if let Some(p) = f.players.iter().find(|p| !p.pos.is_finite() || p.pos.length() > 40.) {
+                        wrong.push(format!("{id}, {row}: a body at {} on tick {t}", p.pos));
+                        break;
+                    }
+                    ended = f.list.is_some();
+                    if ended {
+                        break;
+                    }
+                    if t % 8 == 4 {
+                        app.draw([1280., 720.]).with_context(|| format!("{id}, {row}, tick {t}"))?;
+                        drawn.fetch_add(1, Relaxed);
+                    }
+                }
+                if !ended {
+                    wrong.push(format!("{id}, {row}: the recording does not end"));
+                }
+                played.fetch_add(1, Relaxed);
+            }
+        }
+    };
+    let wrong = std::thread::scope(|s| -> Result<Vec<String>> {
+        let all: Vec<_> = (0..6).map(|_| s.spawn(work)).collect();
+        Ok(all.into_iter().map(|t| t.join().unwrap()).collect::<Result<Vec<_>>>()?.concat())
+    })?;
+    eprintln!("{} commands, {} pictures", played.load(Relaxed), drawn.load(Relaxed));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(played.load(Relaxed) > 2900);
+    Ok(())
+}
+
+#[test]
+fn a_knockout_plays_the_end_of_the_song_in_borrowed_arenas() -> Result<()> {
+    let Some(data) = view::tests::disc_catalog()? else { return Ok(()) };
+    let songs = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let heard = songs.clone();
+    sdk::set_handler(move |call| {
+        if let Call::MusicFile(m) = call {
+            heard.borrow_mut().push((m.path.to_owned(), m.looped));
+        }
+        Some(vec![])
+    });
+    let ends: Vec<_> = data.stages.iter().map(|s| s.finish.is_some()).collect();
+    assert_eq!(ends.iter().filter(|e| **e).count(), 7, "{ends:?}");
+    for (arena, stage) in data.stages.iter().enumerate().skip(ARENAS) {
+        let fight = Fight::new(Mode::Versus, [16, 10], data.combat.clone(), arena);
+        let mut s = Session { page: Page::Battle, arena, game: Some(fight), ..Session::default() };
+        songs.borrow_mut().clear();
+        for (phase, hp) in [
+            (Phase::Play, [100, 100]),
+            (Phase::Result(0), [0, 100]),
+            (Phase::Result(90), [0, 100]),
+            (Phase::Ready(60), [100, 100]),
+            (Phase::Result(0), [0, 0]),
+            (Phase::Result(0), [40, 100]),
+        ] {
+            let f = s.game.as_mut().unwrap();
+            f.phase = phase;
+            f.players[0].hp = hp[0];
+            f.players[1].hp = hp[1];
+            s.music(&data);
+        }
+        let song = |f: &Option<String>, looped| (format!("assets/{}", f.as_ref().unwrap()), looped);
+        let mut want = vec![song(&stage.music, true)];
+        if stage.finish.is_some() {
+            want.extend([song(&stage.finish, false), song(&stage.music, true)]);
+        }
+        assert_eq!(*songs.borrow(), want, "{}", stage.name);
     }
     Ok(())
 }

@@ -95,7 +95,7 @@ impl Tape {
         self.cues.push(cues);
     }
     fn command(self, name: &str, notation: &str, prerequisites: Vec<u16>, distance: u16) -> Command {
-        let run = Recording { setup: 0, timing: 0, distance, pads: self.pads, cues: self.cues };
+        let run = Recording { setup: 0, start: 0, timing: 0, distance, pads: self.pads, cues: self.cues };
         Command { name: name.into(), notation: notation.into(), prerequisites, drill: 0, recordings: vec![run] }
     }
     // Everything here reads as the game wants it.

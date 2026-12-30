@@ -1,6 +1,6 @@
-# Local combat in version 0.8
+# Local combat in version 0.10
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 14 uses pak data version 6. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 17 uses pak data version 8. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
@@ -21,13 +21,27 @@ A strike can have a follow-up that needs no additional button press. When the ne
 
 The movement graph also tracks directional sequences that start in crouch. A one-tick release between two holds of the same direction counts toward the input limit. A branch can switch to a different clip that contains the same takeoff. The game compares horizontal motion at millimetre precision to avoid repeating the movement. An interrupted string or a blocked attack ends the training hit count for that string.
 
-For Mist Step and the crouch dash, the game reads the forward displacement of each preparation pose, including the first. Some jumping kicks have no horizontal displacement before contact. Those kicks can inherit travel from the jump. The collision test estimates how far a closed fist extends beyond the wrist on a middle punch.
+For Mist Step and the crouch dash, the game reads the forward displacement of each preparation pose, including the first. Some jumping kicks have no horizontal displacement before contact. Those kicks can inherit travel from the jump. The collision test estimates how far a closed fist extends beyond the wrist on a middle or high punch.
 
 The directional state graph has a close backdash branch. The distance test runs on the second tap. Kazuya can use that branch to throw Spinning Backfist within 1.8 metres. A separate hold condition changes Lightning Uppercut to Lightning Screw Uppercut. Holding back from tick 5 through tick 30 continues the wind-up on the longer clip. Letting go before the last tick keeps the shorter attack. The local guard logic treats hit level 7 as unblockable and Practice draws the exclamation texture from file 17.
 
 A standalone distance condition (32) in the first hit record can select a separate damage value and reaction. The game checks the distance on contact, excluding blocks and airborne targets. Kazuya’s Dragon Uppercut uses a threshold of 1,100 mm and a close damage value of 43. The displayed percentage is an estimate of 150% for this type of hit. More complex conditions and other multipliers are still unverified.
 
 For a basic grab the defender’s facing determines which pair to use. A directional throw takes precedence over a parry on the last button press. A matching parry takes precedence over a plain throw. A reactive branch checks attack level, striking limb and the receiving move’s frame window. In a demonstration with a decoded parry, the dummy times an incoming attack to reach that window. Jin’s demo uses a high kick if the opponent has a suitable move. This scheduling is a local estimate. Live play always uses the actual input timing.
+
+A grab can have several pairs. Requirements 2 to 5 are for an opponent who stands, seen from the front, the rear, the left and the right. Requirement 6 is for one who crouches and 24 for one in the air. Requirements 10 to 17 are for the floor: on the back at the feet, at the head and at either side, then face down at the head, at the feet and at either side. Their parameter is the greatest distance in millimetres. King and Craig Marduk have pairs for the floor. Requirement 141 names the fighter who may use an entry of a shared table.
+
+A stance whose own table leads back to itself is a state of its own, with sampled poses and travel. Attacks and throws come from that table until a move ends elsewhere. The left and right sidesteps have separate tables. The third halfword after the setup of a recording gives the stance it begins in, and the setup value can ask for an opponent who crouches (2), guards (3), attacks (7 to 9) or lies on the back (5) or face down (6).
+
+Limb codes above 20 name a headbutt, the toes, a sword, a shoulder or the back. Code 0x75 is Devil Jin’s laser and 0x72 the fire of Jinpachi. The reach of both grows with every tick at an estimated speed. Their pictures are in file 17, with the hit effects.
+
+A strike against a body on the floor measures the distance to its nearest part, with an estimated length for the trunk and the legs.
+
+The clip of the one who is held names the break: requirement 104 is the left punch, 105 the right punch and 106 both. Throws can lead to more throws. The table of a grab lists button edges and timed sequences with their window, and each part has its own pair of clips, damage events and escapes. The victim of a chained part is stored as one pose per clip where the disc holds it. Some grabs begin with a clip that carries the fighter in, such as King’s crouching run. That clip plays before the reach is tested.
+
+A run has a table of its own: attacks, a tackle, and the ram or stomp at the end of a long run. The common table of the poses on the floor holds the kicks for a fighter who lies on the back or face down, with one list for each side the opponent can be on. A fighter who shows the back uses the entries with requirement 55.
+
+A full jump reads its attacks from `sJUMP_00_`, `sJUMP_00F` or `sJUMP_00B`. The tick of the press selects the clip, and the last entries are for the landing. Letting go of up and forward within eight ticks turns the jump into `sJUMP_00_SF`, a hop of 35 ticks with more attacks. Halfword 15 of a move is a speed on top of the root motion, between the ticks in halfwords 19 and 20. The unit is an estimate from the travel of the common jump. Walking uses the root motion of the first and the repeated step.
 
 ## Reactions and timing
 
@@ -142,6 +156,10 @@ The two punches also used bank 35 slot 30. Both kicks used slots 30 and 31. The 
 
 The VS matchup screen leads into two separate entrance clips. The disc supplies the motion length, camera, face, hands, dialogue and subtitle intervals. Pressing Start advances one clip and stops the outgoing voice. Bit 15 on a dialogue time is a flag. In the first Devil Jin and Christie pairing, Devil Jin’s clip runs for 176 ticks and his line begins at tick 26. Christie’s first clip runs for 150 ticks with speech at 16 and three movement sounds at 10, 30 and 138. The game counts from zero.
 
+A fight of four begins with the entrances of all four fighters, one after another, with the same clips, cameras, voices and subtitles. A press of any player goes on to the next one. Later rounds begin at once. Tekken 5 has no fight of four, so the order is our own. A duel over the network begins with both entrances as well. At the end every fighter of the winning team who still stands takes the victory pose, and one who lies on the floor gets up for it.
+
+When the last two standing are opponents, the camera leaves the group view and takes the one of VS Battle within a second. They then keep their sides of the picture and circle each other as in a duel.
+
 In a PCSX2 VS recording of Kazuya and Christie, her first entrance used move 1015. At move counter 31 the camera eye was (0.12730, 1.23078, 0.47777) metres. The test checks this position and the target against clip 483 at index 30. Devil Jin was locked in that save. His entrance and attack voice checks use the disc records and OpenKumite playback.
 
 Each move’s word at byte 44 points into COM table 12. The list ends at `0xffff`. Entries in bank 2 select fighter voices. Codes `0x601e` and `0x601f` select an extra sample on contact. The builder also reads timed `0x814e` events from table 8 and converts their animation times with the move’s playback clock. Sound triggers follow the displayed frame during hit stop and replay.
@@ -229,7 +247,35 @@ The second set of demonstrations uses Kazuya on the left, with both fighters in 
 | 37 and 42 | Hell Lancer from the same two approaches | 35 high |
 | 43 | Dragon Uppercut to Middle Kick | 43 middle, CLEAN at 150%. The kick misses. |
 
-Tests also send the above ten recordings through each controller in a versus match against a standing or crouching opponent. Separate tests cover an interrupted charge and the distance boundary for the backdash. The emulator screenshots establish visible damage and labels. They do not verify every guard interaction or frame in those tests. Lightning effects on the charged attacks are missing.
+Tests also send the above ten recordings through each controller in a versus match against a standing or crouching opponent. Separate tests cover an interrupted charge and the distance boundary for the backdash. The emulator screenshots establish visible damage and labels. They do not verify every guard interaction or frame in those tests. The lightning on the charged attacks comes from the timed effects of their moves, see [Effects](#effects).
+
+## Effects
+
+[src/flashes.rs](../src/flashes.rs) reads the effects of blows and [game/src/flashes.rs](../game/src/flashes.rs) draws them. Each model file of the USA disc has those of its fighter:
+
+| Section | Contents |
+| --- | --- |
+| 14 | 16 records of 128 bytes: how particles move, their color, size, alpha and life |
+| 15 | 16 rows of 16 bytes: a bit mask of the records that make up an effect, its light |
+| 16 | The films of these records: picture numbers, recorded paths and TIM2 pictures |
+
+Record *k* plays film *k* of its fighter. Files 15 and 17 hold the records and films all fighters share. The side of a sprite is 64 mm × size × 10 / lens. An alpha of 128 in a picture is its full light and 255 nearly twice that, so sheets of added light hold half of it. A recorded path gives the place, size and alpha of every particle for each tick. The other particles take their first place, direction, life and angle by chance within the limits of the record.
+
+A hit with 21 or more damage shows effect 0 of the attacker at the contact, with the shared effects 2, 60 and 61. Timed events of the moves show others at a joint:
+
+| Event | Effect |
+| --- | --- |
+| `0x8019`, `0x801a` | Effect 0 of the fighter |
+| `0x801b` | The effect in the low byte, at the joint in the high byte |
+| `0x801c` | Effect 0 of the opponent, on the body of this fighter |
+| `0x801e` | The spray of a hit. Not read: the game shows that at every contact |
+| `0x801f`, `0x8021` | A parry, a guard |
+| `0x8020` | Dust from the floor |
+| `0x802b` | The shared effect in the low byte, at the joint in the high byte |
+
+The effects belong to the picture, not to the simulation, so they cannot change a network game.
+
+The fighters of the other discs bring their own. The Tekken Tag converter gives the sheet of each fighter with the path, size, fade and picture of every particle. Alex shows his own effect in place of that of Roger Jr., and lights burn around the wolf of Unknown. Tekken 3 has one spark of 32 by 32 texels for a fighter, drawn 754 mm wide, which fades over its last ten ticks. Both games show it from 21 damage on, as this one does. Their timed events 4 and 6 to 11 name the dust, the own effect, that of the opponent, the spray, the parry, the dust at a joint and the guard. Tekken 3 has damage in event 11. The spray, dust, parry and guard use the pictures of Tekken 5.
 
 ## Movement and practice
 
@@ -245,7 +291,11 @@ The SLUS-21059 conversion produced 4,438 strike, stance and preparation records,
 
 The disc contains 2,971 named commands and 3,252 recordings. Of the named commands, 469 have prerequisites and 2,687 offer defensive drills. Among the drills, 131 use a second recording.
 
-The practice test ran the first recording of every named command against the next fighter in roster order. The input checker reported 2,370 mapped button sequences, 303 throw inputs, 15 directional inputs and 283 partial sequences. In 2,563 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
+Forty-five demonstrations begin with the opponent on the floor. The game takes the lying pose from the end of a knockdown clip of the demonstrating fighter.
+
+A wind-up without a blow follows an unconditional link even when its window covers several ticks. This gives Kuma's Hunting Hip Smash its blow. The Cyclone of Steve turns left or right with up or down alone, and the two are swapped on the right side of the screen. Its last part has an unknown condition, which the game takes as met because the recorded follow-ups pass through it.
+
+The practice test ran the first recording of every named command against Kazuya. The input checker reported 2,411 mapped button sequences, 418 throw inputs, 15 directional inputs and 127 partial sequences. In 2,713 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
 
 Run the checks on an existing local pak from the repository root.
 
@@ -275,7 +325,17 @@ Reactions in the [move list](../src/combat.rs) name their own wall exits. Requir
 
 `wDm_AirF_Up` lifts the body by 500 mm and holds it on the wall until pose five. It then falls 6 mm per tick faster on every tick, as in the program. Other launches start low enough to go straight to the landing clip. Exits that lead to one fighter's own wall clip use the shared clip for that side. Turning the receiver square to the wall, and a contact margin of 2 cm, are estimates.
 
-The [prop reader](../src/props.rs) pairs the two states of an object by display ID. `DRWOFF` marks the state that starts hidden. Burning Temple, Pirate’s Cove and Hell’s Gate also hold pairs without that mark. There the last digits of the ID give the state. A wall hit breaks the nearest prop within 60 cm of the contact point, and the prop stays broken for the match. Collision walls run along the front of these props, but no record ties a wall to a prop, so this rule is an estimate. The loose fragments come from the disc. Their flight, the dust and the size of the camera shake are estimates. Floor panels and floor treasure do not react.
+The [prop reader](../src/props.rs) pairs the two states of an object by display ID. `DRWOFF` marks the state that starts hidden. Burning Temple, Pirate’s Cove and Hell’s Gate also hold pairs without that mark. There the last digits of the ID give the state. A wall hit breaks the nearest prop within 60 cm of the contact point, and the prop stays broken for the match. Collision walls run along the front of these props, but no record ties a wall to a prop, so this rule is an estimate. The loose fragments come from the disc. Their flight, the dust and the size of the camera shake are estimates.
+
+### Cracks in the floor
+
+Thirteen arenas hold an object for a cracked floor: number 150, or 1000 in arena 07 and 500 in arena 12. In Polar Paradise it is a sheet of broken ice. Arenas 00, 05, 06, 14 and 17 have none. The program lays it down for these reasons:
+
+- Event 0x800d: the body hits the floor. Value 0 has the strength 60 and value 1 has 40. Throws have it at the tick of the slam.
+- Event 0x803a: a blow of a limb to the floor. The high byte is the bone. The low byte gives the strength: 60, 40 or 20.
+- Every landing after a fall, with the strength 40. Event 0x807f changes that to 60, 40, 20 or none for the next landing.
+
+The [cracks](../game/src/cracks.rs) belong to the picture, as the effects do, so they do not touch the simulation or a network game. A landing is seen from the joints of the body. The size of the object for each strength, its turn, and the limit of eight cracks in a round are estimates. In Pirate’s Cove such a blow breaks the panel of the floor below it. The strength that needs, 40, is an estimate too. The treasure in the floor itself does not react. The guests from the other discs crack the floor by their landings only.
 
 Camera position, distance and direction update on simulation ticks and travel with the replay sample. The level round opening starts about 9.85 m away with a 50° horizontal field of view at 4:3. The close fight camera settles at 4.2 m and 50° in the sampled USA Practice fights. It follows the midpoint and hip heights over successive simulation ticks. The camera eases around lateral attacks and pulls back on longer knockbacks. The opening and the first knockout frames use the same lens as free play. A jump uses hip height from common motion 0x813f. The target follows 10% of the remaining height change per tick and the pitch follows 5%. During a long sideways walk, the camera can settle about 25° away from square. The yaw limits and smoothing are estimates.
 
@@ -287,11 +347,13 @@ In Pirate’s Cove the camera keeps the ship, cave walls and light sheets visibl
 
 The [arena builder](../src/arenas4.rs) reads the scenes that the Tekken 4 converter writes and joins their still parts into a few hundred meshes. What depends on the camera stays a rule in the nodes' extras, and the [game](../game/src/borrowed.rs) applies it: fades by angle and distance, reflections, billboards and the order of the see-through layers.
 
-Tekken 4 fights on uneven ground. This game needs a flat ring with straight edges, so the [ring finder](../src/ring.rs) takes the largest convex area of level ground around the start position. An edge along a wall or an object causes wall hits. An edge where only the level ground ends holds the fighters without one. Objects break as in the arenas of Tekken 5, in one hit, and their own fragments fly.
+Tekken 4 fights on uneven ground. This game needs a flat ring with straight edges, so the [ring finder](../src/ring.rs) takes the largest convex area of level ground around the start position. An edge along a wall or an object causes wall hits. An edge where only the level ground ends holds the fighters without one. Objects break as in the arenas of Tekken 5, and their own fragments fly from where they were in the object. Most go in one hit. The phone booths of Shinjuku, the pillars of Mall and four objects of Parking Area get cracks from the first hit and break at the second, by the steps of the disc's break scripts.
+
+The songs of seven arenas have an ending on the disc: Building, Mall, Shinjuku, Beach, Laboratory, Parking Area and Underground. It plays when a knockout ends the round, and the next round starts the song again. A double knockout or the end of the time leaves the song running. This rule comes from the program, at 0x1bbee8 of the European disc.
 
 These points are simplified:
 
-- Objects that take two hits on the disc break in one.
+- A blow uses up the budget of an object by its strength on the disc. Here every hit into the wall counts as one whole step.
 - Layers that multiply the picture behind them become black or white sheets. The light pattern in the waves of Beach is missing.
 - Flowing water and sand in Beach and Jungle stand still.
 - Ambient sounds, floor mist and steam are missing.
@@ -389,9 +451,10 @@ The opening Raven pairing and first choices reproduce the recorded run. Later se
 
 ## Remaining differences
 
-- The 60 Hz simulation interprets a subset of the direction, button and cancel conditions. Special stances, held or released buttons, extended throw chains, parries, reversals, multi-hit behavior, ground attacks and airborne combat are incomplete. An unsupported input can fall back to an ordinary attack.
+- The 60 Hz simulation interprets a subset of the direction, button and cancel conditions. Some conditions of attacks with the back turned, held or released buttons, some parries and reversals and multi-hit behavior are incomplete. Some attacks end short of the opponent at the distance of their recording. An unsupported input can fall back to an ordinary attack.
 - Strike reach uses animated joints and an estimated target volume. Collision, side tracking, blocking, throw range, escape buttons and timing, wall response and knockdowns use local rules. Some attack and throw damage events need fallbacks.
 - The game uses an estimated counter-hit bonus, custom CPU decisions, local draws for unscripted Story opponents and estimated gameplay and replay cameras. Animation blending, effects and sound cue timing are approximate.
+- Particles of the effects that depend on chance do not repeat the numbers of the original. Their direction along the blow is an estimate. The common spray of a hit follows video captures, and effects of a weapon show at the hand.
 - The fighters of the Tekken Tag and Tekken 3 discs keep their own moves, damage and reactions, under the rules of this simulation. Beams, breath, gas and mist use the pictures of their disc. Their paths, sizes and timing are approximate, and burning opponents show no flames.
 - Dr. Bosconovitch starts a round on the floor, as on his disc. There, high attacks and throws miss him and holding back guards. Forward, up or a button without a floor attack gets him up. Practice starts him on his feet for the demonstrations.
 - The limited practice comparison does not establish frame accuracy, identical inputs across the full roster or a match for other modes. The renderer uses different lighting, font rendering and post-processing.

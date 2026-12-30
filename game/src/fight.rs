@@ -108,6 +108,14 @@ pub struct Player {
     connected: bool,
     opener: bool,
     leap: i8,
+    // Ticks of the jump before the attack replaced it.
+    lifted: u16,
+    // The clip on show looks away from the opponent.
+    away: bool,
+    // The way to the head while on the floor, for a press of a button.
+    head: Option<Vec2>,
+    // The opponent is on the floor.
+    prey: bool,
     chained_miss: bool,
     string_hit: bool,
     // Keep playing the last clip while neutral control is available.
@@ -153,6 +161,10 @@ impl Player {
             connected: false,
             opener: false,
             leap: 0,
+            lifted: 0,
+            away: false,
+            head: None,
+            prey: false,
             chained_miss: false,
             string_hit: false,
             recovery: None,
@@ -188,6 +200,7 @@ impl Player {
             }
             Action::SideWalk(true) => 0x802d,
             Action::SideWalk(false) => 0x802f,
+            Action::Jump(HOP) => 0x8219,
             Action::Jump(_) => 0x813f,
             Action::CrouchWalk => 0x8034,
             Action::Roll(true) => 0x8165,
@@ -238,6 +251,13 @@ impl Player {
             }
             Action::Rise if self.auto_rise && self.frame < 10 => (0x8173, self.frame, true),
             Action::Run => (self.slot(book), self.frame % RUN_STEP, false),
+            Action::Grab(k) if let Some((slot, ticks)) = book.throws[k].lead => {
+                if self.frame < ticks {
+                    (slot, self.frame, false)
+                } else {
+                    (book.throws[k].grab, self.frame - ticks, false)
+                }
+            }
             _ => (self.slot(book), self.frame, matches!(self.action, Action::Ground(_))),
         }
     }
@@ -262,6 +282,7 @@ impl Player {
         // The hips leave the ground at different times in the common
         // jump, stagger, launcher and air-reaction clips.
         match self.action {
+            Action::Jump(HOP) => (9..=33).contains(&self.frame),
             Action::Jump(_) => (8..=36).contains(&self.frame),
             Action::Stun(slot, _, true) => match slot {
                 0x8049 | 0x8096 | 0x8097 => (8..=30).contains(&self.frame),
@@ -281,6 +302,7 @@ impl Player {
             self.auto_rise = false;
             self.recovery = None;
             self.stuck = None;
+            self.pending = None;
         }
     }
     fn begin(&mut self, to: u16, axis: Vec2, opener: bool) {
@@ -289,6 +311,7 @@ impl Player {
         self.aim = None;
         self.opener = opener;
         self.leap = 0;
+        self.lifted = 0;
         if opener {
             // Preserve the starting stance for one poll so a chord
             // arriving on adjacent ticks uses the same command table.
@@ -305,6 +328,9 @@ impl Player {
         self.pending = None;
     }
     pub fn facing(self, axis: Vec2) -> Vec2 {
+        if self.away && matches!(self.action, Action::Attack(_) | Action::Approach(_)) {
+            return -Self { away: false, ..self }.facing(axis);
+        }
         if matches!(self.action, Action::Attack(_))
             && let Some(aim) = self.aim
         {
@@ -372,12 +398,16 @@ impl Player {
             let stride = if jab && self.chained_miss { 0.21 } else { 1. };
             self.pos -= (self.locked * (f32::from(z) * stride) + self.locked.perp() * f32::from(x)) * 0.001;
         }
-        if self.leap != 0 && (8..=36).contains(&self.frame) {
-            self.pos += self.locked * (f32::from(self.leap) * 0.041);
+        if self.leap != 0 && (8..=36).contains(&(self.frame + self.lifted)) {
+            self.pos += self.locked * hop(self.leap);
         }
     }
     // In the stance that is on the floor.
     fn lying(&self, book: &Book) -> bool {
+        // The neck of a sitting body is about 60 cm above the floor.
+        if self.bent(book).is_some_and(|y| y < 450) {
+            return true;
+        }
         let stance = self.steps.stance(book).is_some_and(|s| s.lies);
         stance && matches!(self.action, Action::Idle | Action::Block(false) | Action::Step(_))
     }
@@ -403,6 +433,42 @@ impl Player {
             self.pos -= (self.locked * f32::from(z) + self.locked.perp() * f32::from(x)) * 0.001;
         }
     }
+    // An attack from the floor and the way its body faces.
+    fn wake_up(&self, book: &Book, opponent: &Book, pad: u16, axis: Vec2, dir: u16) -> Option<(Link, Vec2)> {
+        let prone = self.prone(opponent);
+        // On the back the feet point ahead, face down the head does.
+        let facing = self.head.map(|h| if prone { h } else { -h })?;
+        let tables = &book.floor[usize::from(prone)];
+        let behind = usize::from(facing.dot(axis) < 0.);
+        let find = |side: usize| moves::find(&tables[side], pad & 15, dir, 1);
+        let link = find(behind).or_else(|| find(0))?;
+        let away = book.strikes.get(&link.to)?.away;
+        // The body lies as it does, but the attack follows the opponent.
+        let line = if facing.dot(axis).abs() > 0.5 { axis * facing.dot(axis).signum() } else { facing };
+        Some((link, if away { -line } else { line }))
+    }
+    // The victory pose of one who still stands, once the last move is over.
+    // One who lies gets up for it.
+    fn celebrate(&mut self, source: &Book) {
+        match self.action {
+            Action::Ground(Landing::Throw(hand)) if usize::from(self.frame) < source.throws[hand].victim.len() => {}
+            Action::Ground(_) => self.rise_from_floor(source),
+            Action::Idle
+            | Action::Approach(_)
+            | Action::Step(_)
+            | Action::Dash(_)
+            | Action::Run
+            | Action::SideWalk(_)
+            | Action::CrouchWalk
+            | Action::Block(_) => {
+                self.locked = self.facing(self.locked);
+                self.steps = Default::default();
+                self.buffer = None;
+                self.set(Action::Win);
+            }
+            _ => {}
+        }
+    }
     fn rise_from_floor(&mut self, opponent: &Book) {
         self.set(if self.prone(opponent) { Action::ProneRise } else { Action::Rise });
     }
@@ -418,6 +484,14 @@ impl Player {
         true
     }
     fn advance(&mut self, book: &Book, opponent: &Book, pad: u16, press: u16, separation: Vec2, side: usize) {
+        self.act(book, opponent, pad, press, separation, side);
+        self.away = match self.action {
+            Action::Attack(id) => book.strikes.get(&id).is_some_and(|m| m.away),
+            Action::Approach(_) => self.steps.posture(book).is_some_and(|s| s.away),
+            _ => false,
+        };
+    }
+    fn act(&mut self, book: &Book, opponent: &Book, pad: u16, press: u16, separation: Vec2, side: usize) {
         let prior = self.action;
         if pad != 0 || self.buffer.is_some() || self.action != Action::Idle {
             self.recovery = None;
@@ -426,9 +500,14 @@ impl Player {
         let axis = separation.normalize_or(Vec2::X);
         self.decay();
         self.tap.1 = self.tap.1.saturating_sub(1);
+        if self.action == Action::Win {
+            self.frame = self.frame.saturating_add(1);
+            return;
+        }
         self.frame = self.frame.wrapping_add(1);
         let vertical = self.vertical_tap.take();
         let mut takeoff = 0;
+        let mut lifted = 0;
         let dir = moves::direction(pad, side);
         let guarding = pad & (TARGET | SHOULDERS[3]) != 0;
         if let Some(tap) = vertical
@@ -446,14 +525,43 @@ impl Player {
         match self.action {
             Action::Jump(travel) => {
                 // During takeoff a late face button can still select a jumping attack.
-                if self.frame < 46 && (self.frame > 8 || self.buffer.is_none()) {
+                // Let go early, and the jump to the front stays short.
+                if travel == 1
+                    && self.frame <= 8
+                    && self.buffer.is_none()
+                    && dir & 0x70 != 0
+                    && !book.jump[3].is_empty()
+                {
+                    self.set(Action::Jump(HOP));
+                    return;
+                }
+                if travel == HOP || self.frame > 8 {
+                    // The tick of the takeoff is the first of the clip.
+                    let tick = self.frame + 1;
+                    let links = &book.jump[(travel + 1) as usize];
+                    if self.pending.is_none()
+                        && let Some(l) = self.buffer.and_then(|b| b.follow(links, tick))
+                    {
+                        self.pending = Some(l);
+                        self.buffer = None;
+                    }
+                    if let Some(l) = self.pending.filter(|l| tick >= l.switch) {
+                        // The clip goes on with the leap.
+                        self.begin(l.to, axis, false);
+                        self.string_hit = false;
+                        return;
+                    }
+                }
+                let end = if travel == HOP { 35 } else { 46 };
+                if self.frame < end && (travel == HOP || self.frame > 8 || self.buffer.is_none()) {
                     if self.airborne(opponent) {
-                        self.pos += axis * (f32::from(travel) * 0.041);
+                        self.pos += axis * hop(travel);
                     }
                     return;
                 }
-                if self.frame <= 8 {
+                if self.frame <= 8 && travel != HOP {
                     takeoff = travel;
+                    lifted = self.frame - 1;
                 }
                 self.set(Action::Idle);
             }
@@ -489,8 +597,10 @@ impl Player {
                 let auto_rise = self.floor_wait == 1;
                 self.floor_wait = self.floor_wait.saturating_sub(1);
                 self.buffer = None;
-                if pad & 15 != 0 {
-                    self.set(Action::Roll((pad & 3 != 0) ^ (side != 0)));
+                if let Some((link, facing)) = self.wake_up(book, opponent, pad, axis, dir) {
+                    self.begin(link.to, facing, true);
+                } else if pad & 15 != 0 {
+                    self.set(Action::Roll((pad & 3 != 0 && pad & DOWN == 0) ^ (side != 0)));
                 } else if auto_rise || pad & (LEFT | RIGHT | UP | TARGET) != 0 {
                     self.rise_from_floor(opponent);
                     self.auto_rise = auto_rise && self.action == Action::Rise && pad == 0;
@@ -544,12 +654,24 @@ impl Player {
                 if self.frame == 1 && self.opener {
                     self.steps = moves::Footwork::default();
                 }
+                if let Some(l) = self.buffer.and_then(|b| b.follow(&m.grabs, self.frame.max(1)))
+                    && self.pending.is_none()
+                {
+                    // The switch can come later than the press.
+                    if self.frame < l.switch.min(m.end) {
+                        self.buffer = self.buffer.map(moves::Buffered::keep);
+                    } else {
+                        self.catch(usize::from(l.to), axis);
+                        return;
+                    }
+                }
                 if self.pending.is_none()
                     && let Some(l) = self.buffer.and_then(|b| b.follow(&m.links, self.frame))
                 {
                     self.pending = Some(l);
                     self.buffer = None;
                 }
+                self.pending = self.pending.or_else(|| moves::steer(m, self.frame, dir, side));
                 moves::hold(m, self.frame, dir, &mut self.pending);
                 let mut m = m;
                 let landing = m.on_contact.filter(|l| self.connected && (l.first..=l.last).contains(&(self.frame - 1)));
@@ -608,8 +730,18 @@ impl Player {
             }
             _ => {}
         }
+        if self.steps.posture(book).is_some() {
+            return self.pose(book, axis, dir, press, gap, side);
+        }
         let lying = self.lying(book);
+        let queued = self.buffer;
         if let Some(moves::Buffered { buttons, dir, .. }) = self.buffer.take() {
+            if self.action == Action::Run
+                && let Some(l) = moves::find(&book.run.links, buttons, dir, 1)
+            {
+                self.begin(l.to, axis, true);
+                return;
+            }
             if lying && self.steps.button(book, buttons, dir).is_none() {
                 // Other buttons get up.
                 self.steps = Default::default();
@@ -623,24 +755,41 @@ impl Player {
                 self.frame = 0;
                 return;
             }
-            if self.fighter == 18 && matches!(buttons, 4 | 8) && dir == 32 {
+            if let Action::Side(left) | Action::SideWalk(left) = self.action
+                && let Some(l) = moves::find(&book.sidestep[usize::from(left)], buttons, dir, self.frame)
+            {
+                if self.frame >= l.switch {
+                    self.begin(l.to, axis, true);
+                    return;
+                }
+                // Finish the first part of the step.
+                self.buffer = queued;
+            } else if self.fighter == 18 && matches!(buttons, 4 | 8) && dir == 32 {
                 self.set(Action::Side(buttons == 4));
                 return;
-            }
-            if let Some(l) = self.steps.button(book, buttons, dir).or_else(|| moves::opener(book, buttons, dir)) {
+            } else if let Some(l) = self.steps.button(book, buttons, dir).or_else(|| moves::opener(book, buttons, dir))
+            {
                 self.begin(l.to, axis, true);
                 // A directional jumping strike with no forward root motion
                 // keeps the travel of the jump it interrupted.
+                // Up with the button on the same tick has that travel too.
+                let takeoff = match dir {
+                    _ if takeoff != 0 => takeoff,
+                    128 => -1,
+                    512 => 1,
+                    _ => 0,
+                };
                 if takeoff != 0 && dir >= 128 {
                     let m = &book.strikes[&l.to];
                     if m.first >= 8 && m.travel.iter().take(usize::from(m.first) + 1).all(|v| v[1] == 0) {
                         self.leap = takeoff;
+                        self.lifted = lifted;
                     }
                 }
                 return;
             }
         }
-        self.steps.step(book, dir, press & (LEFT | RIGHT) != 0, gap);
+        self.steps.step(book, dir, press & (LEFT | RIGHT) != 0, gap, side);
         if lying {
             if dir >= 128 {
                 self.steps = Default::default();
@@ -649,7 +798,7 @@ impl Player {
             self.set(if walks { Action::Step(dir == 64) } else { Action::Idle });
             return;
         }
-        if !guarding && let Some((slot, frame, dz)) = self.steps.motion(book) {
+        if !guarding && let Some((slot, frame, [_, dz])) = self.steps.motion(book) {
             self.action = Action::Approach(slot);
             self.frame = frame;
             self.pos += axis * (f32::from(dz) * 0.001);
@@ -670,15 +819,32 @@ impl Player {
             self.pos += axis * if f { 0.083 } else { -0.069 };
             return;
         }
-        if self.runner
-            && matches!(self.action, Action::Dash(true) | Action::Run)
+        if matches!(self.action, Action::Dash(true) | Action::Run)
             && matches!(dir, 8 | 64 | 512)
             && !guarding
-            && gap > 1.
+            && (self.runner || self.action == Action::Run || gap > 2.)
         {
-            self.set(Action::Run);
-            self.pos += axis * RUN;
-            return;
+            // A long run ends in a stomp or a charge, a short one in a tackle.
+            let steps = if self.action == Action::Run { self.frame / RUN_STEP } else { 0 };
+            let run = &book.run;
+            if steps >= 2 && gap <= 1.8 && self.prey && run.stomp != 0 {
+                return self.begin(run.stomp, axis, true);
+            }
+            if steps >= 2 && gap <= 1.8 && !self.prey && run.ram != 0 {
+                return self.begin(run.ram, axis, true);
+            }
+            if steps == 1
+                && gap <= 1.1
+                && !self.prey
+                && let Some(hand) = run.tackle
+            {
+                return self.catch(usize::from(hand), axis);
+            }
+            if gap > 1. {
+                self.set(Action::Run);
+                self.pos += axis * RUN;
+                return;
+            }
         }
         // A second vertical press during a sidestep continues around
         // the opponent. Rotate the separation vector to keep the radius.
@@ -735,6 +901,12 @@ impl Player {
             if self.frame == 0 && press & DOWN != 0 {
                 self.vertical_tap = Some(dir);
             }
+        } else if dir == 32
+            && let Action::Step(f) = self.action
+            && self.frame < book.stride[usize::from(!f)]
+        {
+            // Even a short tap finishes the step.
+            self.pos += axis * pace(book, f, self.frame);
         } else if dir == 32 {
             self.set(Action::Idle);
             if matches!(prior, Action::Attack(_) | Action::Guard(..) | Action::Stun(_, _, false)) {
@@ -768,8 +940,55 @@ impl Player {
         } else {
             let f = dir == 64;
             self.set(Action::Step(f));
-            self.pos += axis * if f { 0.024 } else { -0.0134 };
+            self.pos += axis * pace(book, f, self.frame);
         }
+    }
+    // A stance of one's own, like the animals of Lei. It has its own
+    // commands, and stays until one of them leads out of it.
+    fn pose(&mut self, book: &Book, axis: Vec2, dir: u16, press: u16, gap: f32, side: usize) {
+        if let Some(moves::Buffered { buttons, dir, .. }) = self.buffer
+            && let Some(hand) = self.steps.hold(book, buttons, dir)
+        {
+            self.catch(hand, axis);
+            return;
+        }
+        if let Some(moves::Buffered { buttons, dir, .. }) = self.buffer
+            && let Some(l) = self.steps.button(book, buttons, dir)
+        {
+            self.begin(l.to, axis, true);
+            return;
+        }
+        if let Some(l) = self.steps.step(book, dir, press & (LEFT | RIGHT) != 0, gap, side) {
+            self.begin(l.to, axis, true);
+            return;
+        }
+        let Some((slot, frame, [x, z])) = self.steps.motion(book).filter(|_| self.steps.posture(book).is_some()) else {
+            self.set(Action::Idle);
+            return;
+        };
+        self.set(Action::Approach(slot));
+        self.frame = frame;
+        self.pos += (axis * f32::from(z) + axis.perp() * f32::from(x)) * 0.001;
+    }
+    // Reach for a throw out of a move or a stance.
+    fn catch(&mut self, hand: usize, axis: Vec2) {
+        self.steps = Default::default();
+        self.locked = axis;
+        self.action = Action::Grab(hand);
+        self.frame = 0;
+        self.buffer = None;
+        self.pending = None;
+    }
+    // The neck, in millimetres, while in such a stance.
+    fn bent(&self, book: &Book) -> Option<i16> {
+        let state = self.steps.posture(book).filter(|_| matches!(self.action, Action::Approach(_)))?;
+        state.body.get(usize::from(self.frame)).or_else(|| state.body.last()).map(|b| b[0][1])
+    }
+    // High attacks pass over whoever crouches.
+    fn low(&self, book: &Book) -> bool {
+        let neck = |bodies: &[crate::book::Body]| bodies.first().map_or(0, |b| b[0][1]);
+        let limit = || neck(&book.standing_body).midpoint(neck(&book.crouching_body));
+        self.action.low() || self.bent(book).is_some_and(|y| y < limit())
     }
     fn stagger(&mut self, axis: Vec2, r: Reaction, blocked: bool, low: bool) {
         let fall = r.knockdown && !blocked;
@@ -804,12 +1023,16 @@ impl Player {
     }
 }
 
+// The damage from which a hit shows the attacker's own effect.
+const STRONG: u8 = 21;
 #[derive(Clone, Copy)]
 pub struct Impact {
     pub drift: Vec2,
     pub point: Vec2,
     pub height: f32,
     pub blocked: bool,
+    // The fighter whose effect a strong hit shows.
+    pub by: Option<u8>,
     pub age: u8,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -818,6 +1041,61 @@ pub enum Phase {
     Ready(u16),
     Play,
     Result(u16),
+}
+
+// The last presses during a throw: the new buttons, all that are held, and the tick.
+#[derive(Clone, Copy, Default)]
+struct Keys([(u16, u16, u16); 8]);
+impl Keys {
+    fn press(&mut self, buttons: u16, held: u16, now: u16) {
+        if buttons == 0 {
+            return;
+        }
+        let (last, _, at) = self.0[7];
+        // The buttons of a chord can arrive on different ticks.
+        if last != 0 && now - at < 4 && last & buttons == 0 {
+            self.0[7] = (last | buttons, held, at);
+        } else {
+            self.0.rotate_left(1);
+            self.0[7] = (buttons, held, now);
+        }
+    }
+    // A chord also counts when a part of it was already down.
+    fn entered(&self, c: &crate::book::Chain, dir: u16) -> bool {
+        if c.directions != 0 && c.directions & dir == 0 {
+            return false;
+        }
+        let Some(from) = 8usize.checked_sub(c.keys.len()) else { return false };
+        let typed = &self.0[from..];
+        typed.iter().zip(&c.keys).all(|(t, k)| t.0 == *k || t.1 == *k)
+            && (c.keys.len() < 2 || typed[c.keys.len() - 1].2 - typed[0].2 <= c.ticks)
+    }
+}
+// The travel of the short hop to the front.
+const HOP: i8 = 2;
+// Metres of a tick of a jump to the front or the back.
+fn hop(way: i8) -> f32 {
+    match way {
+        0 => 0.,
+        HOP => 0.0274,
+        1.. => 0.041,
+        _ => -0.031,
+    }
+}
+// Metres of a tick of walking.
+fn pace(book: &Book, forward: bool, tick: u16) -> f32 {
+    let [first, rest] = &book.pace[usize::from(!forward)];
+    let tick = usize::from(tick);
+    let again = tick.checked_sub(first.len()).and_then(|t| rest.get(t % rest.len().max(1)));
+    match first.get(tick).or(again) {
+        Some(&mm) => f32::from(mm) * 0.001,
+        None if forward => 0.024,
+        None => -0.0134,
+    }
+}
+// Paired bodies in the plane, seen from the victim.
+fn separation([[ax, az], [bx, bz]]: [[i16; 2]; 2]) -> Vec2 {
+    Vec2::new(f32::from(az) - f32::from(bz), f32::from(ax) - f32::from(bx)).normalize_or(Vec2::X)
 }
 
 #[derive(Clone, Copy)]
@@ -829,7 +1107,16 @@ pub struct Pair {
     turn: f32,
     swap: bool,
     origin: Vec2,
-    frame: u16,
+    pub frame: u16,
+    clock: u16,
+    // Those of the attacker and of the victim.
+    keys: [Keys; 2],
+    held: [u16; 2],
+    // The next throw and the tick it begins.
+    go: Option<(u16, u16)>,
+    escaping: bool,
+    // The side the victim covers under a mount.
+    guard: u8,
 }
 // Advance tracking on simulation ticks. Replays and skipped draws must
 // see the same pan and zoom as the live fight.
@@ -859,7 +1146,7 @@ pub(crate) struct Posed<'a> {
 
 #[derive(Clone)]
 pub struct Fight {
-    jump_heights: std::sync::OnceLock<Vec<f32>>,
+    jump_heights: [std::sync::OnceLock<Vec<f32>>; 2],
     tracking: Option<Tracking>,
     pub ranked: Option<Box<ranked::Ranked>>,
     pub menu: ranked::Menu,
@@ -885,12 +1172,18 @@ pub struct Fight {
     // Last hit into a wall and a bit for each broken prop of the arena.
     pub thud: Option<walls::Thud>,
     pub broken: u32,
+    // The same for those that took the first of two hits.
+    pub cracked: u32,
     // Practice labels remain at the contact point after the spark fades.
     pub marks: [Option<(Impact, u8)>; 4],
     pub round: u16,
     pub ticks: u32,
     previous: [u16; 2],
+    // Ticks until the opponent of a lesson leaves the ground.
+    pub(crate) launched: u16,
     demo_attack: Option<(u32, u16)>,
+    // The command on show.
+    lesson: Option<usize>,
     freeze: u8,
     quiet: u16,
     seed: u32,
@@ -1022,11 +1315,14 @@ impl Fight {
             time: CLOCK,
             paused: false,
             previous: [0; 2],
+            launched: 0,
             demo_attack: None,
+            lesson: None,
             freeze: 0,
             impact: None,
             thud: None,
             broken: 0,
+            cracked: 0,
             marks: [None; 4],
             round: 1,
             ticks: 0,
@@ -1133,11 +1429,11 @@ impl Fight {
 
     // Sample the same common motion as the skeleton. Only the heights
     // are needed by the simulation, including on ticks with no draw.
-    fn jump_height(&self, frame: u16) -> Option<f32> {
-        self.jump_heights
+    fn jump_height(&self, short: bool, frame: u16) -> Option<f32> {
+        self.jump_heights[usize::from(short)]
             .get_or_init(|| {
                 let Ok(bank) = ok_tekken5_converter::motion::Bank::parse(&self.data.common) else { return vec![] };
-                let Some(&offset) = bank.offsets.get(0x13f) else { return vec![] };
+                let Some(&offset) = bank.offsets.get(if short { 0x219 } else { 0x13f }) else { return vec![] };
                 bank.decode(offset).unwrap_or_default().iter().map(|pose| pose[0][1] + pose[1][1]).collect()
             })
             .get(usize::from(frame))
@@ -1202,8 +1498,8 @@ impl Fight {
         let heights = [0, 1].map(|i| {
             let p = &self.players[i];
             let frame = usize::from(p.frame.saturating_sub(1));
-            if let Action::Jump(_) = p.action {
-                return self.jump_height(p.frame).unwrap_or(1040.) * 0.001;
+            if let Action::Jump(way) = p.action {
+                return self.jump_height(way == HOP, p.frame).unwrap_or(1040.) * 0.001;
             }
             let y = match p.action {
                 Action::Block(true) | Action::CrouchWalk | Action::Side(_) => Some(965),
@@ -1316,7 +1612,22 @@ impl Fight {
     pub fn finished(&self) -> bool {
         self.wins.contains(&self.goal)
     }
+    // The CPU goes on with a throw, or gets out of one, more often the harder it is.
+    fn throw_pad(&self, pair: Pair, i: usize) -> Option<u16> {
+        let t = &self.book(pair.attacker).throws[pair.hand];
+        let attacks = i == pair.attacker;
+        let chains = if attacks { &t.next } else { &t.escapes };
+        let r = (self.seed >> 16) as usize + pair.hand * 37 + i * 11;
+        let skill = 20 + usize::from(self.difficulty) * 20;
+        let picked = chains.get(r % chains.len().max(1)).filter(|_| r % 100 < skill);
+        let Some(chain) = picked else { return (!chains.is_empty()).then_some(0) };
+        let n = pair.frame.checked_sub(chain.first.max(4))?;
+        Some(if n % 6 < 2 { chain.keys.get(usize::from(n / 6)).copied().unwrap_or(0) } else { 0 })
+    }
     fn ai(&mut self, i: usize) -> u16 {
+        if let Some(pad) = self.pair.and_then(|pair| self.throw_pad(pair, i)) {
+            return pad;
+        }
         if self.think[i] > 0 {
             self.think[i] -= 1;
             return self.cpu[i];
@@ -1341,6 +1652,21 @@ impl Fight {
                 }
             } else {
                 0
+            }
+        } else if let Some(state) = a.steps.posture(self.book(i)) {
+            // Strike out of the stance, or leave it.
+            let leave = a.steps.leave(self.book(i)).unwrap_or(4);
+            let pad = |mask: u16| {
+                (if mask & 0x92 != 0 && mask & 0x24 == 0 { back } else { 0 })
+                    | (if mask & 0x248 != 0 && mask & 0x24 == 0 { approach } else { 0 })
+                    | (if mask & 14 != 0 && mask & 0x20 == 0 { DOWN } else { 0 })
+                    | (if mask & 0x380 != 0 && mask & 0x20 == 0 { UP } else { 0 })
+            };
+            match state.attacks.get(self.seed as usize % state.attacks.len().max(1)) {
+                Some(l) if gap < 2. && r < 60 && self.previous[i] & 15 == 0 => {
+                    l.buttons | if l.directions == 0 { 0 } else { pad(l.directions) }
+                }
+                _ => pad(leave),
             }
         } else if gap > 1.68 {
             approach
@@ -1405,6 +1731,7 @@ impl Fight {
                 Action::Guard(..) | Action::Stun(..) => pose(&book.standing_body)?,
                 Action::Block(true) | Action::CrouchWalk => pose(&book.crouching_body)?,
                 Action::Idle | Action::Block(false) | Action::Step(_) => pose(p.steps.body(book))?,
+                Action::Approach(_) if p.steps.posture(book).is_some() => pose(p.steps.body(book))?,
                 _ => return None,
             };
             let face = p.facing(dir);
@@ -1445,8 +1772,8 @@ impl Fight {
             }
         }
         let push = match (a.action, b.action) {
-            (Action::Attack(_), Action::Idle) if a.locked.dot(axis) > 0. => a.locked,
-            (Action::Idle, Action::Attack(_)) if b.locked.dot(-axis) > 0. => -b.locked,
+            (Action::Attack(_) | Action::Grab(_), Action::Idle) if a.locked.dot(axis) > 0. => a.locked,
+            (Action::Idle, Action::Attack(_) | Action::Grab(_)) if b.locked.dot(-axis) > 0. => -b.locked,
             _ => axis,
         };
         push * overlap.min(260.) * 0.0005
@@ -1466,6 +1793,13 @@ impl Fight {
                 break;
             }
             let axis = delta.normalize_or(fallback);
+            // A rushing grab drives a standing opponent back instead of
+            // sliding around the body.
+            let axis = match (a.action, b.action) {
+                (Action::Grab(_), Action::Idle) if a.locked.dot(axis) > 0.5 => a.locked,
+                (Action::Idle, Action::Grab(_)) if b.locked.dot(-axis) > 0.5 => -b.locked,
+                _ => axis,
+            };
             let half = axis * (correction * 0.5);
             let left = limit(a.pos - half);
             let right = limit(b.pos + half);
@@ -1517,6 +1851,9 @@ impl Fight {
         let opponent = &self.data.fighters[self.players[i].by];
         let side = self.side(i);
         let roll = self.quick_roll(i, pad);
+        let down = matches!(self.players[i].action, Action::Ground(_)) && pad & 15 != 0;
+        self.players[i].head = if down { self.head(i) } else { None };
+        self.players[i].prey = matches!(prior[1 - i].action, Action::Ground(_));
         let dummy_rolls = self.mode == Mode::Practice && i == 1 && matches!(self.training.dummy, 6 | 7);
         let neutral_dummy = self.mode == Mode::Practice
             && i == 1
@@ -1628,6 +1965,7 @@ impl Fight {
             return Event::None;
         }
         let delta = b.pos - a.pos;
+        let delta = if matches!(b.action, Action::Ground(_)) { self.floor_gap(j, delta) } else { delta };
         let Some(height) = connects(&a, m, delta, air)
             .or_else(|| reaches_elbow(self.book(j), &a, &b, m))
             .or_else(|| reaches_reaction(&self.data, &a, &b, m))
@@ -1638,18 +1976,22 @@ impl Fight {
         let grounded = lying || matches!(b.action, Action::Ground(_));
         // A prone target has no standing hurt volume. Use the sampled
         // hand or foot height to reject attacks that pass overhead.
-        if grounded && (height > 0.53 || matches!(m.level, 4 | 5)) {
+        // The joint of a stamping foot or a falling fist is higher.
+        let limit =
+            if m.level == 1 && m.grounded[usize::from(b.prone(self.source(j)))].motion != 0 { 0.8 } else { 0.53 };
+        let floor = m.grounded[usize::from(b.prone(self.source(j)))].motion != 0;
+        if grounded && (height > limit || m.level == 5 || m.level == 4 && !floor) {
             return Event::None;
         }
         let low = m.level == 1;
-        if (m.level == 5 || m.level == 4 && m.damage > 10) && b.action.low() {
+        if (m.level == 5 || m.level == 4 && m.damage > 10) && b.low(self.book(j)) {
             return Event::None;
         }
         if let Action::Attack(defense) = b.action
             && let Some(p) = self.book(j).strikes[&defense]
                 .parries
                 .iter()
-                .find(|p| p.level == m.level && (p.first..=p.last).contains(&b.frame) && m.limbs.contains(&p.limb))
+                .find(|p| p.stops(m.level) && (p.first..=p.last).contains(&b.frame) && m.limbs.contains(&p.limb))
         {
             let to = p.to;
             self.players[j].begin(to, -a.locked, false);
@@ -1684,7 +2026,7 @@ impl Fight {
         let clean =
             m.clean.filter(|c| !grounded && !blocked && !air && delta.length() <= f32::from(c.distance) * 0.001);
         let air_hits = if air && matches!(b.action, Action::Stun(..)) { b.air_hits } else { 0 };
-        let crouching = b.action.low();
+        let crouching = b.low(self.book(j));
         let mut r = if grounded {
             m.grounded[usize::from(b.prone(self.source(j)))]
         } else if air {
@@ -1726,7 +2068,9 @@ impl Fight {
         // travels along the impact line after the limb pulls back.
         let drift = if blocked { Vec2::ZERO } else { impulse * (0.011 + 0.0012 * f32::from(m.damage.min(32))) };
         let contact_pose = b.motion(self.book(j));
-        let impact = Impact { drift, point: b.pos - a.locked * 0.22, height, blocked, age: 0 };
+        let strong = !blocked && m.damage >= STRONG;
+        let by = u8::try_from(a.fighter).ok().filter(|_| strong);
+        let impact = Impact { drift, point: b.pos - a.locked * 0.22, height, blocked, by, age: 0 };
         self.impact = Some(impact);
         let target = &mut self.players[j];
         if grounded && r.motion == 0 {
@@ -1802,30 +2146,83 @@ impl Fight {
     fn catch(&mut self, press: [u16; 2]) -> bool {
         (0..2).any(|i| self.grab(i, press[1 - i]))
     }
-    fn grab(&mut self, i: usize, press: u16) -> bool {
-        let j = 1 - i;
-        let a = self.players[i];
-        let b = self.players[j];
-        let Action::Grab(hand) = a.action else { return false };
-        let t = &self.book(i).throws[hand];
-        let delta = b.pos - a.pos;
-        if !(t.first..=t.last).contains(&a.frame)
-            || delta.length() > f32::from(t.range) * 0.001
-            || delta.dot(a.locked) <= 0.
-            || delta.perp_dot(a.locked).abs() > 0.45
-            || b.airborne(self.source(j))
-            || b.action.low()
-            || b.lying(self.book(j))
+    // What a thrower at that offset finds: see `Throw::target`.
+    fn posture_of(&self, j: usize, from: Vec2) -> Option<u8> {
+        use crate::book::{CROUCHING, FALLING, FLOOR, STANDING};
+        let (b, book) = (&self.players[j], self.book(j));
+        if b.airborne(self.source(j)) {
+            return Some(FALLING);
+        }
+        if matches!(b.action, Action::Ground(_)) {
+            let (head, prone) = (self.head(j)?, b.prone(self.source(j)));
+            let from = from.normalize_or(head);
+            let along = from.dot(head);
+            let side = if along.abs() > 0.7 {
+                u8::from((along > 0.) != prone)
+            } else {
+                // The left hand of whoever lies on the back is on the
+                // other side than with the face down.
+                2 + u8::from((head.perp_dot(from) > 0.) == prone)
+            };
+            return Some(FLOOR.start() + if prone { 4 } else { 0 } + side);
+        }
+        let away = b.lying(book)
             || matches!(
                 b.action,
                 Action::Roll(_)
                     | Action::Rise
                     | Action::ProneRise
-                    | Action::Ground(_)
+                    | Action::Down
                     | Action::Stun(..)
                     | Action::Guard(..)
                     | Action::Side(_)
-            )
+            );
+        (!away).then_some(if b.low(book) { CROUCHING } else { STANDING })
+    }
+    // The way from the hips to the neck of a body on the floor.
+    fn head(&self, j: usize) -> Option<Vec2> {
+        use ok_tekken5_converter::motion;
+        let b = &self.players[j];
+        let source = &self.data.fighters[b.by];
+        let shared;
+        let frame = match b.action {
+            Action::Ground(Landing::Hit(slot)) if slot & 0x8000 != 0 => {
+                let bank = motion::Bank::parse(&self.data.common).ok()?;
+                shared = bank.decode(*bank.offsets.get(usize::from(slot & 0x7fff))?).ok()?;
+                shared.last()?
+            }
+            Action::Ground(Landing::Hit(slot)) => source.reactions.get(&slot)?.frames.last()?,
+            Action::Ground(Landing::Throw(hand)) => source.throws.get(hand)?.victim.last()?,
+            _ => return None,
+        };
+        let raw = neck(&self.data.fighters[b.fighter].skeleton, frame)?;
+        (b.locked * raw.y - b.locked.perp() * raw.x).try_normalize()
+    }
+    // The gap to a body on the floor ends at its nearest part, not at the
+    // hips. The neck is half a metre from them and the feet are further.
+    fn floor_gap(&self, j: usize, delta: Vec2) -> Vec2 {
+        let (Some(head), Some(way)) = (self.head(j), delta.try_normalize()) else { return delta };
+        let along = -way.dot(head);
+        let extent = if along > 0. { 0.5 * along } else { -0.75 * along };
+        way * (delta.length() - extent).max(delta.length().min(0.4))
+    }
+    fn grab(&mut self, i: usize, press: u16) -> bool {
+        let j = 1 - i;
+        let a = self.players[i];
+        let b = self.players[j];
+        let Action::Grab(hand) = a.action else { return false };
+        let delta = b.pos - a.pos;
+        let Some(target) = self.posture_of(j, -delta) else { return false };
+        // The same grab has other pairs for whoever crouches, lies or falls.
+        let throws = &self.book(i).throws;
+        let fits = |&hand: &usize| throws.get(hand).is_some_and(|t| t.target == target);
+        let others = throws[hand].others.iter().map(|&hand| usize::from(hand));
+        let Some(hand) = std::iter::once(hand).chain(others).find(fits) else { return false };
+        let t = &throws[hand];
+        if !(t.first..=t.last).contains(&a.frame)
+            || delta.length() > f32::from(t.range) * 0.001
+            || delta.dot(a.locked) <= 0.
+            || delta.perp_dot(a.locked).abs() > 0.45
         {
             return false;
         }
@@ -1839,7 +2236,12 @@ impl Fight {
         } else {
             2
         };
-        let hand = if dot < 0.7 { self.book(i).positional[slot].unwrap_or(hand) } else { hand };
+        let hand = if target == crate::book::STANDING && dot < 0.7 {
+            let own = self.book(i).throws[hand].around[slot].map(usize::from);
+            own.or(self.book(i).positional[slot]).unwrap_or(hand)
+        } else {
+            hand
+        };
         let t = &self.book(i).throws[hand];
         if matches!(b.action, Action::Grab(_)) || press & 3 == t.escape {
             self.break_grip();
@@ -1848,23 +2250,13 @@ impl Fight {
         // Side and rear clips have different local forward axes. Align
         // the initial separation to the actual grip, then follow the
         // landing without spinning the camera through a half turn.
-        let separation = |[[ax, az], [bx, bz]]: [[i16; 2]; 2]| {
-            Vec2::new(f32::from(az) - f32::from(bz), f32::from(ax) - f32::from(bx)).normalize_or(Vec2::X)
-        };
         let Some(&first) = t.path.first() else {
             return false;
         };
         let initial = separation(first);
         let axis = delta.normalize_or(a.locked).rotate(Vec2::new(initial.x, -initial.y));
-        let final_axis = axis.rotate(separation(*t.path.last().unwrap_or(&first)));
-        let camera = self.screen_axis();
-        let end = if self.side(i) == 0 { final_axis } else { -final_axis };
-        // Double Face Kick crosses the screen in a live fight.
-        // The command-list demonstration uses the near side instead.
-        let swap = (t.camera == Some(207) && self.saved.is_none()) || camera.dot(end) < -0.25;
-        let turn = camera.angle_to(if swap { -end } else { end });
+        let pair = Pair { origin: b.pos, ..self.pair_up(i, hand, axis) };
         self.settle = None;
-        let pair = Pair { attacker: i, hand, axis, camera, turn, swap, origin: b.pos, frame: 0 };
         for p in &mut self.players {
             p.buffer = None;
             p.pending = None;
@@ -1879,13 +2271,67 @@ impl Fight {
             // The catch is labelled high before the throw deals damage.
             self.marks.fill(None);
             self.marks[3] = Some((
-                Impact { drift: Vec2::ZERO, point: b.pos - a.locked * 0.22, height: 1.51, blocked: false, age: 0 },
+                Impact {
+                    drift: Vec2::ZERO,
+                    point: b.pos - a.locked * 0.22,
+                    height: 1.51,
+                    blocked: false,
+                    by: None,
+                    age: 0,
+                },
                 5,
             ));
         }
         self.quiet = 0;
         self.pair = Some(pair);
         true
+    }
+    // The camera of a throw comes around to the line on which it ends.
+    fn pair_up(&self, i: usize, hand: usize, axis: Vec2) -> Pair {
+        let t = &self.book(i).throws[hand];
+        let final_axis = axis.rotate(t.path.last().map_or(Vec2::X, |&p| separation(p)));
+        let camera = self.screen_axis();
+        let end = if self.side(i) == 0 { final_axis } else { -final_axis };
+        // Double Face Kick crosses the screen in a live fight.
+        // The command-list demonstration uses the near side instead.
+        let swap = (t.camera == Some(207) && self.saved.is_none()) || camera.dot(end) < -0.25;
+        let turn = camera.angle_to(if swap { -end } else { end });
+        Pair {
+            attacker: i,
+            hand,
+            axis,
+            camera,
+            turn,
+            swap,
+            origin: Vec2::ZERO,
+            frame: 0,
+            clock: 0,
+            keys: [Keys::default(); 2],
+            held: [15; 2],
+            go: None,
+            escaping: false,
+            guard: if self.mode == Mode::Practice { crate::book::HELPLESS } else { 0 },
+        }
+    }
+    // A throw goes on with another one. The one who is held stays where the
+    // last pose left the body.
+    fn follow_throw(&self, pair: Pair, to: usize) -> Option<Pair> {
+        let i = pair.attacker;
+        let book = self.book(i);
+        let (old, new) = (&book.throws[pair.hand], book.throws.get(to)?);
+        let pose = old.victim.get(usize::from(pair.frame)).or_else(|| old.victim.last())?;
+        let mut axis = pair.axis;
+        // A tackle from the side continues along the body on the floor.
+        let [before, after] = [pose, new.victim.first()?].map(|f| {
+            let n = neck(&book.skeleton, f).unwrap_or_default();
+            Vec2::new(n.y, -n.x)
+        });
+        if before.length() > 250. && after.length() > 250. {
+            axis = Vec2::from_angle(after.angle_to(before)).rotate(axis);
+        }
+        let [_, [x, z]] = *new.path.first()?;
+        let origin = self.players[1 - i].pos + (axis * f32::from(z) + axis.perp() * f32::from(x)) * 0.001;
+        Some(Pair { origin, guard: pair.guard, held: pair.held, ..self.pair_up(i, to, axis) })
     }
     fn break_grip(&mut self) {
         let axis = self.axis();
@@ -1940,14 +2386,58 @@ impl Fight {
             p.frame = pair.frame.saturating_sub(1);
         }
     }
-    fn throw_frame(&mut self, pair: Pair, press: u16) -> Event {
+    // The pads of the attacker and of the victim.
+    fn throw_frame(&mut self, mut pair: Pair, pads: [u16; 2]) -> Event {
         let i = pair.attacker;
         let j = 1 - i;
         let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
-        if pair.frame < 10 && press & 3 == t.escape {
+        let new: [u16; 2] = std::array::from_fn(|k| pads[k] & !pair.held[k] & 15);
+        pair.held = pads;
+        if pair.frame < 10 && new[1] & 3 == t.escape {
             self.break_grip();
             return Event::Guard;
         }
+        pair.clock = pair.clock.saturating_add(1);
+        for (k, keys) in pair.keys.iter_mut().enumerate() {
+            keys.press(new[k], pads[k] & 15, pair.clock);
+        }
+        match new[1] & 3 {
+            1 => pair.guard = 1,
+            2 => pair.guard = 2,
+            3 => pair.guard = 0,
+            _ => {}
+        }
+        if !pair.escaping {
+            let input = |chains: &[crate::book::Chain], who: usize, player: usize| {
+                let dir = moves::direction(pads[who], self.side(player));
+                let now = pair.frame.max(1);
+                chains
+                    .iter()
+                    .find(|c| (c.first..=c.last).contains(&now) && pair.keys[who].entered(c, dir))
+                    .map(|c| (c.to, c.switch))
+            };
+            if let Some(go) = input(&t.escapes, 1, j) {
+                (pair.go, pair.escaping) = (Some(go), true);
+            } else if let Some(go) = input(&t.next, 0, i) {
+                pair.go = Some(go);
+            }
+        }
+        let end = t.path.len() as u16;
+        // A blow on the tick of the switch still counts.
+        let due = |at: u16| if at == 0 { end } else { (at + 1).min(end) };
+        let to = pair.go.filter(|&(_, at)| pair.frame >= due(at)).map(|(to, _)| to).or_else(|| {
+            let now = || t.then.iter().filter(|n| due(n.at) == pair.frame);
+            let side = if now().any(|n| n.guard == Some(pair.guard)) || pair.guard != crate::book::HELPLESS {
+                pair.guard
+            } else {
+                0
+            };
+            now().find(|n| n.guard.is_none_or(|g| g == side)).map(|n| n.to)
+        });
+        if let Some(next) = to.and_then(|to| self.follow_throw(pair, usize::from(to))) {
+            pair = next;
+        }
+        let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
         let Some(&path) = t.path.get(usize::from(pair.frame)) else {
             self.release_pair(pair);
             self.think = [0; 2];
@@ -1980,12 +2470,14 @@ impl Fight {
             let target = &mut self.players[j];
             self.totals[j] = self.totals[j].saturating_add(u32::from(damage));
             target.take_damage(damage, self.mode == Mode::Practice);
-            let hips = t.victim.get(usize::from(pair.frame)).map_or(0.82, |f| (f[0][1] + f[1][1]) * 0.001);
+            let hips =
+                t.victim.get(usize::from(pair.frame)).or(t.victim.last()).map_or(0.82, |f| (f[0][1] + f[1][1]) * 0.001);
             self.impact = Some(Impact {
                 drift: Vec2::ZERO,
                 point: target.pos,
                 height: hips.clamp(0.2, 1.7),
                 blocked: false,
+                by: None,
                 age: 0,
             });
             self.quiet = 0;
@@ -2007,6 +2499,7 @@ impl Fight {
         next.wins = self.wins;
         // Broken scenery stays that way for the rest of the match.
         next.broken = self.broken;
+        next.cracked = self.cracked;
         next.round = self.round.saturating_add(1);
         next.seed = self.seed;
         *self = next;
@@ -2040,7 +2533,11 @@ impl Fight {
             && !key(Key::Back)
         {
             self.ticks = self.ticks.wrapping_add(1);
-            let skip = input.keys.iter().any(|(_, k)| matches!(k, Key::Start | Key::Button(_)));
+            // A match over a network has the pads alone.
+            let pads = [input.pads[0], input.pads[1]];
+            let pressed = pads.iter().zip(self.previous).any(|(pad, old)| pad & !old & 15 != 0);
+            self.previous = pads;
+            let skip = pressed || input.keys.iter().any(|(_, k)| matches!(k, Key::Start | Key::Button(_)));
             let first = self.intro_span(0);
             let total = first + self.intro_span(1);
             let next = if !skip {
@@ -2213,7 +2710,7 @@ impl Fight {
             return Event::None;
         }
         let event = if let Some(pair) = self.pair {
-            self.throw_frame(pair, press[1 - pair.attacker])
+            self.throw_frame(pair, [pads[pair.attacker], pads[1 - pair.attacker]])
         } else {
             let prior = self.players;
             self.uncross(&prior);
@@ -2232,7 +2729,7 @@ impl Fight {
                 && self.catch(press)
                 && let Some(pair) = self.pair
             {
-                self.throw_frame(pair, 0)
+                self.throw_frame(pair, [0; 2])
             } else {
                 event
             }
@@ -2310,9 +2807,10 @@ fn connects(a: &Player, m: &Strike, delta: Vec2, air: bool) -> Option<f32> {
     } else if matches!(m.limbs[0], 16 | 20) {
         // The ankle joint sits behind the foot's contact sphere.
         0.144
-    } else if m.level == 2 && matches!(m.limbs[0], 8 | 12) {
-        // The measured joint is at the wrist. Account for the fist.
-        0.115
+    } else if matches!(m.level, 2 | 5) && matches!(m.limbs[0], 8 | 12) {
+        // The measured joint is at the wrist. Account for the fist. In the
+        // original, Jin's second punch misses from the opening distance.
+        if m.level == 5 { 0.1 } else { 0.115 }
     } else {
         0.
     };
@@ -2372,6 +2870,19 @@ fn reaches_elbow(book: &Book, a: &Player, b: &Player, m: &Strike) -> Option<f32>
 // A stagger can take the torso outside the standing capsule while a shoulder,
 // head or leg still crosses the strike. Only decode a receiving pose for
 // otherwise missed follow-ups. Use the defender's rig for both motion banks.
+// The neck from the hips in the space of a clip, sideways and forward.
+pub(crate) fn neck(skeleton: &[u8], frame: &ok_tekken5_converter::motion::Frame) -> Option<Vec2> {
+    use ok_tekken5_converter::{motion, skeleton as rig};
+    let mut bones = rig::parse(skeleton).ok()?;
+    let (_, turns) = motion::pose(frame, rig::scale(skeleton).ok()?);
+    bones.first_mut()?.t = [0.; 3];
+    for (joint, turn) in turns {
+        bones.get_mut(joint)?.turn = Some(turn);
+    }
+    let world = rig::world(&bones);
+    let p = world.get(5)?;
+    Some(Vec2::new(p[12], p[14]))
+}
 fn reaches_reaction(data: &Combat, a: &Player, b: &Player, m: &Strike) -> Option<f32> {
     use glam::Vec3;
     use ok_tekken5_converter::{motion, skeleton};

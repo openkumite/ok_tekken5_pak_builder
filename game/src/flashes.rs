@@ -1,0 +1,577 @@
+//! The effects of blows: every fighter has their own on a strong hit, and
+//! moves show more at the hands, the feet and the body. The records come from
+//! the disc and keep its units; the rules of the particles are those of the
+//! original program. Only pictures live here: the fight knows nothing of them,
+//! so that games over a network and replays need no more than their ticks.
+use super::*;
+use crate::ALEX;
+use crate::book::{Flash, Flashes as Effects, GROUND, Halo, Layer, Show};
+use crate::fight::Impact;
+use std::collections::BTreeMap;
+
+const SHEET: u32 = IMPACT + 1024;
+// Layers of a fighter, and the place of the shared ones after all of them.
+const OWN: u32 = 16;
+const SHARED: u32 = SHEET + 64 * OWN;
+// What a strong hit adds to the spray of every hit.
+const STRONG: [u8; 3] = [2, 60, 61];
+const SEATS: usize = 6;
+// Half the side of a sprite of size one, in metres, and of the units of the
+// places.
+const HALF: f32 = 0.032;
+const MM: f32 = 0.001;
+
+/// What a fighter does at the moment, and the effects that belong to it.
+#[derive(Clone, Copy)]
+pub(super) struct Doing<'a> {
+    pub key: (u8, u32),
+    pub frame: u16,
+    pub list: &'a [Flash],
+    /// The fighter and the other one.
+    pub who: [usize; 2],
+}
+impl<'a> Doing<'a> {
+    /// `source` is the book of the one whose blow this fighter takes.
+    pub fn of(
+        p: &crate::fight::Player,
+        book: &'a crate::book::Book,
+        source: &'a crate::book::Book,
+        who: [usize; 2],
+    ) -> Option<Self> {
+        let (motion, frame, receiving) = p.motion(book);
+        if let Action::Attack(id) = p.action {
+            let list = &book.strikes.get(&id)?.flashes;
+            return Some(Self { key: (0, u32::from(id)), frame: p.frame, list, who });
+        }
+        let list = &source.reactions.get(&motion).filter(|_| receiving)?.flashes;
+        Some(Self { key: (1, u32::from(motion)), frame: frame + 1, list, who })
+    }
+    /// In a throw. `side` 0 is the one who throws.
+    pub fn held(throw: &'a crate::book::Throw, hand: usize, frame: u16, side: usize, who: [usize; 2]) -> Self {
+        Self { key: (2, hand as u32), frame, list: &throw.flashes[side], who }
+    }
+}
+
+/// A layer of an effect in the air.
+#[derive(Clone, Copy)]
+struct Live {
+    // The owner of a layer of one's own, the effect and which of its layers.
+    from: (Option<u8>, u8, usize),
+    tick: u32,
+    at: Vec3,
+    toward: Vec2,
+    seed: u32,
+}
+
+#[derive(Default)]
+pub(super) struct Flashes {
+    live: Vec<Live>,
+    seen: [Option<((u8, u32), i32)>; SEATS],
+    hit: Option<(u8, Vec2)>,
+    // Whether it was Alex who struck last, and not Roger Jr.
+    alex: bool,
+    // The lights of this picture: which of them and where.
+    halos: Vec<(usize, Vec3)>,
+    tick: u32,
+    origin: Vec2,
+    count: u32,
+    pub ground: cracks::Ground,
+    // The sheets the renderer holds, and the meshes of the last picture.
+    sheets: std::collections::BTreeSet<u32>,
+    meshes: Vec<u32>,
+}
+
+fn set(all: &Effects, who: usize) -> Option<&BTreeMap<u8, Vec<Layer>>> {
+    if who == ALEX { Some(&all.alex) } else { all.own.get(who) }
+}
+fn layers(all: &Effects, from: (Option<u8>, u8)) -> &[Layer] {
+    match from.0 {
+        Some(who) => set(all, who.into()).and_then(|own| own.get(&from.1)).map_or(&[], Vec::as_slice),
+        None => all.shared.get(&from.1).map_or(&[], std::slice::from_ref),
+    }
+}
+
+// The number of a sheet, which is in its name. Effects can share a layer.
+fn sheet(from: (Option<u8>, u8, usize), layer: &Layer) -> u32 {
+    from.0.map_or(SHARED + u32::from(from.1), |who| plate(who, layer))
+}
+fn plate(who: u8, layer: &Layer) -> u32 {
+    let k = layer.file.trim_end_matches(".png").rsplit('_').next().and_then(|k| k.parse::<u32>().ok());
+    SHEET + u32::from(who) * OWN + k.unwrap_or(0).min(OWN - 1)
+}
+
+impl Flashes {
+    /// Before the fighters of a picture. `origin` moves with the arena.
+    pub fn begin(&mut self, data: &Catalog, fighters: &[usize], arena: usize, ticks: u32, origin: Vec2) -> Result<()> {
+        // The stages of Tekken Force are not in the list, and do not crack.
+        self.ground.begin(data.stages.get(arena).map_or("", |s| &s.file), ticks)?;
+        // A replay or another round begins with nothing in the air.
+        let passed = ticks.wrapping_sub(self.tick);
+        if passed > 60 {
+            self.live.clear();
+            self.seen = Default::default();
+            self.hit = None;
+        } else if passed < 8 && origin.distance(self.origin) > 3. {
+            // The endless arenas move the fighters back to the middle.
+            let by = origin - self.origin;
+            for f in &mut self.live {
+                f.at += Vec3::new(by.x, 0., by.y);
+            }
+            self.ground.shift(by);
+        }
+        (self.tick, self.origin) = (ticks, origin);
+        self.halos.clear();
+        self.load(&data.combat.flashes, fighters)
+    }
+
+    // The sheets of these fighters. Those of others go.
+    fn load(&mut self, all: &Effects, fighters: &[usize]) -> Result<()> {
+        let mut wanted = BTreeMap::new();
+        let own = fighters.iter().filter_map(|&f| Some((u8::try_from(f).ok()?, set(all, f)?)));
+        for (who, set) in own {
+            for (&effect, list) in set {
+                for (k, layer) in list.iter().enumerate() {
+                    wanted.insert(sheet((Some(who), effect, k), layer), layer);
+                }
+            }
+        }
+        if let Some((who, halos)) = &all.aura
+            && fighters.contains(&usize::from(*who))
+        {
+            wanted.extend(halos.iter().map(|h| (plate(*who, &h.layer), &h.layer)));
+        }
+        for (&effect, layer) in &all.shared {
+            wanted.insert(sheet((None, effect, 0), layer), layer);
+        }
+        for id in self.sheets.iter().filter(|id| !wanted.contains_key(id)) {
+            scene::material(*id, [1, 1], Filter::Sharp, &[0; 4]);
+        }
+        self.sheets.retain(|id| wanted.contains_key(id));
+        for (id, layer) in wanted {
+            if self.sheets.contains(&id) {
+                continue;
+            }
+            let image = image::load_from_memory_with_format(&read(&layer.file)?, image::ImageFormat::Png)?.into_rgba8();
+            ensure!(
+                scene::material(id, [image.width(), image.height()], Filter::Smooth, &image),
+                "Cannot load {}",
+                layer.file
+            );
+            self.sheets.insert(id);
+        }
+        Ok(())
+    }
+
+    fn show(&mut self, all: &Effects, from: (Option<u8>, u8), tick: u32, at: Vec3, toward: Vec2) {
+        for k in 0..layers(all, from).len() {
+            self.count = self.count.wrapping_add(1);
+            self.live.push(Live { from: (from.0, from.1, k), tick, at, toward, seed: self.count });
+        }
+    }
+
+    /// The effects of what a fighter does, since the last picture.
+    pub fn watch(&mut self, all: &Effects, seat: usize, doing: Option<Doing>, joints: &[Vec3], toward: Vec2) {
+        let Some(seen) = self.seen.get_mut(seat) else { return };
+        self.ground.land(seat, joints);
+        let Some(d) = doing else {
+            *seen = None;
+            return;
+        };
+        let frame = i32::from(d.frame);
+        let before = match *seen {
+            Some((key, before)) if key == d.key && before <= frame => before,
+            _ => (frame - 8).max(-1),
+        };
+        *seen = Some((d.key, frame));
+        if d.key.0 == 0 && matches!(d.who[0], ALEX | crate::ROGER) {
+            self.alex = d.who[0] == ALEX;
+        }
+        let floor = joints.iter().map(|j| j.y).fold(f32::INFINITY, f32::min);
+        let due = |f: &&Flash| (before + 1..=frame).contains(&i32::from(f.at));
+        for f in d.list.iter().filter(due) {
+            let on_floor = f.joint == GROUND;
+            let Some(&(mut at)) = joints.get(if on_floor { 0 } else { usize::from(f.joint) }) else { continue };
+            if on_floor {
+                at.y = floor;
+            }
+            let own = |who: usize| u8::try_from(who).ok();
+            let from = match f.show {
+                Show::Own(n) => (own(d.who[0]), n),
+                Show::Theirs(n) => (own(d.who[1]), n),
+                Show::Shared(n) => (None, n),
+                Show::Floor(strength) => {
+                    self.ground.hit(at, strength);
+                    continue;
+                }
+                Show::Landing(strength) => {
+                    self.ground.expect(seat, strength);
+                    continue;
+                }
+            };
+            if from.0.is_some() || matches!(f.show, Show::Shared(_)) {
+                self.show(all, from, self.tick.wrapping_sub(d.frame.saturating_sub(f.at).into()), at, toward);
+            }
+        }
+    }
+
+    /// The hit of the picture, `floor` metres up.
+    pub fn struck(&mut self, all: &Effects, hit: Option<Impact>, floor: f32) {
+        let new = hit.filter(|h| self.hit.is_none_or(|(age, _)| h.age < age));
+        self.hit = hit.map(|h| (h.age, h.point));
+        let Some((h, who)) = new.and_then(|h| Some((h, h.by?))) else { return };
+        let at = Vec3::new(h.point.x, floor + h.height, h.point.y);
+        let tick = self.tick.wrapping_sub(h.age.into());
+        let toward = h.drift.normalize_or(Vec2::X);
+        for n in STRONG {
+            self.show(all, (None, n), tick, at, toward);
+        }
+        let who = if usize::from(who) == crate::ROGER && self.alex { ALEX as u8 } else { who };
+        self.show(all, (Some(who), 0), tick, at, toward);
+    }
+
+    /// The lights around the wolf, whose bones are in `rig`.
+    pub fn glow(&mut self, all: &Effects, who: usize, rig: &[usize], data: &ModelData, bones: &[Mat4]) {
+        let Some((_, halos)) = all.aura.as_ref().filter(|a| usize::from(a.0) == who) else { return };
+        let point = |&(n, along): &(u8, i16)| {
+            let b = *rig.get(usize::from(n))?;
+            let m = *bones.get(b)? * data.inverse_bind.get(b)?.inverse();
+            Some(m.transform_point3(Vec3::X * f32::from(along) * MM))
+        };
+        for (n, h) in halos.iter().enumerate() {
+            let at: Option<Vec<_>> = h.points.iter().map(point).collect();
+            let Some(at) = at.filter(|a| !a.is_empty()) else { continue };
+            self.halos.push((n, at.iter().sum::<Vec3>() / at.len() as f32));
+        }
+    }
+
+    pub fn draw(&mut self, all: &Effects, s: &mut Scene) -> Result<()> {
+        let (eye, target) = (Vec3::from(s.eye), Vec3::from(s.target));
+        let lens = Lens::new(eye, target);
+        let tick = self.tick;
+        let mut lists = BTreeMap::<u32, (bool, Vec<Vertex>)>::new();
+        self.live.retain(|f| {
+            let Some(layer) = layers(all, (f.from.0, f.from.1)).get(f.from.2) else { return false };
+            let age = tick.wrapping_sub(f.tick);
+            // The longest life with all that chance adds.
+            if age >= u32::from(layer.life) + u32::from(layer.longer).max(32) {
+                return false;
+            }
+            let out = lists.entry(sheet(f.from, layer)).or_insert((layer.added, vec![]));
+            for n in 0..layer.count {
+                if let Some(p) = particle(layer, f, n, age as u16, &lens) {
+                    lens.sprite(&mut out.1, layer, &p);
+                }
+            }
+            true
+        });
+        if let Some((who, halos)) = &all.aura {
+            for &(n, at) in &self.halos {
+                let Some(Halo { layer, every, random, .. }) = halos.get(n) else { continue };
+                let start = if *random { (chance(n as u32, 0, 0) * f32::from(layer.frames)) as u32 } else { 0 };
+                let picture = (start + tick / u32::from(*every).max(1)) % u32::from(layer.frames).max(1);
+                let [alpha, half] = [f32::from(layer.alpha[0]) / 128., f32::from(layer.size[0]) * MM];
+                let p = Particle { at, half, alpha, angle: 0., picture: picture as u16 };
+                let out = lists.entry(plate(*who, layer)).or_insert((layer.added, vec![]));
+                lens.sprite(&mut out.1, layer, &p);
+            }
+        }
+        let mut meshes = self.ground.draw()?;
+        for (id, (added, vertices)) in lists {
+            if vertices.is_empty() || !self.sheets.contains(&id) {
+                continue;
+            }
+            let indices: Vec<_> =
+                (0..vertices.len() as u32 / 4).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| 4 * q + k)).collect();
+            let surface = if added { Surface::Additive } else { Surface::Translucent };
+            ensure!(scene::mesh(id, id, surface, false, &vertices, &indices), "Cannot draw an effect");
+            meshes.push(id);
+        }
+        for id in self.meshes.iter().filter(|id| !meshes.contains(id)) {
+            scene::mesh(*id, 0, Surface::Scenery, false, &[], &[]);
+        }
+        s.meshes.extend(&meshes);
+        self.meshes = meshes;
+        Ok(())
+    }
+}
+
+struct Particle {
+    at: Vec3,
+    half: f32,
+    alpha: f32,
+    // In turns.
+    angle: f32,
+    picture: u16,
+}
+
+// From 0 to 1, the same for the whole life of a particle.
+fn chance(seed: u32, n: u16, k: u32) -> f32 {
+    let mut x = seed.wrapping_mul(0x9e37_79b9) ^ (u32::from(n) << 16 | k).wrapping_mul(0x85eb_ca6b);
+    for _ in 0..2 {
+        x = (x ^ x >> 15).wrapping_mul(0x2c1b_3c6d);
+        x = (x ^ x >> 12).wrapping_mul(0x297a_2d39);
+    }
+    (x >> 8) as f32 / 16_777_216.
+}
+
+// A direction this far up and to the side of the Z axis, in radians.
+fn heading(up: f32, side: f32) -> Vec3 {
+    Vec3::new(up.cos() * side.sin(), up.sin(), up.cos() * side.cos())
+}
+
+fn particle(l: &Layer, f: &Live, n: u16, age: u16, lens: &Lens) -> Option<Particle> {
+    let luck = |k: u32| chance(f.seed, n, k);
+    let spread = Vec3::from(l.spread.map(f32::from)) * 0.01;
+    let t = f32::from(age);
+    let scale = |size: f32| HALF * size * 10. / f32::from(l.lens);
+    // Those that face the lens spread along the picture, the others along
+    // the blow.
+    let turned = |v: Vec3| {
+        if l.faces {
+            lens.right * v.x + lens.up * v.y + lens.back * v.z
+        } else {
+            let z = Vec3::new(f.toward.x, 0., f.toward.y);
+            Vec3::Y.cross(z) * v.x + Vec3::Y * v.y + z * v.z
+        }
+    };
+    let film = f32::from(l.frames);
+    let even = |life: f32| ((t * film / life) as u16).min(l.frames - 1);
+    if !l.path.is_empty() {
+        let [x, y, z, size, alpha, picture] = *l.path.get(usize::from(age))?.get(usize::from(n))?;
+        return Some(Particle {
+            at: f.at + turned(Vec3::new(f32::from(x), f32::from(y), f32::from(z)) * spread) * MM,
+            half: scale(f32::from(l.size[0]) * f32::from(size) * 0.01),
+            alpha: f32::from(l.alpha[0]) / 128. * f32::from(alpha) * MM,
+            angle: 0.,
+            picture: picture as u16,
+        });
+    }
+    // Sparks fly off and shrink to nothing.
+    if matches!(l.kind, 2 | 3) {
+        let life = f32::from(l.life) + (luck(0) * 32.).floor();
+        if t >= life {
+            return None;
+        }
+        let v = if l.kind == 2 {
+            let (a, b) = ((luck(1) - 0.5) * 2.0944, (luck(2) - 0.5) * 2.0944);
+            let (slow, fast) = (luck(3) * 4., 13. + luck(4) * 4.);
+            heading(a, b) * (slow + (fast - slow) * 0.59) * t
+        } else {
+            let start = Vec3::new(luck(1) - 0.5, luck(2) - 0.5, luck(3) - 0.5) * 64.;
+            let speed = 8. + (luck(4) - 0.5) * 32.;
+            start + heading((luck(5) - 0.5) * 0.19635, (luck(6) - 0.5) * 0.19635) * speed * (t + 0.125)
+        };
+        return Some(Particle {
+            at: f.at + turned(v * spread) * MM,
+            half: scale(f32::from(l.size[0]) * 0.4 * (1. - t / life)),
+            alpha: f32::from(l.alpha[0]) / 128.,
+            angle: 0.,
+            picture: even(life),
+        });
+    }
+    let life = f32::from(l.life) + (luck(0) * (f32::from(l.longer) + 1.)).floor();
+    if t >= life {
+        return None;
+    }
+    let room = Vec3::from(l.room.map(f32::from));
+    let start = if l.round {
+        let [a, b] = [luck(1), luck(2)].map(|v| (v - 0.5) * std::f32::consts::PI);
+        heading(a, b) * (luck(3) - 0.5) * room
+    } else {
+        Vec3::new(luck(1) - 0.5, luck(2) - 0.5, luck(3) - 0.5) * room
+    };
+    let speed = f32::from(l.speed) * 0.1;
+    let speed = speed * (1. + (luck(4) - 0.5) * f32::from(l.scatter) * 0.02);
+    let fan = f32::from(l.fan) * 0.062_831_9;
+    let [up, side] = l.aim.map(|v| f32::from(v) * 0.031_415_9);
+    let v = heading((luck(5) - 0.5) * fan - up, (luck(6) - 0.5) * fan + side) * speed;
+    // The weight adds up from tick to tick.
+    let fall = f32::from(l.weight) * 0.02 * t * (t - 1.) * 0.5;
+    let uneven = 1. + (luck(7) - 0.5) * f32::from(l.uneven) * 0.02;
+    let done = t / life;
+    let mix = |v: [u16; 2]| f32::from(v[0]) + (f32::from(v[1]) - f32::from(v[0])) * done;
+    let [first, more, spin, wild] = l.turn.map(f32::from);
+    let picture = match l.kind {
+        // From any picture on, one each tick.
+        9 => ((luck(8) * film) as u16 + age) % l.frames,
+        10 => age % l.frames,
+        _ => even(life),
+    };
+    Some(Particle {
+        at: f.at + (turned((start + v * t) * spread) - Vec3::Y * fall) * MM,
+        half: scale(mix(l.size) * uneven),
+        alpha: mix(l.alpha).clamp(0., 255.) / 128.,
+        angle: (first + more * luck(9)) * 0.01 + (spin + wild * luck(10)) * 0.0001 * t,
+        picture,
+    })
+}
+
+struct Lens {
+    eye: Vec3,
+    right: Vec3,
+    up: Vec3,
+    back: Vec3,
+}
+impl Lens {
+    fn new(eye: Vec3, target: Vec3) -> Self {
+        let back = (eye - target).normalize_or(Vec3::Z);
+        let right = Vec3::Y.cross(back).normalize_or(Vec3::X);
+        Self { eye, right, up: back.cross(right), back }
+    }
+    fn sprite(&self, out: &mut Vec<Vertex>, l: &Layer, p: &Particle) {
+        if p.half <= 0. || p.alpha <= 0. {
+            return;
+        }
+        // In front of the limb that struck, but no larger for that.
+        let far = p.at.distance(self.eye).max(0.1);
+        let near = (f32::from(l.depth.min(900)) / 900. * 0.32).min(far * 0.5) / far;
+        let at = p.at.lerp(self.eye, near);
+        let (sin, cos) = (p.angle * std::f32::consts::TAU).sin_cos();
+        let half = p.half * (1. - near);
+        let (x, y) = ((self.right * cos + self.up * sin) * half, (self.up * cos - self.right * sin) * half);
+        // The sheets of added light have half their alpha. The light can be
+        // more than the picture has, but its alpha cannot.
+        let light = if l.added { 2. * p.alpha } else { p.alpha };
+        let more = if l.added { light.max(1.) } else { 1. };
+        let [r, g, b] = l.color.map(|c| f32::from(c) / 128. * more);
+        let color = [r, g, b, light.min(1.)];
+        let [columns, rows] = l.grid.map(f32::from);
+        let (n, across) = (p.picture, u16::from(l.grid[0]));
+        let (u, v) = (f32::from(n % across), f32::from(n / across));
+        // Half a texel away from the neighbours.
+        let (low, high) = (0.004, 0.996);
+        let corners =
+            [(at - x - y, low, high), (at + x - y, high, high), (at + x + y, high, low), (at - x + y, low, low)];
+        out.extend(corners.map(|(pos, du, dv)| Vertex {
+            pos: pos.into(),
+            uv: [(u + du) / columns, (v + dv) / rows],
+            color,
+            material: [1.; 4],
+            ..Default::default()
+        }));
+    }
+}
+
+/// Where the joints of the body of a posed model are.
+pub(super) fn joints(data: &ModelData, bones: &[Mat4]) -> Vec<Vec3> {
+    bones.iter().zip(&data.inverse_bind).take(21).map(|(b, i)| (*b * i.inverse()).w_axis.truncate()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fire() -> Layer {
+        Layer {
+            kind: 4,
+            grid: [8, 4],
+            frames: 30,
+            added: true,
+            color: [128; 3],
+            spread: [100; 3],
+            alpha: [128, 0],
+            size: [200, 400],
+            lens: 200,
+            count: 1,
+            life: 30,
+            ..Default::default()
+        }
+    }
+    fn live() -> Live {
+        Live { from: (Some(0), 0, 0), tick: 0, at: Vec3::new(1., 1.2, 0.), toward: Vec2::X, seed: 3 }
+    }
+
+    #[test]
+    fn an_effect_grows_fades_and_ends_as_its_record_says() {
+        let lens = Lens::new(Vec3::new(0., 1., 5.), Vec3::Y);
+        let at = |age| particle(&fire(), &live(), 0, age, &lens);
+        let (first, half) = (at(0).unwrap(), at(15).unwrap());
+        assert_eq!((first.picture, half.picture), (0, 15));
+        assert!((first.half - 0.32).abs() < 1e-5 && (half.half - 0.48).abs() < 1e-5);
+        assert!((first.alpha - 1.).abs() < 1e-5 && (half.alpha - 0.5).abs() < 1e-5);
+        assert_eq!(first.at, half.at);
+        assert!(at(29).is_some() && at(30).is_none());
+    }
+
+    #[test]
+    fn a_recorded_path_places_each_particle() {
+        let lens = Lens::new(Vec3::new(0., 1., 5.), Vec3::Y);
+        let path = vec![vec![[0, 0, 0, 100, 1000, 0], [0, 100, 200, 50, 500, 7]]; 2];
+        let layer = Layer { kind: 0, path, count: 2, life: 2, ..fire() };
+        let p = particle(&layer, &live(), 1, 1, &lens).unwrap();
+        // Along the blow and up.
+        assert!(p.at.distance(Vec3::new(1.2, 1.3, 0.)) < 1e-5);
+        assert_eq!(p.picture, 7);
+        assert!((p.half - 0.16).abs() < 1e-5 && (p.alpha - 0.5).abs() < 1e-5);
+        assert!(particle(&layer, &live(), 1, 2, &lens).is_none());
+    }
+
+    #[test]
+    fn a_move_shows_each_of_its_effects_once() {
+        let mut all = Effects { own: vec![Default::default(); 2], ..Default::default() };
+        all.own[1].insert(0, vec![fire()]);
+        let list = [Flash { at: 5, joint: 10, show: Show::Own(0) }, Flash { at: 7, joint: 14, show: Show::Theirs(0) }];
+        let mut f = Flashes::default();
+        let mut step = |frame: u16, key: u32| {
+            f.tick = f.tick.wrapping_add(1);
+            let doing = Doing { key: (0, key), frame, list: &list, who: [1, 0] };
+            f.watch(&all, 0, Some(doing), &[Vec3::ONE; 21], Vec2::X);
+            f.live.len()
+        };
+        // The other fighter has no such effect.
+        assert_eq!([4, 5, 5, 6, 8].map(|t| step(t, 9)), [0, 1, 1, 1, 1]);
+        // Again, and in another move that is entered later.
+        assert_eq!([1, 6].map(|t| step(t, 9)), [1, 2]);
+        assert_eq!([6, 7].map(|t| step(t, 10)), [3, 3]);
+    }
+
+    #[test]
+    fn a_strong_hit_shows_the_effect_of_the_one_who_struck() {
+        let mut all = Effects { own: vec![Default::default(); 2], ..Default::default() };
+        all.own[1].insert(0, vec![fire()]);
+        let hit = |by, age| {
+            Some(Impact { drift: Vec2::ZERO, point: Vec2::new(1., 2.), height: 1.4, blocked: false, by, age })
+        };
+        let mut f = Flashes { tick: 100, ..Default::default() };
+        f.struck(&all, hit(None, 0), 0.);
+        assert!(f.live.is_empty());
+        f.struck(&all, hit(None, 3), 0.);
+        f.struck(&all, hit(Some(1), 0), 0.5);
+        f.struck(&all, hit(Some(1), 0), 0.5);
+        f.struck(&all, hit(Some(1), 1), 0.5);
+        assert_eq!(f.live.iter().map(|l| (l.tick, l.at)).collect::<Vec<_>>(), [(100, Vec3::new(1., 1.9, 2.))]);
+    }
+
+    #[test]
+    fn alex_shows_his_own_effect_and_not_that_of_roger() {
+        let mut all = Effects { own: vec![Default::default(); 33], ..Default::default() };
+        all.own[crate::ROGER].insert(0, vec![fire()]);
+        all.alex.insert(0, vec![fire(); 2]);
+        let hit = Some(Impact {
+            drift: Vec2::ZERO,
+            point: Vec2::ZERO,
+            height: 1.4,
+            blocked: false,
+            by: Some(crate::ROGER as u8),
+            age: 0,
+        });
+        for (who, count) in [(crate::ROGER, 1), (ALEX, 2)] {
+            let mut f = Flashes::default();
+            let doing = Doing { key: (0, 1), frame: 3, list: &[], who: [who, 0] };
+            f.watch(&all, 0, Some(doing), &[Vec3::ONE; 21], Vec2::X);
+            f.struck(&all, hit, 0.);
+            assert_eq!(f.live.len(), count);
+        }
+    }
+
+    #[test]
+    fn dust_rises_from_the_floor_below_the_body() {
+        let mut all = Effects::default();
+        all.shared.insert(9, fire());
+        let list = [Flash { at: 0, joint: GROUND, show: Show::Shared(9) }];
+        let mut f = Flashes::default();
+        let doing = Doing { key: (1, 1), frame: 0, list: &list, who: [0, 1] };
+        f.watch(&all, 0, Some(doing), &[Vec3::new(2., 1., 3.), Vec3::new(9., 0.25, 9.)], Vec2::X);
+        assert_eq!(f.live[0].at, Vec3::new(2., 0.25, 3.));
+    }
+}

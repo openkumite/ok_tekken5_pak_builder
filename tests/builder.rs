@@ -14,6 +14,10 @@ use std::{
     sync::atomic::AtomicU64,
 };
 
+#[allow(dead_code)]
+#[path = "../game/src/book.rs"]
+mod book;
+
 fn build(id: &str, path: Option<&Path>, dest: &Path, stop: bool, skip: &[&str]) -> Result<()> {
     build_with(id, path, None, dest, stop, skip)
 }
@@ -40,7 +44,7 @@ fn build_with(
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
     let [disc, arenas, tag, third] = game.inputs else { panic!("expected four images") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 7, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("t5", 8, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "unlocks"]);
     assert_eq!((arenas.id, arenas.required, arenas.kind), ("t4", false, InputKind::Image));
@@ -182,7 +186,7 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
     if let Some(locked) = locked {
         assert_eq!(index["locked"], locked);
     }
-    assert_eq!(index["combat"]["version"], 15);
+    assert_eq!(index["combat"]["version"], 17);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
@@ -244,6 +248,12 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
         }
     }
     collect(&index, &mut paths);
+    // The pictures of the hit effects are in the combat data instead.
+    let combat: book::Combat = postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?;
+    let flashes = &combat.flashes;
+    let layers = flashes.own.iter().chain([&flashes.alex]).flat_map(|own| own.values().flatten());
+    let aura = flashes.aura.iter().flat_map(|a| a.1.iter().map(|h| &h.layer));
+    paths.extend(layers.chain(flashes.shared.values()).chain(aura).map(|l| format!("assets/{}", l.file)));
     for path in &paths {
         if path.ends_with(".mot") {
             assert_eq!(pak.read_part(path, 0, 2)?, 100u16.to_le_bytes());

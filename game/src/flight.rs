@@ -1,7 +1,8 @@
 //! What leaves the body of a guest: the beam of Devil, the breath of True
 //! Ogre and Gon, gas and mist. The pictures come from the fighter's own disc.
+//! Devil Jin's laser and the fire of Jinpachi use the effects of this game.
 use super::*;
-use crate::book::{FLIGHTS, Strike};
+use crate::book::{FIREBALL, FLIGHTS, LASER, Strike};
 
 const FLIGHT: u32 = IMPACT + 64;
 const CELL: u32 = 128;
@@ -21,30 +22,81 @@ pub(super) struct Flight {
     pub from: Vec3,
     pub axis: Vec2,
     pub gap: f32,
+    // Aimed at the floor.
+    pub down: bool,
 }
 impl Flight {
     pub(super) fn of(m: &Strike, frame: u16, from: Vec3, axis: Vec2, gap: f32) -> Option<Self> {
         let age = frame.checked_sub(m.first).filter(|_| m.flight != 0)?;
-        Some(Self { kind: m.flight, age, active: m.last - m.first, left: m.end.saturating_sub(frame), from, axis, gap })
+        let down = m.contacts.last().is_some_and(|c| c[1] < 500);
+        Some(Self {
+            kind: m.flight,
+            age,
+            active: m.last - m.first,
+            left: m.end.saturating_sub(frame),
+            from,
+            axis,
+            gap,
+            down,
+        })
     }
 }
 
+fn bank(slot: u32) -> Result<image::RgbaImage> {
+    let file = read(&format!("t5/textures/0017_{slot:02}.png"))?;
+    Ok(image::load_from_memory_with_format(&file, image::ImageFormat::Png)?.into_rgba8())
+}
+fn fit(img: &image::RgbaImage) -> image::RgbaImage {
+    image::imageops::resize(img, CELL, CELL, image::imageops::FilterType::Triangle)
+}
+fn place(sheet: &mut image::RgbaImage, n: u32, img: &image::RgbaImage) {
+    let (x, y) = (n % 8 * CELL, n / 8 * CELL);
+    image::imageops::replace(sheet, img, i64::from(x), i64::from(y));
+}
+
+// The laser is the tip of a ray, its even part and a pink burst. The fire is
+// eight flames and three balls.
+fn own(kind: u8) -> Result<image::RgbaImage> {
+    let mut sheet = image::RgbaImage::new(8 * CELL, OWN_ROWS * CELL);
+    if kind == LASER {
+        // The ray points up. Lay it on its side, with the tip to the left.
+        let ray = image::imageops::rotate270(&bank(66)?);
+        let (w, h) = ray.dimensions();
+        place(&mut sheet, 0, &fit(&ray));
+        place(&mut sheet, 1, &fit(&image::imageops::crop_imm(&ray, w - 2, 0, 1, h).to_image()));
+        for k in 0..10 {
+            place(&mut sheet, 2 + k, &fit(&bank(34 + k)?));
+        }
+    } else {
+        for k in 0..8 {
+            place(&mut sheet, k, &fit(&bank(68 + k)?));
+        }
+        for k in 0..3 {
+            place(&mut sheet, 8 + k, &fit(&bank(95 + k)?));
+        }
+    }
+    Ok(sheet)
+}
+
+/// The flights of this game, and those that came with fighters of other discs.
 pub(super) fn load(files: &[(u8, String)]) -> Result<()> {
+    let bursts = (0..33).map(|slot| Ok(fit(&bank(slot)?))).collect::<Result<Vec<_>>>()?;
+    let add = |kind: u8, own: &image::RgbaImage| {
+        let mut sheet = image::RgbaImage::new(8 * CELL, ROWS * CELL);
+        image::imageops::replace(&mut sheet, own, 0, 0);
+        for (n, burst) in (OWN_ROWS * 8..).zip(&bursts) {
+            place(&mut sheet, n, burst);
+        }
+        scene::material(FLIGHT + u32::from(kind), [8 * CELL, ROWS * CELL], Filter::Smooth, &sheet)
+    };
+    for kind in [LASER, FIREBALL] {
+        ensure!(add(kind, &own(kind)?), "Cannot load effect {kind}");
+    }
     for (kind, file) in files {
         ensure!((1..FLIGHTS.len()).contains(&usize::from(*kind)), "unknown effect {kind}");
         let own = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
         ensure!(own.width() == 8 * CELL && own.height() <= OWN_ROWS * CELL, "unexpected size of {file}");
-        let mut sheet = image::RgbaImage::new(8 * CELL, ROWS * CELL);
-        image::imageops::replace(&mut sheet, &own, 0, 0);
-        for slot in 0..33 {
-            let burst = read(&format!("t5/textures/0017_{slot:02}.png"))?;
-            let burst = image::load_from_memory_with_format(&burst, image::ImageFormat::Png)?.into_rgba8();
-            let burst = image::imageops::resize(&burst, CELL, CELL, image::imageops::FilterType::Triangle);
-            let (x, y) = (slot % 8 * CELL, (OWN_ROWS + slot / 8) * CELL);
-            image::imageops::replace(&mut sheet, &burst, i64::from(x), i64::from(y));
-        }
-        let id = FLIGHT + u32::from(*kind);
-        ensure!(scene::material(id, [8 * CELL, ROWS * CELL], Filter::Smooth, &sheet), "Cannot load {file}");
+        ensure!(add(*kind, &own), "Cannot load {file}");
     }
     Ok(())
 }
@@ -139,6 +191,46 @@ fn paint(brush: &mut Brush, f: Flight) {
                 brush.puff(u32::from(t / 2), at, radius, [dim, dim, dim, fade]);
             }
         }
+        LASER => {
+            // As long as its reach, with a white core.
+            let after = f32::from(f.age.saturating_sub(f.active));
+            let t = (1. - after / 12.).max(0.) * fade;
+            if t == 0. {
+                return;
+            }
+            let slope = if f.down { 0.8 } else { 0.1 };
+            let way = (ahead - Vec3::Y * slope).normalize();
+            let length = (0.6 + 0.2 * age).min(12.).min(f.from.y / -way.y);
+            let tip = length.min(0.6);
+            let wave = if f.age.is_multiple_of(2) { 1. } else { 0.85 };
+            let end = f.from + way * length;
+            for (half, color) in [(0.11 * wave, [1., 0.12, 0.45, t]), (0.04, [1., 0.85, 1., t])] {
+                brush.strip(0, end, end - way * tip, half, color);
+                if length > tip {
+                    brush.strip(1, end - way * tip, f.from, half, color);
+                }
+            }
+            brush.puff(2 + u32::from(f.age / 2 % 10), f.from, 0.3, [1., 1., 1., t]);
+        }
+        FIREBALL => {
+            // It leaves the mouth in the belly and drags flames behind it.
+            let after = f32::from(f.age.saturating_sub(f.active));
+            let t = (1. - after / 10.).max(0.) * fade;
+            if t == 0. {
+                return;
+            }
+            let run = (0.6 + 0.1 * age.min(f32::from(f.active))).min(3.5).min(f.gap.max(0.6));
+            let at = Vec3::new(f.from.x, (f.from.y - 0.55).max(0.4), f.from.z) + ahead * run;
+            for k in 1..=4u16 {
+                let back = 0.17 * f32::from(k);
+                if back < run {
+                    let dim = t * (1. - 0.2 * f32::from(k));
+                    let n = u32::from((f.age / 2 + k * 3) % 8);
+                    brush.puff(n, at - ahead * back, 0.42 - 0.05 * f32::from(k), [1., 1., 1., dim]);
+                }
+            }
+            brush.puff(8 + u32::from(f.age / 2 % 3), at, 0.38, [1., 1., 1., t]);
+        }
         _ => {
             // A new flame every other tick for as long as the breath lasts.
             // From the air it goes down to the chest of the other fighter.
@@ -182,7 +274,11 @@ pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
     }
     if scene.flash.is_none() && kind != 3 && kind != 4 {
         let from = flights[0].from;
-        let color = if kind == 1 { [0.8, 0.4, 0.8] } else { [1., 0.5, 0.15] };
+        let color = match kind {
+            1 => [0.8, 0.4, 0.8],
+            LASER => [1., 0.25, 0.5],
+            _ => [1., 0.5, 0.15],
+        };
         let t = (flights[0].left as f32 / 20.).min(1.);
         scene.flash_radius = 0.45;
         scene.flash = Some((color.map(|c| c * t), [from.x, from.y, from.z]));

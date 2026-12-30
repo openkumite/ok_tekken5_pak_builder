@@ -172,7 +172,20 @@ impl Fight {
                 preview.players[0].pos = -d * Vec2::X;
                 preview.players[1].pos = d * Vec2::X;
                 preview.playback = Some((row, 0, 0));
+                preview.lesson = Some(row);
+                preview.players[0].steps = moves::Footwork::at(self.book(0).commands[row].demo().start);
                 preview.demo_attack = self.reversal_setup(row);
+                match self.book(0).commands[row].demo().setup {
+                    5 => preview.lay_down(1, false),
+                    6 => preview.lay_down(1, true),
+                    12 => preview.launch(self.book(0).commands[row].demo()),
+                    _ => {}
+                }
+                match self.book(0).commands[row].demo().start {
+                    crate::book::ON_BACK => preview.lay_down(0, false),
+                    crate::book::FACE_DOWN => preview.lay_down(0, true),
+                    _ => {}
+                }
                 self.selected[0] = row;
                 let paused = std::mem::replace(self, preview);
                 self.saved = Some(Box::new(paused));
@@ -333,6 +346,7 @@ impl Fight {
                 self.drill.stop();
                 return 0;
             };
+            let start = r.start;
             let distance = (f32::from(r.distance) * 0.001).clamp(0.9, 4.);
             if self.pair.is_some() || !matches!(self.players[1].action, Action::Idle | Action::Step(_)) {
                 return 0;
@@ -341,6 +355,9 @@ impl Fight {
                 return if self.side(1) == 0 { RIGHT } else { LEFT };
             }
             self.drill.command = Some((row, 0, 0));
+            if start != 0 {
+                self.players[1].steps = moves::Footwork::at(start);
+            }
         }
         let mut state = self.drill.command;
         let current = self.sample(1, &mut state);
@@ -351,31 +368,90 @@ impl Fight {
         }
         current
     }
+    fn saved_demo(&self) -> Option<&crate::book::Recording> {
+        let row = self.lesson?;
+        Some(self.book(0).commands.get(row)?.demo())
+    }
+    // Some lessons are for a fighter on the floor. Any blow of the
+    // demonstrating fighter that throws a body down that way gives the pose.
+    fn lay_down(&mut self, side: usize, prone: bool) {
+        let by = self.players[0].fighter;
+        let blows = self.data.fighters[by].strikes.iter();
+        let falls = blows.flat_map(|(id, m)| [m.hit, m.counter].map(|r| (*id, r)));
+        // Some falls play their whole clip and give no length of their own.
+        let book = &self.data.fighters[by];
+        let length = |r: &crate::book::Reaction| match r.frames {
+            0 => book.reactions.get(&r.motion).map_or(0, |c| c.frames.len() as u16),
+            n => n,
+        };
+        let falls = falls.filter(|(_, r)| r.knockdown && r.prone == prone).map(|(id, r)| (id, length(&r), r));
+        let Some((_, end, fall)) = falls.filter(|(_, end, _)| *end > 0).min_by_key(|(id, ..)| *id) else { return };
+        let p = &mut self.players[side];
+        p.reaction = fall;
+        p.by = by;
+        p.action = Action::Ground(crate::fight::Landing::Hit(fall.motion));
+        p.frame = end;
+        p.locked = if side == 0 { Vec2::X } else { -Vec2::X };
+    }
+    // Others are for an opponent in the air: the longest flight that a blow
+    // of the demonstrating fighter gives.
+    // It is about half over when the first button takes effect.
+    fn launch(&mut self, lesson: &crate::book::Recording) {
+        let by = self.players[0].fighter;
+        let book = &self.data.fighters[by];
+        let height = |motion: u16| match motion {
+            0x81cc => 49,
+            0x8007 => 43,
+            _ => book.reactions.get(&motion).and_then(|r| r.lift).unwrap_or(0),
+        };
+        let falls = book.strikes.values().flat_map(|m| [m.hit, m.counter]).filter(|r| r.knockdown);
+        let Some(fall) = falls.max_by_key(|r| height(r.motion)).filter(|r| height(r.motion) > 0) else { return };
+        let p = &mut self.players[1];
+        p.reaction = fall;
+        p.by = by;
+        p.action = Action::Stun(fall.motion, fall.frames, true);
+        p.locked = -Vec2::X;
+        let before = lesson.pads.iter().take_while(|(pad, _)| pad & 15 == 0).map(|&(_, n)| u16::from(n)).sum::<u16>();
+        let press = before + 13;
+        p.frame = (height(fall.motion) / 2).saturating_sub(press);
+        self.launched = press.saturating_sub(height(fall.motion) / 2);
+    }
     // A reversal demonstration needs an incoming attack. The PS2 parry
     // preview uses a high kick. Allow a jab when a fighter has no suitable
     // kick. Live inputs never use this timing adjustment.
     fn reversal_setup(&self, row: usize) -> Option<(u32, u16)> {
         let b = self.book(0);
         let r = b.commands[row].demo();
-        if r.setup != 8 {
-            return None;
-        }
+        let attacks: &[u16] = match r.setup {
+            7 => &[1, 2],
+            8 if r.timing == 15 => &[8, 4, 1],
+            8 => &[1, 4, 8],
+            9 => &[8],
+            _ => return None,
+        };
         let dummy = self.book(1);
         let mut tick = 1u32;
         for &(pad, len) in &r.pads {
             if let Some(l) = moves::find(&b.openers, pad & 15, moves::direction(pad, 0), 1) {
-                let windows = &b.strikes[&l.to].parries;
-                let attacks = if r.timing == 15 { [8, 4, 1] } else { [1, 4, 8] };
-                for input in attacks {
+                // The catch can sit in the clip behind a short one.
+                let mut catch = &b.strikes[&l.to];
+                let mut wait = 0;
+                if let Some(next) = catch.automatic.filter(|_| catch.parries.is_empty()) {
+                    wait = u32::from(next.switch);
+                    catch = &b.strikes[&next.to];
+                }
+                let windows = &catch.parries;
+                for &input in attacks {
                     let Some(opener) = moves::find(&dummy.openers, input, 32, 1) else { continue };
                     let attack = &dummy.strikes[&opener.to];
-                    let Some(p) = windows.iter().find(|p| p.level == attack.level && attack.limbs.contains(&p.limb))
+                    let Some(p) = windows.iter().find(|p| p.stops(attack.level) && attack.limbs.contains(&p.limb))
                     else {
                         continue;
                     };
                     let startup = u32::from(attack.first);
+                    let open = tick + wait;
                     let impact =
-                        (u32::from(r.timing) + 1 + startup).clamp(tick + u32::from(p.first), tick + u32::from(p.last));
+                        (u32::from(r.timing) + 1 + startup).clamp(open + u32::from(p.first), open + u32::from(p.last));
                     if let Some(start) = impact.checked_sub(startup)
                         && start > 0
                     {
@@ -392,7 +468,20 @@ impl Fight {
             let mut state = self.playback;
             let current = if self.freeze > 0 { self.previous[0] } else { self.sample(0, &mut state) };
             self.playback = state;
-            let other = self.demo_attack.filter(|(tick, _)| *tick == self.ticks).map_or(0, |(_, button)| button);
+            // Whoever is about to be in the air waits for it on the ground.
+            if self.launched > 0 && self.saved.is_some() {
+                self.launched -= 1;
+                self.players[1].frame = 0;
+                self.players[1].pos.x =
+                    self.saved_demo().map_or(1., |r| f32::from(r.distance) * 0.0005).clamp(0.45, 2.);
+            }
+            // The other fighter crouches or guards when the lesson asks for it.
+            let stance = match self.saved_demo().map(|r| r.setup) {
+                Some(2) => DOWN,
+                Some(3) => TARGET,
+                _ => 0,
+            };
+            let other = self.demo_attack.filter(|(tick, _)| *tick == self.ticks).map_or(stance, |(_, button)| button);
             return [current, other];
         }
         let t = self.training;

@@ -39,6 +39,8 @@ pub struct Loose {
     pub wings: Option<Wings>,
     // Unknown's wolf takes the turns of her body. Its root is the first.
     pub wolf: Vec<Shade>,
+    // The bones of the wolf with a light around them.
+    pub aura: Vec<usize>,
     // Small pictures that surfaces reflect: a corner and a size in the
     // texture. Such a surface has the corner at all its points.
     pub shine: Vec<[f32; 4]>,

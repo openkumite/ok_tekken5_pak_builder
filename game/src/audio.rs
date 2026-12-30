@@ -195,23 +195,36 @@ fn cue(fighter: usize, side: usize, cue: book::Cue, at: u16, allow_voice: bool) 
 
 pub(super) fn speech(data: &Catalog, f: &Fight) {
     if let Some((side, clip, n)) = f.scene_cue() {
-        for &(frame, sound) in &clip.cues {
-            if frame == n {
-                cue(speaker(f.players[side].fighter, side), side, sound, n, true);
-            }
+        say(data, f.players[side].fighter, side, side, clip, n);
+    }
+}
+
+/// The voice and the steps of an entrance before a fight of four.
+pub(super) fn entrance(data: &Catalog, m: &Melee) {
+    if let Some((i, n)) = m.entrance()
+        && let Some(clip) = &m.opening[i]
+    {
+        say(data, m.seats[i].player.fighter, i, i % 2, clip, n);
+    }
+}
+
+fn say(data: &Catalog, fighter: usize, seat: usize, side: usize, clip: &crate::arcade::Clip, n: u16) {
+    for &(frame, sound) in &clip.cues {
+        if frame == n {
+            cue(speaker(fighter, seat), side, sound, n, true);
         }
-        for &(frame, slot) in &clip.voice {
-            if n == frame
-                && let Some(line) = data.arcade.speech.get(f.players[side].fighter).and_then(|lines| lines.get(slot))
-            {
-                sdk::sound_file(sdk::SoundFile {
-                    path: &format!("assets/{}", line.file),
-                    volume: 0.74,
-                    speed: 1.,
-                    voice: Some(1 + side as u8),
-                    loop_at: None,
-                });
-            }
+    }
+    for &(frame, slot) in &clip.voice {
+        if n == frame
+            && let Some(line) = data.arcade.speech.get(fighter).and_then(|lines| lines.get(slot))
+        {
+            sdk::sound_file(sdk::SoundFile {
+                path: &format!("assets/{}", line.file),
+                volume: 0.74,
+                speed: 1.,
+                voice: Some(1 + side as u8),
+                loop_at: None,
+            });
         }
     }
 }
@@ -336,7 +349,13 @@ pub fn melee(m: &mut Melee, input: &Input) -> Event {
     let (menu_state, phase) = (menus(m), m.f.phase);
     let before = m.seats.map(|s| (s.player.action, s.player.frame));
     let thud = m.f.thud.map(|t| (t.tick, t.side));
+    let actor = m.entrance().map(|(i, _)| i);
     let event = m.tick(input);
+    if let Some(i) = actor
+        && (event == Event::Leave || m.entrance().is_none_or(|(next, _)| next != i))
+    {
+        sdk::voice(1 + (i % 2) as u8, &[]);
+    }
     let left = matches!(event, Event::Leave | Event::Continue | Event::Select);
     if let Some(&(_, key)) = input.keys.first()
         && (menus(m) != menu_state || left)

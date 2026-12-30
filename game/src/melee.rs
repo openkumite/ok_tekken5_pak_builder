@@ -3,6 +3,7 @@
 //! such a couple run through the rules of the ordinary fight. Tekken 5 has no
 //! mode for more than two at once, so everything about the group is our own.
 use super::*;
+use crate::arcade::Clip;
 
 pub const SEATS: usize = 4;
 // The fighters stay on the screen in arenas with no walls.
@@ -45,12 +46,39 @@ pub struct Blow {
     pub damage: Option<u8>,
 }
 
+#[cfg(test)]
+impl Seat {
+    pub fn previous_for_test(&mut self, pad: u16) {
+        self.previous = pad;
+    }
+}
+
 // The picture turns slowly to the direction in which the group is widest.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Lens {
     pub mid: Vec2,
     pub right: Vec2,
     pub width: f32,
+}
+
+// The last two opponents. The picture and their sides follow them by the
+// rules of a duel until the round ends.
+#[derive(Clone, Copy)]
+pub struct Duel {
+    pub seats: [usize; 2],
+    pub age: u16,
+    // Who fell last. The picture of the group lets go of that place slowly.
+    fallen: Option<usize>,
+    swapped: bool,
+    settle: Option<(Vec2, u32)>,
+    tracking: Option<Tracking>,
+}
+impl Duel {
+    // Whether I is on the right of the picture, if I and J are the two.
+    fn turned(&self, i: usize, j: usize) -> Option<bool> {
+        let [a, b] = self.seats;
+        if (i, j) == (a, b) { Some(self.swapped) } else { ((i, j) == (b, a)).then_some(!self.swapped) }
+    }
 }
 
 pub struct Melee {
@@ -65,6 +93,11 @@ pub struct Melee {
     pub blows: Vec<Blow>,
     // Online players cannot stop the clock.
     pub online: bool,
+    // The entrances of the disc before the first round.
+    pub opening: [Option<Clip>; SEATS],
+    pub duel: Option<Duel>,
+    // Who stood on the tick before.
+    stood: [bool; SEATS],
 }
 
 fn places(arena: usize) -> [Vec2; SEATS] {
@@ -103,12 +136,58 @@ impl Melee {
         }
         let right = (at[1] - at[0]).normalize_or(Vec2::X);
         let lens = Lens { mid: Vec2::ZERO, right, width: 2.4 };
-        let mut m = Self { f, seats, rule, grips: vec![], wins: [0; SEATS], lens, blows: vec![], online: false };
+        let mut m = Self {
+            f,
+            seats,
+            rule,
+            grips: vec![],
+            wins: [0; SEATS],
+            lens,
+            blows: vec![],
+            online: false,
+            opening: Default::default(),
+            duel: None,
+            stood: [true; SEATS],
+        };
         for i in 0..SEATS {
             m.seats[i].player.by = ids[i ^ 1];
             m.seats[i].player.locked = m.toward(i);
         }
         m
+    }
+
+    /// Begins with the entrance of each fighter, one after another.
+    pub fn open(&mut self, clips: [Option<Clip>; SEATS]) {
+        self.opening = clips;
+        self.f.phase = Phase::Intro(0);
+    }
+    pub fn span(&self, i: usize) -> u16 {
+        self.opening[i].as_ref().map_or(120, |c| c.frames.clamp(1, 1200))
+    }
+    /// Whose entrance is on, and its tick.
+    pub fn entrance(&self) -> Option<(usize, u16)> {
+        let Phase::Intro(mut n) = self.f.phase else { return None };
+        for i in 0..SEATS {
+            if n < self.span(i) {
+                return Some((i, n));
+            }
+            n -= self.span(i);
+        }
+        None
+    }
+    // A press of any player goes on to the next entrance.
+    fn introduce(&mut self, input: &Input) {
+        let Phase::Intro(n) = self.f.phase else { return };
+        let mut skip = !self.online && input.keys.iter().any(|v| v.1 == Key::Start);
+        for (s, &pad) in self.seats.iter_mut().zip(&input.pads) {
+            skip |= !s.cpu && pad & !s.previous & 15 != 0;
+            s.previous = pad;
+        }
+        let left = self.entrance().map_or(1, |(i, t)| if skip { self.span(i) - t } else { 1 });
+        self.f.phase = Phase::Intro(n.saturating_add(left));
+        if self.entrance().is_none() {
+            self.f.phase = Phase::Ready(READY);
+        }
     }
 
     pub fn book(&self, i: usize) -> &Book {
@@ -149,11 +228,16 @@ impl Melee {
         f.previous = [a.previous, b.previous];
         f.cpu = [a.command, b.command];
         f.think = [a.think, b.think];
-        f.swapped = (b.player.pos - a.player.pos).dot(self.lens.right) < 0.;
+        let duel = self.duel.and_then(|d| Some((d, d.turned(i, j)?)));
+        f.swapped = duel.map_or_else(|| (b.player.pos - a.player.pos).dot(self.lens.right) < 0., |d| d.1);
         f.pair = None;
-        f.settle = None;
-        f.tracking = None;
+        f.settle = duel.and_then(|d| d.0.settle);
+        f.tracking = duel.and_then(|d| d.0.tracking);
         let out = act(f);
+        if let (Some(d), Some((_, turned))) = (&mut self.duel, duel) {
+            d.swapped ^= f.swapped != turned;
+            (d.settle, d.tracking) = (f.settle, f.tracking);
+        }
         for (seat, k) in [(i, 0), (j, 1)] {
             let s = &mut self.seats[seat];
             s.player = f.players[k];
@@ -282,7 +366,7 @@ impl Melee {
                 if f.grab(0, press[j])
                     && let Some(pair) = f.pair
                 {
-                    f.throw_frame(pair, 0);
+                    f.throw_frame(pair, [0; 2]);
                 }
                 f.pair.take()
             });
@@ -293,12 +377,12 @@ impl Melee {
         }
     }
 
-    fn hold(&mut self, press: [u16; SEATS]) {
+    fn hold(&mut self, pads: [u16; SEATS]) {
         for mut g in std::mem::take(&mut self.grips) {
             let hp = self.seats[g.victim].player.hp;
             let pair = self.couple(g.attacker, g.victim, |f| {
                 f.pair = Some(g.pair);
-                f.throw_frame(g.pair, press[g.victim]);
+                f.throw_frame(g.pair, [pads[g.attacker], pads[g.victim]]);
                 f.pair.take()
             });
             let damage = hp.saturating_sub(self.seats[g.victim].player.hp);
@@ -332,7 +416,8 @@ impl Melee {
         let press: [u16; SEATS] = std::array::from_fn(|i| pads[i] & !self.seats[i].previous);
         let frozen = self.f.freeze > 0;
         for i in 0..SEATS {
-            let side = usize::from(self.toward(i).dot(self.lens.right) < 0.);
+            let turned = self.duel.and_then(|d| d.turned(i, self.seats[i].foe));
+            let side = usize::from(turned.unwrap_or_else(|| self.toward(i).dot(self.lens.right) < 0.));
             self.seats[i].player.queue(pads[i], press[i], side, frozen);
             self.seats[i].previous = pads[i];
         }
@@ -340,7 +425,7 @@ impl Melee {
             self.f.freeze -= 1;
             return;
         }
-        self.hold(press);
+        self.hold(pads);
         let prior = self.seats.map(|s| s.player);
         let gripped: [bool; SEATS] = std::array::from_fn(|i| self.held(i).is_some());
         for i in 0..SEATS {
@@ -380,7 +465,63 @@ impl Melee {
         }
     }
 
+    /// Whether the picture of the group has to show I.
+    pub fn shown(&self, i: usize) -> bool {
+        self.alive(i) || self.duel.is_some_and(|d| d.fallen == Some(i))
+    }
+
+    // Once two opponents remain, F follows them like the fighters of a duel.
+    fn face_off(&mut self) -> bool {
+        let now = std::array::from_fn(|i| self.alive(i));
+        let stood = std::mem::replace(&mut self.stood, now);
+        if self.duel.is_none() {
+            let mut left = (0..SEATS).filter(|&i| self.alive(i));
+            let (Some(a), Some(b), None) = (left.next(), left.next(), left.next()) else { return false };
+            // A throw on the one who fell runs to its end first.
+            if !self.enemies(a, b) || self.held(a).is_some() || self.held(b).is_some() {
+                return false;
+            }
+            let across = (self.seats[b].player.pos - self.seats[a].player.pos).dot(self.lens.right);
+            let Lens { mid, right, width } = self.lens;
+            let tracking = Tracking {
+                mid,
+                width,
+                right,
+                heading: right,
+                orbit: false,
+                sweep: 0,
+                rise: 0.,
+                distance: Fight::camera_distance(width),
+                height: 1.14,
+                pitch: 0.04,
+            };
+            self.duel = Some(Duel {
+                seats: if across < 0. { [b, a] } else { [a, b] },
+                age: 0,
+                fallen: (0..SEATS).find(|&i| stood[i] && !self.alive(i)),
+                swapped: false,
+                settle: None,
+                tracking: Some(tracking),
+            });
+        }
+        let Some(mut d) = self.duel else { return false };
+        let pair = self.held(d.seats[0]).map(|g| Pair { attacker: usize::from(g.attacker == d.seats[1]), ..g.pair });
+        let f = &mut self.f;
+        f.players = d.seats.map(|i| self.seats[i].player);
+        (f.pair, f.swapped, f.settle, f.tracking) = (pair, d.swapped, d.settle, d.tracking);
+        f.track_camera();
+        d.tracking = f.tracking;
+        d.age = d.age.saturating_add(1);
+        let (mid, width) = f.framing();
+        self.lens = Lens { mid, right: f.screen_axis(), width };
+        self.duel = Some(d);
+        true
+    }
+
     fn follow(&mut self) {
+        if self.face_off() {
+            return;
+        }
         let shown: Vec<Vec2> = (0..SEATS).filter(|&i| self.alive(i)).map(|i| self.seats[i].player.pos).collect();
         if shown.is_empty() {
             return;
@@ -418,6 +559,7 @@ impl Melee {
         next.f.difficulty = self.f.difficulty;
         next.f.goal = self.f.goal;
         next.f.broken = self.f.broken;
+        next.f.cracked = self.f.cracked;
         next.f.seed = self.f.seed;
         next.f.round = self.f.round.saturating_add(1);
         next.wins = self.wins;
@@ -449,7 +591,7 @@ impl Melee {
             if over && key(Key::Start) {
                 return Event::Continue;
             }
-            if input.blurred || key(Key::Start) && !matches!(self.f.phase, Phase::Result(_)) {
+            if input.blurred || key(Key::Start) && !matches!(self.f.phase, Phase::Result(_) | Phase::Intro(_)) {
                 self.f.paused = true;
                 self.f.menu = ranked::Menu::default();
                 return Event::None;
@@ -466,7 +608,7 @@ impl Melee {
             }
         }
         match self.f.phase {
-            Phase::Intro(_) => self.f.phase = Phase::Ready(READY),
+            Phase::Intro(_) => self.introduce(input),
             Phase::Ready(n) => {
                 self.f.phase = if n <= 1 { Phase::Play } else { Phase::Ready(n - 1) };
                 for s in &mut self.seats {
@@ -498,10 +640,10 @@ impl Melee {
                 if n >= 50
                     && let Some(team) = self.winner()
                 {
-                    for s in self.seats.iter_mut().filter(|s| s.team == team && s.player.hp > 0) {
-                        if matches!(s.player.action, Action::Idle) {
-                            s.player.locked = s.player.facing(s.player.locked);
-                            s.player.set(Action::Win);
+                    let held: [bool; SEATS] = std::array::from_fn(|i| self.held(i).is_some());
+                    for (s, _) in self.seats.iter_mut().zip(held).filter(|(s, held)| s.team == team && !held) {
+                        if s.player.hp > 0 {
+                            s.player.celebrate(&self.f.data.fighters[s.player.origin()]);
                         }
                     }
                 }
@@ -524,6 +666,7 @@ impl Melee {
             h.player(&s.player);
             h.add(s.foe as u32 | u32::from(s.previous) << 8);
         }
+        h.add(self.duel.map_or(0, |d| 1 + u32::from(d.swapped)));
         h.add(self.f.seed);
         h.add(self.f.ticks);
         h.add(u32::from(self.f.time) << 8 | self.grips.len() as u32);

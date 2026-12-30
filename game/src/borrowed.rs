@@ -83,6 +83,10 @@ impl Rules {
             seen: None,
         }
     }
+    /// Somebody of the crowd, who never stands before the lens.
+    pub(super) fn person(self) -> Self {
+        Self { front: true, ..self }
+    }
     pub(super) fn solid(self, solid: bool) -> Self {
         Self { solid, ..self }
     }
@@ -113,7 +117,7 @@ impl Rules {
     }
 
     /// How much of the part shows, 0 to 1.
-    pub(super) fn opacity(&self, s: &Scene, centre: Option<Vec2>, plane: Option<(Vec2, Vec2)>) -> f32 {
+    pub(super) fn opacity(&self, s: &Scene, centre: Option<Vec2>, plane: Option<(Vec2, Vec2)>, wide: f32) -> f32 {
         let eye = Vec3::from(s.eye);
         if let (true, Some(at), Some((mid, toward))) = (self.front, centre, plane) {
             let d = at - mid;
@@ -125,6 +129,9 @@ impl Rules {
         if let Some([x, z, a, b]) = self.angle {
             let back = eye - Vec3::from(s.target);
             let d = Vec2::new(back.x, back.z).normalize_or_zero().dot(Vec2::new(x, z).normalize_or_zero());
+            // A front goes when the lens looks past it. Here the picture
+            // still shows it at its edge then.
+            let d = if a > b { (d.clamp(-1., 1.).acos() - wide).max(0.).cos() } else { d };
             f = ramp(d, a, b);
         }
         if let Some([x, y, z, near, far]) = self.distance
@@ -277,22 +284,38 @@ pub(super) fn shadow(air: Option<&Air>) -> ([f32; 3], f32) {
     })
 }
 
-pub(super) fn state(name: &str, props: &[Prop]) -> Option<State> {
-    let Some(id) = scenery::id(name) else { return Some(State::Always) };
-    let hidden = name.contains("DRWOFF");
-    let find =
-        |list: fn(&Prop) -> &Vec<u16>| props.iter().take(32).position(|p| list(p).contains(&id)).map(|k| k as u8);
+pub(super) fn states(name: &str, props: &[Prop]) -> Vec<State> {
+    let Some(id) = scenery::id(name) else { return vec![State::Always] };
+    let props = &props[..props.len().min(32)];
     // Props of one kind share their fragments.
-    let throws = props.iter().take(32).enumerate().filter(|(_, p)| p.pieces.contains(&id));
-    let pool = throws.fold(0, |all, (k, _)| all | 1 << k);
-    if pool != 0 {
-        let home = find(|p| &p.intact).map_or(pool, |k| 1 << k);
-        return Some(State::Piece(pool, if hidden { 0 } else { home }));
-    }
-    if hidden {
-        return find(|p| &p.broken).map(State::Broken);
-    }
-    Some(find(|p| &p.intact).map_or(State::Always, State::Intact))
+    let bits = |list: fn(&Prop) -> &Vec<u16>| -> u32 {
+        props.iter().enumerate().filter(|(_, p)| list(p).contains(&id)).map(|(k, _)| 1 << k).sum()
+    };
+    let (chips, pieces) = (bits(|p| &p.chips), bits(|p| &p.pieces));
+    let thrown = (chips | pieces != 0).then_some(State::Piece(chips, pieces));
+    let find = |list, state: fn(u8) -> State| match bits(list) {
+        0 => None,
+        set => Some(state(set.trailing_zeros() as u8)),
+    };
+    let home = if name.contains("DRWOFF") {
+        find(|p| &p.broken, State::Broken).or(find(|p| &p.cracked, State::Cracked))
+    } else {
+        find(|p| &p.intact, State::Intact)
+            .or(find(|p| &p.fresh, State::Fresh))
+            .or(Some(thrown.map_or(State::Always, |_| State::Whole(chips | pieces))))
+    };
+    home.into_iter().chain(thrown).collect()
+}
+
+/// Whether what stops the lens here comes from the other game's arena.
+pub(super) fn walled(data: &crate::book::Combat, arena: usize) -> bool {
+    data.solid.get(arena).is_some_and(|s| !s.is_empty())
+}
+
+/// How far this picture reaches past the side of the original's, an angle.
+pub(super) fn wide(fov: f32, aspect: f32) -> f32 {
+    let half = ((fov * 0.5).tan() * aspect.clamp(0.25, 10.)).atan();
+    (half - 25_f32.to_radians()).clamp(0., 0.4)
 }
 
 /// How far the view is free from the middle of the fight to the eye.
@@ -324,6 +347,23 @@ mod tests {
     fn fades_run_both_ways() {
         assert_eq!([4., 5., 6., 9.].map(|v| ramp(v, 4., 6.)), [1., 0.5, 0., 0.]);
         assert_eq!([1., 2., 3., 4.].map(|v| ramp(v, 3., 1.)), [0., 0.5, 1., 1.]);
+    }
+
+    #[test]
+    fn a_front_stays_in_a_wider_picture() {
+        // Seen until the lens turns 109 degrees away, then its other side.
+        let part = |angle| Rules { solid: true, angle: Some(angle), ..Rules::read(&Value::Null, &Value::Null) };
+        let front = part([1., 0., 104_f32.to_radians().cos(), 114_f32.to_radians().cos()]);
+        let back = part([1., 0., 114_f32.to_radians().cos(), 104_f32.to_radians().cos()]);
+        let shown = |part: &Rules, turn: f32, wide| {
+            let eye = Vec2::from_angle(turn.to_radians()) * 4.;
+            part.opacity(&Scene::new([eye.x, 1., eye.y], [0., 1., 0.], 0.7), None, None, wide)
+        };
+        let much = wide(2. * (25_f32.to_radians().tan() * 0.75).atan(), 20. / 9.);
+        assert!((0.2..0.3).contains(&much) && wide(0.7, 4. / 3.) < 0.02);
+        assert_eq!([100., 107., 112.].map(|t| shown(&front, t, 0.)), [1., 1., 0.]);
+        assert_eq!([112., 120., 126.].map(|t| shown(&front, t, much)), [1., 1., 0.]);
+        assert_eq!([107., 112.].map(|t| shown(&back, t, much)), [0., 1.]);
     }
 
     #[test]
@@ -366,20 +406,35 @@ mod tests {
 
     #[test]
     fn numbered_nodes_follow_the_break_scripts() {
-        let prop =
-            |intact, broken| Prop { min: [0.; 2], max: [0.; 2], height: 1., intact, broken, pieces: vec![9, 301] };
-        let props = [prop(vec![3, 9], vec![4]), prop(vec![5], vec![])];
+        let prop = |intact, broken| Prop { height: 1., intact, broken, pieces: vec![9, 301], ..Default::default() };
+        let tough =
+            Prop { tough: true, fresh: vec![20], cracked: vec![21], chips: vec![22, 23], ..prop(vec![23], vec![]) };
+        let props = [prop(vec![3, 9], vec![4]), prop(vec![5], vec![]), tough];
         for (name, want) in [
-            ("t4", Some(State::Always)),
-            ("t4_DSNID3", Some(State::Intact(0))),
-            ("t4_DSNID4_DRWOFF", Some(State::Broken(0))),
-            ("t4_DSNID9", Some(State::Piece(3, 1))),
-            ("t4_DSNID301_DRWOFF", Some(State::Piece(3, 0))),
-            ("t4_DSNID77_DRWOFF", None),
-            ("t4_DSNID77", Some(State::Always)),
+            ("t4", vec![State::Always]),
+            ("t4_DSNID3", vec![State::Intact(0)]),
+            ("t4_DSNID4_DRWOFF", vec![State::Broken(0)]),
+            ("t4_DSNID9", vec![State::Intact(0), State::Piece(0, 7)]),
+            ("t4_DSNID301", vec![State::Whole(7), State::Piece(0, 7)]),
+            ("t4_DSNID301_DRWOFF", vec![State::Piece(0, 7)]),
+            ("t4_DSNID77_DRWOFF", vec![]),
+            ("t4_DSNID77", vec![State::Always]),
+            ("t4_DSNID20", vec![State::Fresh(2)]),
+            ("t4_DSNID21_DRWOFF", vec![State::Cracked(2)]),
+            ("t4_DSNID22_DRWOFF", vec![State::Piece(4, 0)]),
+            ("t4_DSNID23", vec![State::Intact(2), State::Piece(4, 0)]),
         ] {
-            assert_eq!(state(name, &props), want, "{name}");
+            assert_eq!(states(name, &props), want, "{name}");
         }
+        // A part of a cracked object stays while its chips fly.
+        let mut wear = Wear { cracked: 4, burst: Some((Vec3::ZERO, Vec2::X, 0)), prop: 2, ..Default::default() };
+        let shown = |wear: &Wear| -> Vec<bool> {
+            let all = [State::Fresh(2), State::Cracked(2), State::Intact(2), State::Piece(4, 0), State::Piece(0, 4)];
+            all.map(|s| wear.shows(s)).to_vec()
+        };
+        assert_eq!(shown(&wear), [false, true, true, true, false]);
+        wear.broken = 4;
+        assert_eq!(shown(&wear), [false, false, false, false, true]);
     }
 
     #[test]

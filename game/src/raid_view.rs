@@ -80,6 +80,7 @@ impl View {
                         intact: b.intact.clone(),
                         broken: b.broken.clone(),
                         pieces: b.pieces.clone(),
+                        ..Default::default()
                     })
                     .collect();
                 let nodes = |o: &crate::force::Object| match o.open {
@@ -146,6 +147,7 @@ impl View {
         let sight = batch::Sight::new(s, aspect);
         let stage = self.slots[0].as_mut().context("missing stage")?;
         stage.sight = batch::Sight::new(s, aspect);
+        stage.wide = borrowed::wide(s.fov, aspect);
         let objects = r.rules.stage.objects.iter().zip(&r.rules.doors);
         stage.doors = objects
             .map(|(o, d)| {
@@ -162,9 +164,15 @@ impl View {
             (Vec3::new(at.x, up + 0.9, at.y), way, r.f.ticks.wrapping_sub(tick))
         });
         let prop = r.burst.map_or(0, |b| b.0.min(31) as u8);
-        let wear = Wear { broken: r.f.broken, burst: burst.filter(|b| b.2 < scenery::FLIGHT), prop };
+        let wear =
+            Wear { broken: r.f.broken, burst: burst.filter(|b| b.2 < scenery::FLIGHT), prop, ..Default::default() };
         stage.stage(s, None, wear)?;
 
+        let lead = &r.seats[r.lead()];
+        let who = |i: usize| data.flair(r.seats[i].player.fighter, data.model(g.raid_pick(r, i)));
+        // The soldiers have no effects of their own.
+        let cast: Vec<_> = (0..HEROES).chain([BOSS]).filter(|&i| r.seats[i].present).map(who).collect();
+        self.flashes.begin(data, &cast, r.f.arena, r.f.ticks, lead.player.pos)?;
         let mut placed = Vec::with_capacity(BOSS + 1);
         for (i, seat) in r.seats.iter().enumerate().take(BOSS + 1) {
             let blinks = seat.down > 120 && i >= HEROES && i != BOSS && seat.down / 3 % 2 == 0;
@@ -191,6 +199,21 @@ impl View {
             }
             self.troop.drawn[i] = Some((slot, seat.age));
             let (bones, head, sample) = self.stance(data, r, i, slot)?;
+            if i < HEROES || i == BOSS {
+                let model = self.slots[slot].as_ref().context("missing fighter")?;
+                let joints = flashes::joints(&model.data, &bones);
+                let p = &seat.player;
+                let doing = match r.held(i) {
+                    Some(grip) => {
+                        let (side, other) = if i == grip.attacker { (0, seat.foe) } else { (1, grip.attacker) };
+                        let throw = &r.book(grip.attacker).throws[grip.pair.hand];
+                        let other = r.seats.get(other).map_or(usize::MAX, |s| s.player.fighter);
+                        Some(Doing::held(throw, grip.pair.hand, grip.pair.frame, side, [who(i), other]))
+                    }
+                    None => Doing::of(p, r.book(i), &data.combat.fighters[p.origin()], [who(i), p.origin()]),
+                };
+                self.flashes.watch(&data.combat.flashes, i.min(HEROES), doing, &joints, p.facing(r.toward(i)));
+            }
             placed.push((i, slot, bones, head, sample));
         }
         let heads: Vec<_> = placed.iter().map(|p| (p.0, p.3)).collect();
@@ -201,7 +224,11 @@ impl View {
             if i < HEROES || i == BOSS {
                 let aim = gaze::aim(&seat.player, own, head(seat.foe).map(gaze::Head::focus));
                 model.poser.gaze.apply(&model.data, &mut bones, aim, sample, Playback::Live);
-                model.drape(data.model(g.raid_pick(r, i)), &mut bones, sample, Playback::Live)?;
+                let costume = data.model(g.raid_pick(r, i));
+                model.drape(costume, &mut bones, sample, Playback::Live)?;
+                if let Some(rig) = &costume.loose {
+                    self.flashes.glow(&data.combat.flashes, who(i), &rig.aura, &model.data, &bones);
+                }
             }
             // Charged fists glow.
             let glow = seat.charge > 0 && (seat.charge > 120 || (seat.charge / 6).is_multiple_of(2));
@@ -213,12 +240,13 @@ impl View {
             let up = r.seats[r.lead()].floor;
             sparks(s, crate::fight::Impact { height: h.height + up, ..h }, false);
         }
+        self.flashes.struck(&data.combat.flashes, r.f.impact, lead.floor);
+        self.flashes.draw(&data.combat.flashes, s)?;
         if let Some(hit) = r.f.thud {
             let up = r.seats[hit.side.min(BOSS)].floor;
             scenery::dust(s, crate::fight::walls::Thud { height: hit.height + up, ..hit }, r.f.ticks);
         }
         let (toward, dark) = borrowed::shadow(Some(air));
-        let lead = &r.seats[r.lead()];
         let at = |v: &Seat| [v.player.pos.x, lead.floor, v.player.pos.y];
         let near = |v: &&Seat| v.present && v.player.pos.distance(lead.player.pos) < 5.;
         let far = |v: &&Seat| (v.player.pos.distance(lead.player.pos) * 100.) as i32;

@@ -2,13 +2,16 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Rebuild your pak from the disc for version 0.9.0.** The builder now uses pak data version 7, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 15, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
+**Rebuild your pak from the disc.** The builder now uses pak data version 8, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 17, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
 
-- An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects and music, and [Tekken Force](#tekken-force) with all four stages. See [the Tekken 4 disc](#tekken-4-disc).
+- An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects and music that ends with a knockout, and [Tekken Force](#tekken-force) with all four stages. See [the Tekken 4 disc](#tekken-4-disc).
 - An optional **Tekken Tag Tournament** disc adds seven fighters, with Angel as a costume of Devil and Alex as one of Roger Jr. See [the Tekken Tag disc](#tekken-tag-tournament-disc).
 - An optional **Tekken 3** disc adds Gon and Dr. Bosconovitch. See [the Tekken 3 disc](#tekken-3-disc).
 - Devil Within has a playable opening encounter for one to four players and a free camera for all five stages. See [controls and room list](#tekken-devil-within).
-- VS Battle plays disc camera, face, hand, speech and subtitle tracks for both entrances. The camera follows launches and lateral movement, fighters track their opponent, and loose clothing moves during fights, Story scenes and gallery playback.
+- VS Battle and 4 Players play disc camera, face, hand, speech and subtitle tracks for the entrance of every fighter. The camera follows launches and lateral movement, fighters track their opponent, and loose clothing moves during fights, Story scenes and gallery playback.
+- Hard falls and slams crack the floor and the ice, and hits into the wall break the objects of the arena.
+- Every fighter of Tekken 5 shows their own effect on strong hits, such as the fire of Paul and the lightning of Jin and Kazuya, and moves show theirs at the hands and feet. Pictures, sizes and timing come from the disc. The guests from Tekken Tag Tournament and Tekken 3 show those of their own discs, and lights burn around Unknown's wolf.
+- Combat format 17 adds stances with their own movement and attacks, attacks out of a sidestep, throws out of strings, throws on crouching, lying and falling opponents, Devil Jin’s lasers and the fire of Jinpachi. Throws lead into their follow-ups, a run ends in a tackle, fighters kick from the floor and with the back turned, and a short hop and every jump have their own attacks. Yoshimitsu’s sword has its real reach.
 - Combat format 11 adds Hwoarang’s right stance and follow-ups. Press both kicks together to switch stances. Hold back through a forward right kick to stay in left stance.
 - Arcade Battle uses opponent names, ranks and costume palettes. Story Battle includes rival routes, narrated prologues, animated encounters and character endings. The [combat notes](docs/combat.md) cover PCSX2 comparisons and remaining differences.
 
@@ -164,7 +167,9 @@ The engine saves each fighter's rank and match record locally, along with the go
 
 Tekken 5 has no such mode, so its rules are our own. The pages follow the original ones. Choose **2 vs 2** or **Free for all** in the list. Left and Right set the number of players there. Then come the fighters, the stage and the VS screen. The first player chooses for every seat, as in VS Battle. A press on controllers two to four while the fighters are chosen gives that seat a cursor of its own, and **Back** returns it to the CPU. Seats one and three form the red team, two and four the blue. The first two have the life gauges of the disc, the others the same ones in a smaller size.
 
-Every fighter faces the closest living enemy and turns to another when it comes clearly closer. Moves hit every enemy in reach and pass through partners. A guard covers the front only. Others cannot interrupt a throw. The last team standing takes the round, and two rounds win the match. When time runs out, the side with more fighters standing wins, then the side with more life.
+The entrances of all four fighters come first. Press Start or an attack to go on to the next one. At the end every winner who still stands celebrates.
+
+Every fighter faces the closest living enemy and turns to another when it comes clearly closer. Moves hit every enemy in reach and pass through partners. A guard covers the front only. Others cannot interrupt a throw. The last team standing takes the round, and two rounds win the match. When time runs out, the side with more fighters standing wins, then the side with more life. When only two opponents are left, the camera moves in and shows them as in VS Battle.
 
 ### Network play
 
@@ -201,7 +206,7 @@ In Freestyle and VS CPU Training, Up and Down move one command and Left and Righ
 | Punch | U / I | 1 / 2 |
 | Kick | J / K | 3 / 4 |
 | Basic throws | U + J or I + K | 1 + 3 or 2 + 4 |
-| Break a basic front throw | U or I as the grab starts | 1 or 2 as the grab starts |
+| Break a basic front throw | U against U + J, I against I + K, as the grab starts | 1 against 1 + 3, 2 against 2 + 4, as the grab starts |
 | Guard / low guard | Neutral or away / Down + away | Neutral or away / Down + away |
 | Pause or resume | Enter | Start |
 | Confirm a pause menu choice | J / K | 3 / 4 |

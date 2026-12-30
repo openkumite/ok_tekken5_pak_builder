@@ -75,51 +75,22 @@ pub(super) fn place(data: &Catalog, n: usize) -> [f32; 2] {
 pub(super) fn face_size(data: &Catalog) -> f32 {
     (13. / data.columns() as f32).min(1.)
 }
-fn glyph(c: char) -> Option<(u16, u16, u16, u16)> {
-    // Ink bounds within texture 12/2, excluding the outline.
-    let x = match c {
-        'V' => return Some((147, 54, 10, 9)),
-        'B' => 162,
-        'C' => 176,
-        'P' => 190,
-        'R' => 204,
-        'A' => 220,
-        'D' => 234,
-        'M' => 248,
-        'G' => 262,
-        'S' => 296,
-        'T' => 310,
-        'U' => 324,
-        'X' => 338,
-        'Y' => 363,
-        'O' => 378,
-        'Q' => 396,
-        'E' => 436,
-        'F' => 449,
-        'J' => 462,
-        'L' => 475,
-        'Z' => 488,
-        'I' => return Some((288, 56, 2, 8)),
-        'W' => return Some((88, 43, 14, 9)),
-        'K' => return Some((47, 43, 11, 9)),
-        'N' => return Some((165, 43, 11, 9)),
-        'H' => return Some((489, 43, 11, 9)),
-        '0' => return Some((378, 55, 10, 10)),
-        '1' => return Some((44, 56, 2, 8)),
-        '3' => return Some((410, 55, 10, 10)),
-        '4' => return Some((3, 43, 10, 9)),
-        '5' => return Some((92, 55, 10, 10)),
-        '6' => return Some((105, 55, 10, 10)),
-        '7' => return Some((119, 55, 10, 10)),
-        '8' => return Some((133, 55, 10, 10)),
-        '9' => return Some((423, 55, 10, 10)),
-        ':' => return Some((222, 67, 3, 9)),
-        '(' => return Some((14, 55, 4, 10)),
-        ')' => return Some((22, 55, 4, 10)),
-        '2' => return Some((77, 56, 10, 8)),
-        _ => return None,
-    };
-    Some((x, 56, if x >= 410 { 9 } else { 10 }, 8))
+// Texture 12/2 holds this alphabet twice, and its letters start on different
+// rows. Entries give x, the first row of ink and the width without the outline.
+// Those of the larger alphabet are nine rows high.
+const CHARS: &str = "0123456789():ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+#[rustfmt::skip]
+const GLYPHS: [(u16, u16, u16); CHARS.len()] = [
+    (378,55,10), (319,41,4), (77,56,10), (410,56,10), (3,44,10), (92,56,10), (105,56,10),
+    (119,56,10), (133,56,10), (423,56,10), (14,57,4), (22,57,4), (222,67,3), (414,43,11),
+    (162,56,10), (176,56,10), (17,44,11), (436,56,9), (449,56,9), (32,44,11), (489,43,11),
+    (288,56,2), (462,56,9), (47,44,11), (475,56,9), (429,43,11), (165,43,11), (378,55,10),
+    (190,56,10), (396,56,10), (204,56,10), (296,56,10), (310,56,10), (324,56,10), (147,54,10),
+    (88,43,14), (341,55,11), (363,55,11), (488,56,9),
+];
+const INK: f32 = 9.;
+fn glyph(c: char) -> Option<(u16, u16, u16)> {
+    CHARS.find(c).map(|i| GLYPHS[i])
 }
 impl Screen {
     pub(super) fn letters(&mut self, x: f32, y: f32, s: &str, color: Color, align: Align) {
@@ -127,7 +98,7 @@ impl Screen {
     }
     pub(super) fn spaced_letters(&mut self, x: f32, y: f32, s: &str, color: Color, align: Align, spacing: f32) {
         let advance = |c: char| {
-            if c.is_ascii_digit() { 28. } else { glyph(c).map_or(14., |(_, _, w, _)| f32::from(w) * 2.08 + spacing) }
+            if c.is_ascii_digit() { 28. } else { glyph(c).map_or(14., |(_, _, w)| f32::from(w) * 2.08 + spacing) }
         };
         let width = s.chars().map(advance).sum::<f32>();
         let mut x = match align {
@@ -136,9 +107,10 @@ impl Screen {
             Align::Right => x - width,
         };
         for c in s.chars() {
-            if let Some((u, v, w, h)) = glyph(c) {
-                let uv = [(u - 2) as f32 / 504., (v - 1) as f32 / 80., (w + 4) as f32 / 504., (h + 2) as f32 / 80.];
-                let r = [x - 4. + if c == '1' { 8. } else { 0. }, y - 14., (w + 4) as f32 * 2.08, 27.];
+            if let Some((u, v, w)) = glyph(c) {
+                // One more row above and below for the outline.
+                let uv = [(u - 2) as f32 / 504., (v - 1) as f32 / 80., (w + 4) as f32 / 504., (INK + 2.) / 80.];
+                let r = [x - 4. + if c == '1' { 6. } else { 0. }, y - 14., (w + 4) as f32 * 2.08, (INK + 2.) * 2.7];
                 self.image(FONT, r, uv, color);
             } else if c != ' ' {
                 self.label(x, y, 29., Align::Left, color, c.to_string());
@@ -539,5 +511,30 @@ impl Screen {
         self.letters(918., 902., "NEXT", WHITE, Align::Left);
         self.body(1052., 905., 20., Align::Left, WHITE, "START");
         self.letters(1241., 902., "SKIP", WHITE, Align::Right);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Letters of one line must neither jump nor lose a row.
+    #[test]
+    fn the_letters_of_the_menus_stand_on_one_line() -> anyhow::Result<()> {
+        if crate::view::tests::disc_catalog()?.is_none() {
+            return Ok(());
+        }
+        let sheet = image::load_from_memory(&crate::view::read("t5/textures/0012_02.png")?)?.to_rgba8();
+        for (c, (u, v, w)) in CHARS.chars().zip(GLYPHS).filter(|(c, _)| *c != ':') {
+            let ink = |y: u16| {
+                (u..u + w).any(|x| {
+                    let [r, g, b, a] = sheet.get_pixel(x.into(), y.into()).0;
+                    r.max(g).max(b) > 130 && a > 130
+                })
+            };
+            assert!((v..v + INK as u16).all(ink), "{c} has a gap");
+            assert!(!ink(v - 1) && !ink(v + INK as u16), "{c} is cut");
+        }
+        Ok(())
     }
 }

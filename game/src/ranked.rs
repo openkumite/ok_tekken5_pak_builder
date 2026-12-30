@@ -63,6 +63,7 @@ pub struct Frame {
     pub impact: Option<Impact>,
     pub thud: Option<walls::Thud>,
     pub broken: u32,
+    pub cracked: u32,
     pub swapped: bool,
     settle: Option<(Vec2, u32)>,
     tracking: Option<Tracking>,
@@ -228,6 +229,7 @@ impl Fight {
                     c.prerequisites.is_empty()
                         && c.defensive().is_some_and(|r| {
                             r.setup == 0
+                                && r.start == 0
                                 && !r.pads.is_empty()
                                 && gap <= (f32::from(r.distance) * 0.001).clamp(0.9, 2.5) + 0.05
                         })
@@ -262,6 +264,7 @@ impl Fight {
         f.impact = sample.impact;
         f.thud = sample.thud;
         f.broken = sample.broken;
+        f.cracked = sample.cracked;
         Some(f)
     }
     pub fn frame(&self) -> Frame {
@@ -273,6 +276,7 @@ impl Fight {
             impact: self.impact,
             thud: self.thud,
             broken: self.broken,
+            cracked: self.cracked,
             swapped: self.swapped,
             settle: self.settle,
             tracking: self.tracking,

@@ -361,6 +361,7 @@ impl Session {
         }
         m.f.controls = self.controls;
         m.f.difficulty = self.difficulty.min(DIFFICULTIES.len() - 1) as u8;
+        m.open(p.picks.map(|p| data.arcade.poses(p.id, 0).intro));
         self.arena = p.arena;
         p.melee = Some(m);
     }
@@ -388,6 +389,7 @@ impl Session {
             let mut f = Fight::new(Mode::Versus, [ids[0], ids[1]], data.combat.clone(), self.arena);
             f.poses = self.picks.map(|p| data.arcade.poses(p.id, 0));
             f.set_seed(setup.seed);
+            f.phase = Phase::Intro(0);
             self.game = Some(f);
             self.go(Page::Battle);
         } else {
@@ -395,6 +397,7 @@ impl Session {
             let mut m = Melee::new(rule, ids, setup.human.map(|h| !h), data.combat.clone(), self.arena);
             m.f.set_seed(setup.seed);
             m.online = true;
+            m.open(setup.picks.map(|p| data.arcade.poses(p.id, 0).intro));
             self.party.melee = Some(m);
             self.go(Page::Melee);
         }
@@ -451,6 +454,7 @@ impl Session {
                 f.finished().then_some(f.phase)
             } else if let Some(m) = &mut self.party.melee {
                 audio::melee(m, &step);
+                audio::entrance(data, m);
                 m.finished().then_some(m.f.phase)
             } else {
                 None
@@ -473,6 +477,9 @@ impl Session {
         let Some(m) = &mut self.party.melee else { return self.go(Page::Menu) };
         let paused = m.f.paused;
         let event = audio::melee(m, input);
+        if !paused && !m.f.paused && event == Event::None {
+            audio::entrance(data, m);
+        }
         if paused != m.f.paused {
             sdk::duck(m.f.paused);
             sdk::release_keys();
@@ -493,7 +500,7 @@ impl Session {
 }
 impl Fight {
     // The two CPU seats of an online match must not repeat every time.
-    fn set_seed(&mut self, seed: u32) {
+    pub(crate) fn set_seed(&mut self, seed: u32) {
         self.reseed(seed);
         self.difficulty = 1;
         self.controls = [fight::ranked::Settings::new(1); 2];

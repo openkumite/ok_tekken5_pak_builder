@@ -21,7 +21,24 @@ impl Footwork {
         {
             self.state = s.state;
             self.frame = 0;
+        } else if let Some(m) = b.strikes.get(&id).filter(|m| m.rest != 0 && b.states.contains_key(&m.rest)) {
+            self.state = m.rest;
+            self.frame = 0;
         }
+    }
+    /// Begin in a stance, as some recordings do.
+    pub fn at(state: u16) -> Self {
+        Self { state, ..Default::default() }
+    }
+    /// The current stance of one's own, or a clip that leads through it.
+    pub fn posture<'a>(&self, b: &'a Book) -> Option<&'a crate::book::State> {
+        b.states.get(&self.state).filter(|s| !s.body.is_empty())
+    }
+    /// The way out of it by the shortest direction, for the CPU.
+    pub fn leave(&self, b: &Book) -> Option<u16> {
+        let s = self.posture(b)?;
+        let out = |to: &u16| b.states.get(to).is_none_or(|s| s.body.is_empty() || s.rest == b.base);
+        s.next.iter().find(|l| l.directions < 1024 && out(&l.to)).map(|l| l.directions)
     }
     /// Take the second stance, if it is on the floor.
     pub fn lie(&mut self, b: &Book) {
@@ -33,9 +50,10 @@ impl Footwork {
         b.alternate.as_ref().filter(|s| self.state == s.state || s.walk.iter().any(|&(id, _)| id == self.state))
     }
     pub fn body<'a>(&self, b: &'a Book) -> &'a [crate::book::Body] {
-        self.stance(b).map_or(&b.standing_body, |s| &s.body)
+        let own = self.stance(b).map(|s| &s.body).or_else(|| self.posture(b).map(|s| &s.body));
+        own.unwrap_or(&b.standing_body)
     }
-    pub fn motion(&self, b: &Book) -> Option<(u16, u16, i16)> {
+    pub fn motion(&self, b: &Book) -> Option<(u16, u16, [i16; 2])> {
         let m = b.states.get(&self.state)?.step.as_ref()?;
         Some((m.slot, self.frame, *m.travel.get(usize::from(self.frame))?))
     }
@@ -87,10 +105,18 @@ impl Footwork {
         // A directional command throw takes precedence over a parry
         // on its last input. A plain grab loses to the exact parry chord.
         let hand = b.throws.iter().position(|t| self.matches(&t.command, buttons, dir))?;
-        if b.throws[hand].command.input.directions == 0 && parry(b, buttons, dir) {
+        let plain = b.throws[hand].command.input.directions == 0;
+        // Up with the same buttons is an attack in the air.
+        let jumps = |l: &Link| l.buttons == buttons && l.directions & dir != 0;
+        if plain && (parry(b, buttons, dir) || dir >= 128 && b.openers.iter().any(jumps)) {
             return None;
         }
         Some(hand)
+    }
+    /// The throw that belongs to the current stance.
+    pub fn hold(&self, b: &Book, buttons: u16, dir: u16) -> Option<usize> {
+        let l = find(&self.posture(b)?.grabs, buttons, dir, self.frame.saturating_add(1))?;
+        Some(usize::from(l.to))
     }
     pub fn button(&self, b: &Book, buttons: u16, dir: u16) -> Option<Link> {
         if let Some(command) = b.techniques.iter().find(|t| self.matches(t, buttons, dir)) {
@@ -99,7 +125,8 @@ impl Footwork {
         let state = b.states.get(&self.state)?;
         find(&state.attacks, buttons, dir, self.frame.saturating_add(1))
     }
-    pub fn step(&mut self, b: &Book, dir: u16, press: bool, gap: f32) {
+    /// Follow the directions. Some stances strike with a direction alone.
+    pub fn step(&mut self, b: &Book, dir: u16, press: bool, gap: f32, side: usize) -> Option<Link> {
         if self.history[0].0 == dir {
             self.history[0].1 = self.history[0].1.saturating_add(1)
         } else {
@@ -117,11 +144,24 @@ impl Footwork {
             }
         }
         self.frame = self.frame.saturating_add(1);
-        let Some(s) = b.states.get(&self.state).or_else(|| b.states.get(&b.base)) else { return };
+        let s = b.states.get(&self.state).or_else(|| b.states.get(&b.base))?;
+        let taken = |directions: u16| directions < 1024 && directions & dir != 0 || Some(directions) == dash;
+        let strike = s
+            .attacks
+            .iter()
+            .find(|l| l.buttons == 0 && (l.first..=l.last).contains(&self.frame) && taken(l.directions));
+        if strike.is_some() {
+            return strike.copied();
+        }
+        // Entries for the first tick alone take up a hold after a brief
+        // release. Rolling from one direction to the next does not use them.
+        let released = self.history[1].0 == 32;
         let next = s.next.iter().find(|l| {
             (l.first..=l.last).contains(&self.frame)
+                && (l.last > 1 || released)
                 && l.within.is_none_or(|mm| gap <= f32::from(mm) * 0.001)
-                && (l.directions < 128 && l.directions & dir != 0 || Some(l.directions) == dash)
+                && (l.side == 0 || usize::from(l.side) == side + 1)
+                && taken(l.directions)
         });
         if let Some(l) = next {
             self.state = l.to;
@@ -130,6 +170,7 @@ impl Footwork {
             self.state = s.rest;
             self.frame = 0;
         }
+        None
     }
 }
 
@@ -162,14 +203,26 @@ impl Buffered {
         self.remaining -= 1;
         (self.remaining != 0).then_some(self)
     }
+    // Outlast the wait for a late switch.
+    pub fn keep(self) -> Self {
+        Self { remaining: 9, ..self }
+    }
     pub fn follow(self, links: &[Link], frame: u16) -> Option<Link> {
         find(links, self.buttons, self.dir, frame).or_else(|| find(links, self.edge, self.dir, frame))
     }
 }
+impl crate::book::Parry {
+    pub fn stops(&self, level: u8) -> bool {
+        self.level == level || self.level == crate::book::ANY_LEVEL && level != 1
+    }
+}
+// A parry can wait behind a clip of one tick.
+fn catches(b: &Book, id: u16) -> bool {
+    let next = |m: &crate::book::Strike| m.automatic.and_then(|l| b.strikes.get(&l.to));
+    b.strikes.get(&id).is_some_and(|m| !m.parries.is_empty() || next(m).is_some_and(|m| !m.parries.is_empty()))
+}
 fn parry(b: &Book, buttons: u16, dir: u16) -> bool {
-    b.openers.iter().any(|l| {
-        l.buttons == buttons && l.directions & dir != 0 && b.strikes.get(&l.to).is_some_and(|m| !m.parries.is_empty())
-    })
+    b.openers.iter().any(|l| l.buttons == buttons && l.directions & dir != 0 && catches(b, l.to))
 }
 pub fn opener(b: &Book, buttons: u16, dir: u16) -> Option<Link> {
     find(&b.openers, buttons, dir, 1)
@@ -210,6 +263,19 @@ pub fn notation(c: &crate::book::Command) -> String {
         before = pad;
     }
     keys.join("  ")
+}
+
+// A direction alone can steer a wind-up. Its links are for the left side of
+// the screen, and the right side swaps up and down.
+pub fn steer(m: &crate::book::Strike, frame: u16, dir: u16, side: usize) -> Option<Link> {
+    let dir = match dir {
+        _ if side == 0 => dir,
+        2 | 4 | 8 => 256,
+        128 | 256 | 512 => 4,
+        _ => return None,
+    };
+    let held = |l: &&Link| l.buttons == 0 && l.directions & dir != 0 && (l.first..=l.last).contains(&frame);
+    m.links.iter().find(held).copied()
 }
 
 // Start tracking the direction on the first hold frame. Releasing
@@ -278,7 +344,7 @@ pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>, dir: u16
 pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
     let mut previous = 0;
     let mut active = None;
-    let mut steps = Footwork::default();
+    let mut steps = Footwork::at(c.demo().start);
     let mut found = false;
     let mut frame = 0;
     let mut pending = None;
@@ -302,6 +368,9 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
             frame += 1;
             if let Some(id) = active {
                 let m = &b.strikes[&id];
+                if queued.is_some_and(|key| key.follow(&m.grabs, frame).is_some()) {
+                    return "Throw input";
+                }
                 if pending.is_none()
                     && let Some(l) = queued.and_then(|key| key.follow(&m.links, frame))
                 {
@@ -324,17 +393,18 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
                 active = None;
             }
             if let Some(Buffered { buttons, dir, .. }) = queued.take() {
-                if steps.grab(b, buttons, dir).is_some() {
+                if steps.grab(b, buttons, dir).is_some() || steps.hold(b, buttons, dir).is_some() {
                     return "Throw input";
                 }
-                let Some(l) = steps.button(b, buttons, dir).or_else(|| find(&b.openers, buttons, dir, 1)) else {
+                let opener = if steps.posture(b).is_some() { None } else { find(&b.openers, buttons, dir, 1) };
+                let Some(l) = steps.button(b, buttons, dir).or(opener) else {
                     return "Partial input support";
                 };
                 active = Some(l.to);
                 steps = Footwork::default();
                 frame = 0;
             } else {
-                steps.step(b, direction(pad, 0), press & (RIGHT | LEFT) != 0, f32::from(c.demo().distance) * 0.001);
+                steps.step(b, direction(pad, 0), press & (RIGHT | LEFT) != 0, f32::from(c.demo().distance) * 0.001, 0);
             }
         }
     }

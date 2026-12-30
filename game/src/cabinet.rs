@@ -143,12 +143,15 @@ impl Screen {
 
     pub(super) fn scene_subtitles(&mut self, data: &Catalog, f: &Fight) {
         if let Some((_, clip, n)) = f.scene_cue() {
-            for &(from, to, id) in &clip.text {
-                if (from..to).contains(&n)
-                    && let Some(s) = data.arcade.subtitles.get(&id)
-                {
-                    self.body(640., 879., 31., Align::Center, WHITE, s);
-                }
+            self.subtitles(data, clip, n);
+        }
+    }
+    pub(super) fn subtitles(&mut self, data: &Catalog, clip: &crate::arcade::Clip, n: u16) {
+        for &(from, to, id) in &clip.text {
+            if (from..to).contains(&n)
+                && let Some(s) = data.arcade.subtitles.get(&id)
+            {
+                self.body(640., 879., 31., Align::Center, WHITE, s);
             }
         }
     }

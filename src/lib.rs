@@ -11,6 +11,7 @@ mod combat;
 mod drape;
 mod effects;
 mod ending;
+mod flashes;
 mod glb;
 mod guests;
 mod lists;
@@ -51,7 +52,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Tekken 5",
     version: env!("CARGO_PKG_VERSION"),
-    data: 7,
+    data: 8,
     stage: Some("ALPHA"),
     inputs: &[
         Input {
@@ -132,6 +133,9 @@ impl Tekken5 {
         let dest = Renamed { to: &files, name: &arenas4::wanted };
         (job.log)("[t4] Converting the Tekken 4 disc for its arenas. This takes a few minutes");
         ok_tekken4_converter::pack::convert(&job.ctx(&dest), disc.data()?, &skip)?;
+        if !skip.contains(&"music") {
+            arenas4::endings(disc.data()?, &files)?;
+        }
         (job.log)("[t4] Preparing the arenas for Tekken 5");
         let levels = arenas4::add(&files, to, || job.go())?;
         (job.log)("[t4] Preparing Tekken Force");

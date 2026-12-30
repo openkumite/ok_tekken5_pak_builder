@@ -106,7 +106,7 @@ pub fn read(arena: usize, glb: &[u8]) -> Result<Vec<Prop>> {
             height: (min[1] + max[1]) * 0.5,
             intact: ids(&intact),
             broken: ids(&broken),
-            pieces: vec![],
+            ..Default::default()
         });
     }
     Ok(out)

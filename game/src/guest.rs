@@ -703,7 +703,7 @@ impl Guest {
         (p.connected, p.string_hit) = (true, !h.blocked);
         let drift = if h.blocked { Vec2::ZERO } else { p.locked * (0.011 + 0.0012 * damage.min(32.)) };
         let height = h.point.y - self.floor;
-        self.fight.impact = Some(Impact { drift, point: h.point.xz(), height, blocked: h.blocked, age: 0 });
+        self.fight.impact = Some(Impact { drift, point: h.point.xz(), height, blocked: h.blocked, by: None, age: 0 });
     }
 
     pub fn hit(&mut self, h: &Contact, source: &View) {
@@ -826,7 +826,7 @@ impl Guest {
     fn advance_grab(&mut self, press: u16) {
         let Some(pair) = self.fight.pair else { return };
         self.fight.players[1].hp = LIFE;
-        let event = self.fight.throw_frame(pair, press);
+        let event = self.fight.throw_frame(pair, [0, press]);
         let taken = LIFE - self.fight.players[1].hp;
         self.victim = (self.victim - points(taken)).max(0);
         match event {

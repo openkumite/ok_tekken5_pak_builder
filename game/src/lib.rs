@@ -76,6 +76,8 @@ const GUESTS: usize = 9;
 const OTHER: usize = FIGHTERS + GUESTS;
 const JINPACHI: usize = 32;
 const ROGER: usize = 22;
+// Stands for him among the fighters when his costume is Alex.
+const ALEX: usize = 63;
 
 #[derive(Deserialize)]
 struct CombatIndex {
@@ -189,6 +191,8 @@ struct Stage {
     picture: Option<String>,
     music: Option<String>,
     loop_start: Option<f64>,
+    // The end of the song, for a knockout.
+    finish: Option<String>,
     air: Option<Air>,
 }
 // The light on the fighters and the fog of a borrowed arena.
@@ -388,6 +392,11 @@ impl Catalog {
         let own = other.is_some_and(|o| self.roster[p.id].first + p.costume == o.costume);
         if own { OTHER } else { p.id }
     }
+    // Whose effects a costume shows.
+    fn flair(&self, id: usize, costume: &Costume) -> usize {
+        let alex = self.guests.as_ref().and_then(|g| g.alex.as_ref());
+        if alex.is_some_and(|a| a.file == costume.file) { ALEX } else { id }
+    }
     fn model(&self, p: Pick) -> &Costume {
         let person = &self.roster[p.id];
         match self.guests.as_ref().and_then(|g| g.alex.as_ref()) {
@@ -533,9 +542,20 @@ impl Session {
         sdk::duck(false);
         sdk::release_keys();
     }
+    // Somebody lost the round by a knockout. Both at once, or the end of the
+    // time, leave the song running, as on the Tekken 4 disc.
+    fn knockout(&self) -> bool {
+        let over = |f: &Fight| matches!(f.phase, fight::Phase::Result(_));
+        if self.page == Page::Melee {
+            return self.party.melee.as_ref().is_some_and(|m| over(&m.f) && m.f.time != 0 && m.winner().is_some());
+        }
+        let ended = |f: &Fight| over(f) && f.players.iter().filter(|p| p.hp == 0).count() == 1;
+        self.page == Page::Battle && self.game.as_ref().is_some_and(ended)
+    }
     fn music(&mut self, data: &Catalog) {
         const BORROWED: usize = 1000;
         const FORCED: usize = 2000;
+        const FINISH: usize = 3000;
         let id = match self.page {
             Page::Menu | Page::Title | Page::Options => 60,
             Page::Party if matches!(self.party.lineup.step, lineup::Step::Mode | lineup::Step::Crew) => 60,
@@ -579,6 +599,9 @@ impl Session {
             _ => match TRACK.get(self.arena) {
                 Some(&id) => id,
                 // The songs of borrowed arenas are not in the list.
+                None if self.knockout() && data.stages.get(self.arena).is_some_and(|s| s.finish.is_some()) => {
+                    FINISH + self.arena
+                }
                 None => BORROWED + self.arena,
             },
         };
@@ -586,6 +609,17 @@ impl Session {
             return;
         }
         self.track = Some(id);
+        let end = id.checked_sub(FINISH).and_then(|n| data.stages.get(n)?.finish.as_ref());
+        if let Some(file) = end {
+            sdk::music_file(Some(MusicFile {
+                path: &format!("assets/{file}"),
+                gain: 0.45,
+                looped: false,
+                start: 0.,
+                loop_at: 0.,
+            }));
+            return;
+        }
         if let (Some(k), Some(force)) = (id.checked_sub(FORCED), &data.force) {
             let tune = force.stages.get(k).map_or(&force.boss_music, |s| &s.music);
             match tune {

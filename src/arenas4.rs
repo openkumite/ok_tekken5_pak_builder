@@ -6,9 +6,13 @@ use crate::{
     glb::{Source, Writer},
     ring,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use glam::{Mat3, Mat4, Quat, Vec2, Vec3, Vec3Swizzles};
-use ok_converter_common::io::Vfs;
+use ok_converter_common::{
+    io::{DiscFile, Vfs},
+    psx,
+};
+use ok_tekken4_converter::{adpcm, archive::Archive, bgm, index::stage_names, stage_snd};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -42,6 +46,29 @@ pub fn wanted(path: &str) -> Option<String> {
     (arena || card).then(|| path.into())
 }
 
+fn finish(stage: usize) -> String {
+    format!("t4/music/stage_{stage:02}_finish.flac")
+}
+
+/// Most songs of the arenas have an ending for a knockout. The converter
+/// leaves it out of its files.
+pub fn endings(disc: &dyn DiscFile, to: &dyn Vfs) -> Result<()> {
+    let mut disc = Archive::open(disc)?;
+    let songs = bgm::songs(&disc.elf, &stage_names(&disc.elf), disc.release);
+    let music = stage_snd::info(&disc.elf, disc.release).music;
+    for (stage, song) in music.iter().enumerate() {
+        let song = songs.iter().find(|s| i64::from(*song) == s.index as i64);
+        let Some((song, last)) = song.and_then(|s| Some((s, s.segments.get(s.ending?)?))) else { continue };
+        let file = disc.read(song.entry)?;
+        let data = file.get(last.start..last.start + last.size).context("the end of a song is missing")?;
+        let sides = adpcm::decode(data, adpcm::Layout { channels: 2, interleave: 0x200 });
+        let [left, right] = &sides[..] else { bail!("a song without two channels") };
+        let samples = left.iter().zip(right).flat_map(|(a, b)| [*a, *b]).collect();
+        to.write(&finish(stage), &psx::flac(&psx::Pcm { rate: 44_100, channels: 2, samples })?)?;
+    }
+    Ok(())
+}
+
 pub fn add(from: &dyn Vfs, to: &dyn Vfs, mut go: impl FnMut() -> Result<()>) -> Result<Vec<Level>> {
     let index: Value = serde_json::from_slice(&from.read("manifest.json")?)?;
     let mut out = vec![];
@@ -69,8 +96,9 @@ fn level(stage: &Value, from: &dyn Vfs, to: &dyn Vfs) -> Result<Level> {
     let file = format!("t4/arenas/{id:02}.glb");
     to.write(&file, &scenery.finish()?)?;
     let mut entry = json!({"name": stage["name"], "file": file, "game": "Tekken 4", "air": air(scene)});
-    for (key, path) in [("picture", &stage["pictures"][0]), ("music", &stage["music"])] {
-        if let Some(path) = path.as_str() {
+    let finish = json!(finish(id as usize));
+    for (key, path) in [("picture", &stage["pictures"][0]), ("music", &stage["music"]), ("finish", &finish)] {
+        if let Some(path) = path.as_str().filter(|p| key != "finish" || from.exists(p)) {
             to.write(path, &from.read(path)?)?;
             entry[key] = path.into();
         }
@@ -275,8 +303,9 @@ impl<'a> Scenery<'a> {
         Ok(this)
     }
 
-    // A script shows and hides numbered nodes when a wall takes a hit. Some
-    // objects need two hits on the disc. Here the first one finishes them.
+    // A script shows and hides numbered nodes when a wall takes a hit. Each
+    // step has a budget that the strength of a blow uses up. A blow that
+    // throws somebody into the wall is worth 100, one step.
     fn breakable(&mut self) {
         let scene = &self.source.doc["scenes"][0]["extras"];
         let breaks = &scene["t4_breaks"];
@@ -288,42 +317,58 @@ impl<'a> Scenery<'a> {
             if r["locked"] == true {
                 continue;
             }
-            let mut state = BTreeMap::new();
-            let mut pieces = BTreeSet::new();
-            for key in list(&r["keys"]).iter().flat_map(list) {
-                match (key[0].as_u64(), key[1].as_u64()) {
-                    (Some(1), Some(n)) if n >= 100 => {
-                        let parts = debris.iter().filter(|d| d["id"].as_u64() == Some(n - 100));
-                        pieces.extend(parts.flat_map(|d| list(&d["nodes"])).filter_map(|n| id(&n[0])));
-                    }
-                    (Some(2 | 3), _) => {
-                        if let Some(node) = id(&key[1]) {
-                            state.insert(node, key[0] == 2);
+            // What a node does at the first hit and at the second.
+            let mut state: BTreeMap<u16, [Option<bool>; 2]> = BTreeMap::new();
+            let mut thrown = [BTreeSet::new(), BTreeSet::new()];
+            let mut spent = 0;
+            for key in list(&r["keys"]) {
+                let hit = usize::from(spent > 100);
+                for key in list(&key) {
+                    match (key[0].as_u64(), key[1].as_u64()) {
+                        (Some(0), Some(budget)) => spent += budget,
+                        (Some(1), Some(n)) if n >= 100 => {
+                            let parts = debris.iter().filter(|d| d["id"].as_u64() == Some(n - 100));
+                            thrown[hit].extend(parts.flat_map(|d| list(&d["nodes"])).filter_map(|n| id(&n[0])));
                         }
+                        (Some(2 | 3), _) => {
+                            if let Some(node) = id(&key[1]) {
+                                state.entry(node).or_default()[hit] = Some(key[0] == 2);
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
-            let ids = |shown: bool| -> Vec<u16> {
-                state
-                    .iter()
-                    .filter(|&(k, &s)| s == shown && self.hidden.contains(k) == shown)
-                    .map(|(&k, _)| k)
-                    .collect()
+            let tough = state.values().any(|s| s[1].is_some());
+            // The nodes seen in exactly these states: before, between and after.
+            let ids = |want: [bool; 3]| -> Vec<u16> {
+                let seen = |(&node, &[one, two]): (&u16, &[Option<bool>; 2])| {
+                    let before = !self.hidden.contains(&node);
+                    let between = one.unwrap_or(before);
+                    let after = two.unwrap_or(between);
+                    // One hit is the whole way for most of them.
+                    let between = if tough { between } else { before };
+                    ([before, between, after] == want).then_some(node)
+                };
+                state.iter().filter_map(seen).collect()
             };
-            let (broken, intact) = (ids(true), ids(false));
+            let intact = ids([true, true, false]);
+            let broken = [ids([false, false, true]), ids([false, true, true])].concat();
+            let (fresh, cracked) = (ids([true, false, false]), ids([false, true, false]));
             let ends: Vec<Vec2> = list(&r["walls"])
                 .iter()
                 .filter_map(|w| scene["t4_walls"].get(w.as_u64()? as usize))
                 .flat_map(|w| [Vec2::new(number(&w[0]), number(&w[1])), Vec2::new(number(&w[2]), number(&w[3]))])
                 .collect();
-            if broken.is_empty() && intact.is_empty() || ends.is_empty() {
+            if broken.is_empty() && intact.is_empty() && fresh.is_empty() || ends.is_empty() {
                 continue;
             }
             let min = ends.iter().fold(Vec2::INFINITY, |a, &b| a.min(b));
             let max = ends.iter().fold(Vec2::NEG_INFINITY, |a, &b| a.max(b));
-            let pieces = pieces.into_iter().collect();
-            self.props.push(Prop { min: min.into(), max: max.into(), height: 1., intact, broken, pieces });
+            let [first, second] = thrown.map(|t| t.into_iter().collect());
+            let (chips, pieces) = if tough { (first, second) } else { (vec![], first) };
+            let (min, max) = (min.into(), max.into());
+            self.props.push(Prop { min, max, height: 1., intact, broken, pieces, tough, fresh, cracked, chips });
         }
     }
 

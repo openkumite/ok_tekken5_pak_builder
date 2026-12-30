@@ -318,6 +318,12 @@ impl Screen {
             self.battle_pause(f);
             return;
         }
+        if let Some((i, n)) = m.entrance() {
+            if let Some(clip) = &m.opening[i] {
+                self.subtitles(data, clip, n);
+            }
+            return;
+        }
         if f.arena == 5 {
             self.bar([0., 0., 1280., 960.], [53, 65, 106, 43]);
         }

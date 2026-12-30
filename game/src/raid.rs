@@ -754,7 +754,8 @@ impl Raid {
             let from = p.pos;
             self.hit_barrier(k, damage, from);
             self.seats[i].smashed = true;
-            self.f.impact = Some(Impact { drift: Vec2::ZERO, point: limb, height: 1.1, blocked: true, age: 0 });
+            self.f.impact =
+                Some(Impact { drift: Vec2::ZERO, point: limb, height: 1.1, blocked: true, by: None, age: 0 });
         }
     }
     fn hit_barrier(&mut self, k: usize, damage: u16, from: Vec2) {
@@ -815,7 +816,7 @@ impl Raid {
                 if f.grab(0, press[j])
                     && let Some(pair) = f.pair
                 {
-                    f.throw_frame(pair, 0);
+                    f.throw_frame(pair, [0; 2]);
                 }
                 f.pair.take()
             });
@@ -840,13 +841,13 @@ impl Raid {
         self.grips[k].pair.origin += off;
     }
 
-    fn hold(&mut self, press: &[u16; SEATS]) {
+    fn hold(&mut self, pads: &[u16; SEATS]) {
         for mut g in std::mem::take(&mut self.grips) {
             let hp = self.seats[g.victim].player.hp;
             let places = [g.attacker, g.victim].map(|i| self.seats[i].player.pos);
             let pair = self.couple(g.attacker, g.victim, |f| {
                 f.pair = Some(g.pair);
-                f.throw_frame(g.pair, press[g.victim]);
+                f.throw_frame(g.pair, [pads[g.attacker], pads[g.victim]]);
                 f.pair.take()
             });
             let damage = hp.saturating_sub(self.seats[g.victim].player.hp);
@@ -1128,7 +1129,7 @@ impl Raid {
             self.f.freeze -= 1;
             return;
         }
-        self.hold(&press);
+        self.hold(&pads);
         let prior: Vec<Player> = self.seats.iter().map(|s| s.player).collect();
         let gripped: Vec<bool> = (0..SEATS).map(|i| self.held(i).is_some()).collect();
         for i in 0..=BOSS {
@@ -1457,10 +1458,10 @@ impl Raid {
                 self.play([0; HEROES]);
                 if won && self.clock > 60 {
                     for i in 0..self.heroes {
+                        let held = self.held(i).is_some();
                         let p = &mut self.seats[i].player;
-                        if p.hp > 0 && matches!(p.action, Action::Idle) {
-                            p.locked = p.facing(p.locked);
-                            p.set(Action::Win);
+                        if p.hp > 0 && !held {
+                            p.celebrate(&self.f.data.fighters[p.origin()]);
                         }
                     }
                 }
