@@ -44,7 +44,7 @@ fn build_with(
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
     let [disc, arenas, tag, third] = game.inputs else { panic!("expected four images") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 13, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("t5", 14, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "unlocks"]);
     assert_eq!((arenas.id, arenas.required, arenas.kind), ("t4", false, InputKind::Image));
@@ -202,7 +202,7 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
     if let Some(locked) = locked {
         assert_eq!(index["locked"], locked);
     }
-    assert_eq!(index["combat"]["version"], 23);
+    assert_eq!(index["combat"]["version"], 24);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");

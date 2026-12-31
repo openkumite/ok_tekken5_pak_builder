@@ -4517,3 +4517,66 @@ fn a_press_lasts_until_a_switch_behind_the_window() {
     assert_eq!(to(50, 51), None);
     assert_eq!(to(20, 50), None);
 }
+
+// Law stops a punch with back and forward, and Jack winds his arm up with turns
+// of the stick. Neither needs a button.
+#[test]
+fn a_motion_of_the_stick_changes_a_move() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let play = |who: usize, script: &[(u16, usize)]| {
+        let mut f = Fight::new(Mode::Practice, [who, 0], data.clone(), 5);
+        f.phase = Phase::Play;
+        f.players[0].pos.x = -2.;
+        f.players[1].pos.x = 2.;
+        let mut seen = vec![];
+        for (pad, ticks) in script.iter().chain(&[(0, 60)]) {
+            for _ in 0..*ticks {
+                f.tick(&pads(*pad, 0));
+                if let Action::Attack(id) = f.players[0].action
+                    && seen.last() != Some(&id)
+                {
+                    seen.push(id);
+                }
+            }
+        }
+        seen
+    };
+    let (back, forward) = (button::LEFT, button::RIGHT);
+    let punches = play(1, &[(0, 5), (1, 3), (0, 4), (2, 3)]);
+    assert!(punches.contains(&350) && !punches.contains(&356), "{punches:?}");
+    let feint = play(1, &[(0, 5), (1, 3), (0, 4), (2, 3), (0, 4), (back, 4), (0, 3), (forward, 6)]);
+    assert!(feint.contains(&356), "{feint:?}");
+    // Forward has to begin during the move, and the motion has a time limit.
+    let slow = play(1, &[(0, 5), (1, 3), (0, 4), (2, 3), (back, 3), (0, 70), (forward, 6)]);
+    assert!(!slow.contains(&356), "{slow:?}");
+    let down = button::DOWN;
+    let wind = play(21, &[(0, 5), (back, 5), (back | down, 3), (down, 3), (down | forward, 3), (forward, 5)]);
+    assert!(wind.contains(&495), "{wind:?}");
+    Ok(())
+}
+
+// Lee kicks on for as long as the button is pressed during each kick. The
+// fourth and the fifth kick strike with the toes, which reach like the foot.
+#[test]
+fn acid_storm_lands_all_six_kicks() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let row = data.fighters[17].commands.iter().position(|c| c.name == "Acid Storm").unwrap();
+    let mut f = Fight::new(Mode::Practice, [17, 18], data, 0);
+    f.paused = true;
+    f.list = Some(row);
+    f.tick(&key(Key::Start));
+    let mut kicks = vec![];
+    for _ in 0..120 {
+        if f.tick(&Input::default()) == Event::Hit
+            && let Action::Attack(id) = f.players[0].action
+        {
+            kicks.push(id);
+        }
+    }
+    assert_eq!(kicks, [373, 374, 375, 377, 379, 380]);
+    Ok(())
+}

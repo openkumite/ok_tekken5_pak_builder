@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 23;
+pub const VERSION: u32 = 24;
 
 // Fighter samples and shared effects use separate banks on the disc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -492,6 +492,8 @@ pub struct Strike {
     pub level: u8,
     pub damage: u8,
     pub links: Vec<Link>,
+    // Follow-ups on a motion of the stick, some without a button.
+    pub motions: Vec<Sequence>,
     pub automatic: Option<Link>,
     // Throws out of this move. Each target is an index into `Book::throws`.
     pub grabs: Vec<Link>,
@@ -608,6 +610,9 @@ pub struct Cling {
     // Height gained on contact, in millimetres.
     pub rise: i16,
 }
+
+/// Set in the directions of an input that has to begin on this very tick.
+pub const NEWLY: u16 = 0x400;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Sequence {

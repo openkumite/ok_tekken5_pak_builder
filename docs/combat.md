@@ -1,6 +1,6 @@
 # Local combat in version 0.11
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 23 uses pak data version 13. Raise both whenever `Book` changes: OpenKumite swaps only the logic of a pak whose data version is the same. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 24 uses pak data version 14. Raise both whenever `Book` changes: OpenKumite swaps only the logic of a pak whose data version is the same. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
@@ -21,7 +21,11 @@ A strike can have a follow-up that needs no additional button press. When the ne
 
 The movement graph also tracks directional sequences that start in crouch. A one-tick release between two holds of the same direction counts toward the input limit. A branch can switch to a different clip that contains the same takeoff. The game compares horizontal motion at millimetre precision to avoid repeating the movement. An interrupted string or a blocked attack ends the training hit count for that string.
 
-For Mist Step and the crouch dash, the game reads the forward displacement of each preparation pose, including the first. Some jumping kicks have no horizontal displacement before contact. Those kicks can inherit travel from the jump. The collision test estimates how far a closed fist extends beyond the wrist on a middle or high punch.
+A move can also wait for a motion of the stick. Codes from 0x8007 name a timed list of directions, and bit 0x400 asks for a direction that begins on this very tick. Law’s feints, Lee’s Mist Step after a punch, Jack’s Gigaton wind-up and Christie’s Bencao Fake-out work like this. The directions entered before the move count too, so the history of the stick continues from one move to the next. A button pressed before the switch replaces a motion that is waiting for it.
+
+Lee’s Acid Storm counts presses. Flag 0x8048 stores a press of the button during a kick, and requirement 182 asks for the count when the kick lands. The builder writes this as one link from each kick to the next.
+
+For Mist Step and the crouch dash, the game reads the forward displacement of each preparation pose, including the first. Some jumping kicks have no horizontal displacement before contact. Those kicks can inherit travel from the jump. The collision test estimates how far a closed fist extends beyond the wrist on a middle or high punch. The foot and the toes, limbs 16, 17, 20, 21 and 110, are all measured at the ankle and get the same extension.
 
 The directional state graph has a close backdash branch. The distance test runs on the second tap. Kazuya can use that branch to throw Spinning Backfist within 1.8 metres. A separate hold condition changes Lightning Uppercut to Lightning Screw Uppercut. Holding back from tick 5 through tick 30 continues the wind-up on the longer clip. Letting go before the last tick keeps the shorter attack. The local guard logic treats hit level 7 as unblockable and Practice draws the exclamation texture from file 17.
 
@@ -310,7 +314,7 @@ Forty-five demonstrations begin with the opponent on the floor. The game takes t
 
 A wind-up without a blow follows an unconditional link even when its window covers several ticks. This gives Kuma's Hunting Hip Smash its blow. The Cyclone of Steve turns left or right with up or down alone, and the two are swapped on the right side of the screen. Its last part has an unknown condition, which the game takes as met because the recorded follow-ups pass through it.
 
-The practice test ran the first recording of every named command against Kazuya. Of all 3,357 commands with the guests, every button press took effect in 2,828. Another 474 are throw inputs and 16 directional inputs. In 39 a press came to nothing. Some of these are extra presses in the recording that have no move to start, and others need an input or condition that the game does not read yet. In 3,060 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
+The practice test ran the first recording of every named command against Kazuya. Of all 3,357 commands with the guests, every button press took effect in 2,832. Another 474 are throw inputs and 16 directional inputs. In 35 a press came to nothing. Some of these are extra presses in the recording that have no move to start, and others need an input or condition that the game does not read yet. In 3,063 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
 
 The nine fighters of the Tekken Tag and Tekken 3 discs have 386 commands. In three of them a press comes to nothing: “10 Hit Combo 2” of Jun and Unknown and “Slash Upper Bow & Arrow Kick” of Michelle. The lists print these presses, but the cancels of the disc have no move for them.
 

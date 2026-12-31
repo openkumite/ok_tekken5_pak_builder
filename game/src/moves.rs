@@ -57,6 +57,40 @@ impl Footwork {
         let m = b.states.get(&self.state)?.step.as_ref()?;
         Some((m.slot, self.frame, *m.travel.get(usize::from(self.frame))?))
     }
+    /// Forget all but the last directions. A motion can span two moves.
+    pub fn renew(&mut self) {
+        *self = Self { history: self.history, ..Self::default() };
+    }
+    /// Remember the direction of this tick.
+    pub fn note(&mut self, dir: u16) {
+        if self.history[0].0 == dir {
+            self.history[0].1 = self.history[0].1.saturating_add(1)
+        } else {
+            self.history.rotate_right(1);
+            self.history[0] = (dir, 1);
+        }
+    }
+    /// The tick a move ends on belongs to what follows.
+    pub fn unnote(&mut self) {
+        self.history[0].1 = self.history[0].1.saturating_sub(1);
+    }
+    /// A motion of the stick that begins a move without a button.
+    fn turn(&self, b: &Book, dir: u16) -> Option<Link> {
+        b.techniques.iter().find(|t| t.input.buttons == 0 && self.matches(t, 0, dir)).map(|t| t.input)
+    }
+    /// A motion of the stick during a move, some with a button at the end.
+    pub fn during(&self, m: &crate::book::Strike, frame: u16, buffer: Option<Buffered>, dir: u16) -> Option<Link> {
+        let done = |t: &&crate::book::Sequence| {
+            let (buttons, dir) = match buffer {
+                _ if t.input.buttons == 0 => (0, dir),
+                Some(b) => (b.buttons, b.dir),
+                None => return false,
+            };
+            let new = t.input.directions & crate::book::NEWLY == 0 || self.history[0].1 == 1;
+            new && (t.input.first..=t.input.last).contains(&frame) && self.matches(t, buttons, dir)
+        };
+        m.motions.iter().find(done).map(|t| t.input)
+    }
     fn matches(&self, command: &crate::book::Sequence, buttons: u16, dir: u16) -> bool {
         if !command.states.is_empty() && !command.states.contains(&self.state) {
             return false;
@@ -125,13 +159,12 @@ impl Footwork {
         let state = b.states.get(&self.state)?;
         find(&state.attacks, buttons, dir, self.frame.saturating_add(1))
     }
-    /// Follow the directions. Some stances strike with a direction alone.
+    /// Follow the directions. A direction or a motion alone can begin a move.
     pub fn step(&mut self, b: &Book, dir: u16, press: bool, gap: f32, side: usize) -> Option<Link> {
-        if self.history[0].0 == dir {
-            self.history[0].1 = self.history[0].1.saturating_add(1)
-        } else {
-            self.history.rotate_right(1);
-            self.history[0] = (dir, 1);
+        self.note(dir);
+        // The clip that the last direction leaves still reads its motions.
+        if let Some(l) = self.turn(b, dir) {
+            return Some(l);
         }
         let mut dash = None;
         self.tap.1 = self.tap.1.saturating_sub(1);
@@ -374,6 +407,10 @@ pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>, dir: u16
         return None;
     }
     let next = &b.strikes[&link.to];
+    // A motion begins its move anew, even in the same clip.
+    if pending.is_some() && m.motions.iter().any(|t| t.input == link) {
+        return Some((link.to, 0));
+    }
     let landing = m.landings.iter().find(|l| l.input == link);
     if let Some(l) = landing {
         return Some((link.to, if l.keep { same_pose(m, next, frame) } else { 0 }));

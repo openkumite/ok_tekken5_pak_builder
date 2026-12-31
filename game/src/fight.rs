@@ -339,7 +339,7 @@ impl Player {
             // arriving on adjacent ticks uses the same command table.
             self.string_hit = false;
         } else {
-            self.steps = moves::Footwork::default();
+            self.steps.renew();
         }
         self.frame = 0;
         self.chained_miss = false;
@@ -685,8 +685,9 @@ impl Player {
                     }
                 }
                 if self.frame == 1 && self.opener {
-                    self.steps = moves::Footwork::default();
+                    self.steps.renew();
                 }
+                self.steps.note(dir);
                 // Some hits lead into a throw by themselves. The clip can
                 // begin on the only tick of the window.
                 let itself = |l: &&Link| l.buttons == 0 && (l.first..=l.last + 1).contains(&self.frame);
@@ -715,12 +716,24 @@ impl Player {
                         return;
                     }
                 }
-                if self.pending.is_none()
+                // A button can still replace a motion that waits for its switch.
+                let turning =
+                    |l: Link| self.frame <= l.switch && m.motions.iter().any(|t| t.input == l && l.buttons == 0);
+                if self.pending.is_none_or(turning)
                     && !waits
                     && let Some(l) = self.buffer.and_then(|b| b.follow(&m.links, self.frame))
                 {
                     self.pending = Some(l);
                     self.buffer = None;
+                }
+                if self.pending.is_none()
+                    && !waits
+                    && let Some(l) = self.steps.during(m, self.frame, self.buffer, dir)
+                {
+                    self.pending = Some(l);
+                    if l.buttons != 0 {
+                        self.buffer = None;
+                    }
                 }
                 self.pending = self.pending.or_else(|| moves::steer(m, self.frame, dir, side));
                 moves::hold(m, self.frame, dir, &mut self.pending);
@@ -794,6 +807,7 @@ impl Player {
                 if self.frame < m.end {
                     return;
                 }
+                self.steps.unnote();
                 if let Action::Attack(finished) = self.action {
                     self.steps.finish(book, finished);
                 }
@@ -859,7 +873,11 @@ impl Player {
                 return;
             }
         }
-        self.steps.step(book, dir, press & (LEFT | RIGHT) != 0, gap, side);
+        let strike = self.steps.step(book, dir, press & (LEFT | RIGHT) != 0, gap, side);
+        if !lying && let Some(l) = strike {
+            self.begin(l.to, axis, true);
+            return;
+        }
         if lying {
             if dir >= 128 {
                 self.steps = Default::default();
@@ -2925,6 +2943,11 @@ impl Fight {
     }
 }
 
+// The foot or the toes. All of them are measured at the ankle.
+fn foot(m: &Strike) -> bool {
+    matches!(m.limbs[0], 16 | 17 | 20 | 21 | 110)
+}
+
 // Reach is measured from the animated limb. Approximate the defender's
 // torso and legs with a vertical capsule, widened for rotating kicks.
 fn connects(a: &Player, m: &Strike, delta: Vec2, air: bool) -> Option<f32> {
@@ -2951,7 +2974,7 @@ fn connects(a: &Player, m: &Strike, delta: Vec2, air: bool) -> Option<f32> {
     // The legs of a tumbling target extend toward the attacker.
     let extension = if air {
         0.24
-    } else if matches!(m.limbs[0], 16 | 20) {
+    } else if foot(m) {
         // The ankle joint sits behind the foot's contact sphere.
         0.144
     } else if matches!(m.level, 2 | 5) && matches!(m.limbs[0], 8 | 12) {
@@ -3077,7 +3100,7 @@ fn reaches_reaction(data: &Combat, a: &Player, b: &Player, m: &Strike) -> Option
             0 | 3 | 4 => 360.,
             5 | 6 => 288.,
             _ => 144.,
-        } + if matches!(m.limbs[0], 16 | 20) { 144. } else { 115. };
+        } + if foot(m) { 144. } else { 115. };
         let t = ((center - start).dot(step) / step.length_squared().max(1.)).clamp(0., 1.);
         let point = start + step * t;
         if point.distance_squared(center) <= radius * radius {

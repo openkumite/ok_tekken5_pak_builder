@@ -311,7 +311,13 @@ impl<'a> List<'a> {
             if !self.playable(to, m)? {
                 continue;
             }
-            let (first, last, switch) = (if after == 0 { h(c, 16)? } else { open }, h(c, 18)?, h(c, 20)?);
+            let (first, last, mut switch) = (if after == 0 { h(c, 16)? } else { open }, h(c, 18)?, h(c, 20)?);
+            let mut to = to;
+            if std::ptr::eq(m, from)
+                && let Some(next) = self.counted(from, c)?
+            {
+                (to, switch) = next;
+            }
             if first > last || last > 255 || switch > 255 {
                 continue;
             }
@@ -332,6 +338,22 @@ impl<'a> List<'a> {
             }
         }
         Ok(links)
+    }
+    // Lee's Acid Storm counts the presses during a kick. An entry back to the
+    // same move sets flag 0x8048, and requirement 182 asks for the count when
+    // the kick lands. Return the next kick and the tick of its switch.
+    fn counted(&self, from: &[u8], store: &[u8]) -> Result<Option<(u16, u16)>> {
+        let q = index(store, 4)?;
+        if q == 0 || self.requirements(q)?.as_slice() != [(0x8048, 1)] {
+            return Ok(None);
+        }
+        for c in self.cancels(from)? {
+            let q = index(c, 4)?;
+            if u32_at(c, 0)? == 0 && q != 0 && self.requirements(q)?.as_slice() == [(182, 1), (0x8048, 0)] {
+                return Ok(Some((h(c, 8)?, h(c, 20)?)));
+            }
+        }
+        Ok(None)
     }
     // Steve's Cyclone turns to the side that is held, without a button. The
     // links are for the left side of the screen, requirement 111. Requirement
@@ -662,7 +684,12 @@ impl<'a> List<'a> {
                 } else {
                     continue;
                 };
-                if h(self.row(11, to as usize)?, 68)? != 0 {
+                let target = self.row(11, usize::from(to))?;
+                if h(target, 68)? != 0 {
+                    // Jack winds up when his crouch rolls on to forward.
+                    if code < 128 && q == 0 && self.offensive(target)? {
+                        state.attacks.push(Link { buttons: 0, directions: code as u16, first, last, switch, to });
+                    }
                     continue;
                 }
                 todo.push_back(to);
@@ -1264,7 +1291,7 @@ impl<'a> List<'a> {
             3 => "5hebi_p",
             4 => "5ryu_p",
             5 => "5hyou_P",
-            6 => "5tora_P",
+            6 => "5tora_p",
             7 => "5tsu_P",
             1 => return Ok(crate::book::TURNED | h(self.0, 0x1c)?),
             2 | 9 => return Ok(crate::book::ON_BACK),
@@ -1272,7 +1299,12 @@ impl<'a> List<'a> {
             _ => return Ok(0),
         };
         let moves = self.table(11)?.as_chunks::<76>().0;
-        Ok(u16::try_from(moves.iter().position(|m| self.name(m).ok() == Some(name)).unwrap_or(0))?)
+        let row = |name| moves.iter().position(|m| self.name(m).ok() == Some(name));
+        // Three recordings of Paul ask for the crane, and he stands.
+        if row("5hebi_p").is_none() {
+            return Ok(0);
+        }
+        Ok(u16::try_from(row(name).with_context(|| format!("missing stance {name}"))?)?)
     }
     fn recording(&self, start: usize) -> Result<Recording> {
         let play = self.row(16, h(self.row(15, start)?, 0)? as usize)?;
@@ -1930,6 +1962,8 @@ impl Source<'_> {
         let mut links = l.links(m)?;
         links.extend(l.spins(m)?);
         links.iter_mut().for_each(remap);
+        let mut motions = self.motions(m)?;
+        motions.iter_mut().for_each(|t| remap(&mut t.input));
         let mut charge = l.charge(m)?;
         if let Some(link) = &mut charge {
             remap(link);
@@ -2016,6 +2050,7 @@ impl Source<'_> {
             level,
             damage: u8::try_from(index(hit, 4)?).unwrap_or(0),
             links,
+            motions,
             charge,
             landings,
             steps,
@@ -2060,7 +2095,10 @@ impl Source<'_> {
         }
         let buttons = (code >> 16) as u16 & 15;
         let directions = code as u16;
-        if code >> 20 != 0x200 || buttons == 0 || directions > 0x3ff {
+        // The last part can be a direction, held or, with one more bit, new.
+        let turned = code >> 16 == 0x4000 && !prefix.is_empty() || code >> 16 == 0 && prefix.is_empty();
+        let stick = turned && directions & 0x3ff != 0 && directions < 2 * crate::book::NEWLY;
+        if !stick && (code >> 20 != 0x200 || buttons == 0 || directions > 0x3ff) {
             return Ok(None);
         }
         let input = Link {
@@ -2072,6 +2110,36 @@ impl Source<'_> {
             to: h(entry, 8)?,
         };
         Ok(Some(Sequence { states: vec![], prefix, ticks, input }))
+    }
+    // The follow-ups of a move on a motion of the stick or on a direction that
+    // begins during it. Those that are only held are with the landings.
+    fn motions(&self, m: &[u8]) -> Result<Vec<Sequence>> {
+        let l = &self.list;
+        let mut out = vec![];
+        let mut after = 0;
+        for c in l.cancels(m)? {
+            let open = l.opens(m, c, &mut after)?;
+            let (code, to) = (u32_at(c, 0)?, h(c, 8)?);
+            let timed = (0x8007..0x9000).contains(&code) || code >> 10 == 1;
+            if !timed || to >= 0x8000 || h(c, 16)? > h(c, 18)? || h(c, 18)? > 255 || h(c, 20)? > 255 {
+                continue;
+            }
+            // Requirement 149 with a zero is an ordinary fight.
+            let q = index(c, 4)?;
+            let asks = if q == 0 { vec![] } else { l.requirements(q)? };
+            if !asks.iter().all(|r| r.0 >= 0x8000 || matches!(r, (0 | 149, 0)) || *r == (141, l.1))
+                || !l.playable(to, l.row(11, usize::from(to))?)?
+            {
+                continue;
+            }
+            if let Some(mut t) = self.sequence(c)? {
+                t.input.first = if after == 0 { t.input.first } else { open };
+                if t.input.first <= t.input.last {
+                    out.push(t);
+                }
+            }
+        }
+        Ok(out)
     }
     fn throw(&self, grab: &[u8], command: Sequence, approach: u16) -> Result<Option<Throw>> {
         let l = &self.list;
@@ -2737,11 +2805,20 @@ impl Source<'_> {
             }
         }
         for mut command in sequences {
-            if command.states.first() == Some(&base) {
+            // A motion alone is for the states that list it.
+            if command.states.first() == Some(&base) && command.input.buttons != 0 {
                 command.states.clear();
             }
             let id = l.lead(command.input.to)?.map_or(command.input.to, |(grab, _)| grab);
             let m = l.row(11, usize::from(id))?;
+            // A motion alone can begin a wind-up or a step.
+            if command.input.buttons == 0 {
+                if !command.prefix.is_empty() && l.playable(id, m)? {
+                    todo.push_back(id);
+                    techniques.push(command);
+                }
+                continue;
+            }
             if h(m, 68)? == 0 {
                 continue;
             }
@@ -2792,6 +2869,7 @@ impl Source<'_> {
             }
             let strike = self.strike(id).with_context(|| format!("strike {id}"))?;
             todo.extend(strike.links.iter().map(|l| l.to));
+            todo.extend(strike.motions.iter().map(|t| t.input.to));
             todo.extend(strike.steps.iter().map(|step| step.input.to));
             todo.extend(strike.parries.iter().map(|p| p.to));
             todo.extend(strike.landings.iter().map(|l| l.input.to));

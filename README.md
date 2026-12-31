@@ -2,7 +2,7 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Rebuild your pak from the disc.** The builder now uses pak data version 13, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 23, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
+**Rebuild your pak from the disc.** The builder now uses pak data version 14, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 24, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
 
 - An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects, flowing water, steam, mist, ambient sounds and music that ends with a knockout, and [Tekken Force](#tekken-force) with all four stages. See [the Tekken 4 disc](#tekken-4-disc).
 - An optional **Tekken Tag Tournament** disc adds seven fighters, with Angel as a costume of Devil and Alex as one of Roger Jr. See [the Tekken Tag disc](#tekken-tag-tournament-disc).
