@@ -519,6 +519,23 @@ fn the_beaten_stay_beaten_when_another_needs_the_body() {
 }
 
 #[test]
+fn an_enemy_knocked_into_the_depth_is_beaten() {
+    let mut r = run(ALONE);
+    put(&mut r, 26., 0., 5., Vec2::X);
+    hold(&mut r, 0, 60);
+    let index = r.foes[0].index;
+    // Down on his back he slides over the edge.
+    let body = &mut r.foes[0].body;
+    body.set(Action::Down);
+    body.ground = false;
+    body.pos = Vec3::new(60., -1., 5.);
+    hold(&mut r, 0, 200);
+    assert_eq!(r.place.as_ref().unwrap().watch[index], Watch::Dead);
+    assert!(r.foes.iter().all(|e| e.index != index));
+    assert_eq!((r.gold, r.score), (100, 500));
+}
+
+#[test]
 fn an_enemy_who_drops_in_shows_a_motion_that_he_has() {
     let foe = Foe {
         name: "chr_tk_standard1_lv1_000000".into(),

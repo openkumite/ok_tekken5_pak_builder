@@ -144,6 +144,7 @@ impl Run {
         let Some(place) = self.place.take() else { return };
         let data = self.data.clone();
         let turns = TURNS + self.heroes.len() - 1;
+        let mut lost = vec![];
         for i in 0..self.foes.len() {
             let e = &mut self.foes[i];
             if e.body.halt > 0 {
@@ -152,8 +153,10 @@ impl Run {
             }
             let who = &data.fighters[e.who];
             e.body.advance(who, &place);
-            if e.body.pos.y < e.body.safe.y - 30. {
+            // Whoever is knocked into the depth is beaten as well.
+            if e.body.hp > 0 && e.body.pos.y < e.body.safe.y - 30. {
                 e.body.hp = 0;
+                lost.push(i);
             }
             e.wait = e.wait.saturating_sub(1);
             if e.body.hp == 0 || place.held {
@@ -183,6 +186,9 @@ impl Run {
             }
         }
         self.place = Some(place);
+        for i in lost {
+            self.beaten(i);
+        }
         self.shots();
     }
 
