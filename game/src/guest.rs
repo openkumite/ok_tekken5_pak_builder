@@ -72,6 +72,8 @@ struct Data {
     /// Of each, its place at rest, and back.
     bind: Vec<Mat4>,
     rest: Vec<Mat4>,
+    /// For every joint of the model the one of `skin` that carries it: itself, or the next above.
+    carrier: Vec<usize>,
     rig: Rig,
     /// A strike of the own for each level, which stands for one of another game.
     strikes: [Option<u16>; 3],
@@ -97,6 +99,14 @@ pub struct Guest {
     /// Where the joints were a tick ago.
     previous: Vec<Vec3>,
     calls: Vec<Call>,
+}
+
+/// Hair, ribbons and cloth of a guest whom another game's motion moves, kept by whoever draws them.
+pub struct Hair {
+    poser: Poser,
+    tick: u32,
+    /// The fight's tick and the pose of the last picture.
+    last: (u32, Vec<Mat4>),
 }
 
 /// A mesh with one picture.
@@ -262,6 +272,7 @@ impl Data {
             Mat4::from_rotation_translation(turn, at * UNIT)
         };
         let parents = skin.iter().map(|j| above(*j)).collect();
+        let carrier = (0..used.len()).map(|j| skin.binary_search(&j).ok().or_else(|| above(j)).unwrap_or(0)).collect();
         let kinds = skin.iter().map(|j| kind(*j)).collect();
         let rig = Rig::new(bind.iter().map(plain).collect(), parents, kinds, UNIT, None);
         let level = |n: u8| book.strikes.iter().find(|(_, m)| m.first > 0 && m.level == n).map(|(id, _)| *id);
@@ -270,7 +281,7 @@ impl Data {
         let win = win.map(|(clip, bank)| anyhow::Ok((clip.clone(), read(&bank.file)?))).transpose()?;
         let lines = catalog.arcade.speech.get(who).into_iter().flatten().map(|l| l.file.clone()).collect();
         let strikes = [level(5), level(2), level(1)];
-        Ok((Self { who, model, costume: costume.clone(), skin, bind, rest, rig, strikes, win, lines }, look))
+        Ok((Self { who, model, costume: costume.clone(), skin, bind, rest, carrier, rig, strikes, win, lines }, look))
     }
 }
 
@@ -455,6 +466,29 @@ impl Guest {
     }
     pub fn partner_pose(&self) -> Vec<Mat4> {
         self.pose_of(1)
+    }
+    /// Hangs hair, ribbons and cloth on a `pose` that is not the guest's own, a tick on whenever it or the fight has changed.
+    /// `hair`: none until then, when they go on from where they were.
+    pub fn drape(&self, hair: &mut Option<Hair>, pose: &mut [Mat4]) -> Result<()> {
+        let d = &*self.data;
+        let hair = hair.get_or_insert_with(|| Hair {
+            poser: self.posers[0].clone(),
+            tick: self.fight.ticks,
+            last: (0, vec![]),
+        });
+        // (while they are held the fight stands still, and who lies still does not move)
+        if hair.last.0 != self.fight.ticks || hair.last.1 != pose {
+            (hair.last, hair.tick) = ((self.fight.ticks, pose.to_vec()), hair.tick.wrapping_add(1));
+        }
+        let down = Mat4::from_translation(Vec3::NEG_Y * self.floor);
+        let mut bones: Vec<Mat4> = d.carrier.iter().map(|&i| down * pose[i] * d.rest[i]).collect();
+        let sample = Sample { tick: hair.tick, slot: 0, frame: 0, cinematic: false };
+        hair.poser.drape(&d.model, &d.costume, &mut bones, sample, Playback::Live)?;
+        let up = Mat4::from_translation(Vec3::Y * self.floor);
+        for ((m, j), bind) in pose.iter_mut().zip(&d.skin).zip(&d.bind) {
+            *m = up * bones[*j] * *bind;
+        }
+        Ok(())
     }
     fn head(&self, i: usize) -> Option<Vec3> {
         let head = *self.shown[i].get(HEAD)? * *self.data.bind.get(HEAD)?;
@@ -968,6 +1002,20 @@ mod tests {
             joints[20].y
         );
         ensure!(g[0].view().forward.x > 0.99 && g[1].view().forward.x < -0.99, "they look away");
+        // In a pose of another game, bent forward, what hangs from them falls.
+        let lean = Mat4::from_translation(Vec3::Y) * Mat4::from_rotation_z(-1.3) * Mat4::from_translation(Vec3::NEG_Y);
+        let stiff: Vec<Mat4> = g[0].matrices().iter().map(|m| lean * *m).collect();
+        let (mut hair, mut hung) = (None, vec![]);
+        for t in 0..120 {
+            // (nobody is quite still)
+            hung = stiff.iter().map(|m| Mat4::from_translation(Vec3::X * 1e-4 * (t % 2) as f32) * *m).collect();
+            g[0].drape(&mut hair, &mut hung)?;
+        }
+        let fell: Vec<f32> = hung.iter().zip(&stiff).map(|(a, b)| a.w_axis.y - b.w_axis.y).collect();
+        ensure!(hung.iter().all(|m| m.is_finite() && m.w_axis.y > -0.05), "torn");
+        // (Asuka's headband)
+        ensure!(name != "Asuka Kazama" || fell.iter().any(|y| *y < -0.05), "{fell:?}");
+        ensure!(fell.iter().all(|y| *y < 0.25), "it rises: {fell:?}");
         // Every button hits from near who crouches or walks on, and none who guards.
         let mut landed = 0;
         for button in 0..4 {
