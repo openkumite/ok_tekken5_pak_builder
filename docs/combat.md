@@ -294,6 +294,12 @@ In Defensive Training, the second fighter mirrors the horizontal directions in r
 
 Live capture stores one pad mask per tick, including hit stop, with a 30-second limit. A command demonstration uses the disc recording on a separate floor. The paused match, recorded inputs and settings are restored when the demo ends.
 
+### The styles of Mokujin
+
+The disc file of Mokujin holds a copy of Kazuya's moves, which the original never uses. For character 18 the program takes the style from a table with nine entries for each side, one for each round (`0x215c40`, `0x219250`). `0x219280` fills it before a match with an even choice of the 29 styles, without Heihachi and Devil Jin until they are open. Nobody copies Jinpachi, and Eddy and Panda share the moves of Christie and Kuma.
+
+Everybody is open here, so all 29 take part. The styles come from a number that is drawn before the VS screen, or from the seed of a network match. The body, the scenes and the gauge stay those of Mokujin. The moves, reactions and effects are those of the style, and so is the command list in Practice. Each stage of Tekken Force counts as a round. The game reads only the motions from the model of the other fighter and scales their root to the size of Mokujin. The voice group of Mokujin is empty on the disc, so the shouts of the copied moves stay silent.
+
 ## Local checks
 
 The SLUS-21059 conversion produced 4,438 strike, stance and preparation records, 432 automatic transitions, 28 directional stance transitions, 2,022 receiving clips across the fighter tables and 298 paired throw entries. Several commands can lead to one strike. A combination can also use several strikes. Throw entries include different ways of starting the same throw.

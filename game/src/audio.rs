@@ -179,6 +179,8 @@ pub(super) const EFFECT: f32 = 0.25;
 
 fn cue(fighter: usize, side: usize, cue: book::Cue, at: u16, allow_voice: bool) {
     match cue {
+        // The bank of Mokujin is empty on the disc: wood does not shout.
+        book::Cue::Voice(_) if fighter == mimic::MOKUJIN => {}
         book::Cue::Voice(slot) if allow_voice => {
             play(bank(fighter), usize::from(slot), VOICE, Some(1 + side as u8));
         }
@@ -286,6 +288,7 @@ fn swing(book: &book::Book, who: usize, side: usize, p: &fight::Player, before: 
     // the current clock must not repeat the startup voice.
     for &(at, sound) in &m.cues {
         if at == p.frame || (at == 0 && p.frame == 1 && action != p.action) {
+            let who = if matches!(sound, book::Cue::Beam) { p.moves(who) } else { who };
             cue(who, side, sound, at, voice);
         }
     }
@@ -329,12 +332,15 @@ pub(super) fn blow(strike: Option<&book::Strike>, damage: u8, blocked: bool) -> 
 }
 
 fn groan(data: &book::Combat, fighter: usize, side: usize, damage: u8) {
+    if fighter == mimic::MOKUJIN {
+        return;
+    }
     let (voice, gain) = cry(data.cries.get(fighter), damage);
     play(bank(fighter), voice, gain, Some(1 + side as u8));
 }
 /// What somebody hurt this much says, from 18 on. The disc draws lots among
 /// the cries for light or heavy hits. Every replay has to choose the same.
-/// The guests have one cry, and Mokujin has none on the disc.
+/// The guests have one cry.
 pub(super) fn cry(cries: Option<&[u8; 2]>, damage: u8) -> (usize, f32) {
     let heavy = usize::from(damage >= 20);
     match cries.map(|c| c[heavy]) {

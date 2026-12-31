@@ -375,7 +375,7 @@ impl Fight {
     // Some lessons are for a fighter on the floor. Any blow of the
     // demonstrating fighter that throws a body down that way gives the pose.
     fn lay_down(&mut self, side: usize, prone: bool) {
-        let by = self.players[0].fighter;
+        let by = self.players[0].style;
         let blows = self.data.fighters[by].strikes.iter();
         let falls = blows.flat_map(|(id, m)| [m.hit, m.counter].map(|r| (*id, r)));
         // Some falls play their whole clip and give no length of their own.
@@ -397,7 +397,7 @@ impl Fight {
     // of the demonstrating fighter gives.
     // It is about half over when the first button takes effect.
     fn launch(&mut self, lesson: &crate::book::Recording) {
-        let by = self.players[0].fighter;
+        let by = self.players[0].style;
         let book = &self.data.fighters[by];
         let height = |motion: u16| match motion {
             0x81cc => 49,

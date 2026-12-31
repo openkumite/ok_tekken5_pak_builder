@@ -37,10 +37,10 @@ mod shade;
 mod sway;
 #[path = "vapor.rs"]
 mod vapor;
-use crate::{Catalog, Page, Session, fight::Action, glb};
+use crate::{Catalog, Page, Session, fight::Action, glb, mimic};
 use crate::{
     book::Book,
-    fight::{Phase, ranked::Cut},
+    fight::{Phase, Player, ranked::Cut},
 };
 use anyhow::{Context, Result, anyhow, ensure};
 pub use brawl::{Lens, group_lens};
@@ -168,6 +168,11 @@ fn smooth(t: f32) -> f32 {
 
 pub(crate) fn read(file: &str) -> Result<Vec<u8>> {
     sdk::file(&format!("assets/{file}")).with_context(|| format!("Missing {file}"))
+}
+
+/// `len` bytes of a file from `at` on.
+pub(crate) fn read_part(file: &str, at: u64, len: u32) -> Result<Vec<u8>> {
+    sdk::file_part(&format!("assets/{file}"), at, len).with_context(|| format!("Missing {file}"))
 }
 
 // Keep the impact materials outside the five model slots.
@@ -527,6 +532,8 @@ pub(crate) struct BattlePose<'a> {
     pub looped: bool,
     pub victim: Option<&'a [motion::Frame]>,
     pub acting: &'a acting::Acting,
+    /// The clip of somebody else, whose moves these are.
+    pub copied: Option<&'a model::Clip>,
 }
 
 struct Shared {
@@ -577,6 +584,8 @@ pub(crate) struct Poser {
 pub struct Model {
     shades: Option<[u8; 3]>,
     poser: Poser,
+    // Whose motions this fighter copies.
+    moves: Option<mimic::Moves>,
     shine: Vec<[f32; 4]>,
     file: String,
     pub data: ModelData,
@@ -630,7 +639,10 @@ pub(crate) fn place(data: &ModelData, mut bones: Vec<Mat4>, pos: Vec2, facing: V
 
 impl Poser {
     fn sample_clip(data: &ModelData, nodes: &mut [model::Node], name: &str, frame: u32, looped: bool) -> Result<()> {
-        let c = data.clips.get(name).with_context(|| format!("Missing {name}"))?;
+        Self::sample(data.clips.get(name).with_context(|| format!("Missing {name}"))?, nodes, frame, looped);
+        Ok(())
+    }
+    fn sample(c: &model::Clip, nodes: &mut [model::Node], frame: u32, looped: bool) {
         let t = frame as f32 / 60.;
         let t = if looped && c.duration > 0. { t % c.duration } else { t.min(c.duration) };
         for ch in &c.channels {
@@ -642,8 +654,6 @@ impl Poser {
                 Track::S(v) => n.s = v[a].lerp(v[b], f),
             }
         }
-
-        Ok(())
     }
 
     fn within(
@@ -686,7 +696,7 @@ impl Poser {
     // The common motions have no copies in the costume GLBs. Decode one
     // clip on demand, then apply its local rotations to this fighter's rig.
     pub fn battle(&mut self, data: &ModelData, book: &Book, common: &[u8], pose: BattlePose<'_>) -> Result<Vec<Mat4>> {
-        let BattlePose { slot, frame, looped, victim, acting, receiving } = pose;
+        let BattlePose { slot, frame, looped, victim, acting, receiving, copied } = pose;
         let mut nodes = data.nodes.clone();
         if slot & 0x8000 != 0 || victim.is_some() {
             if self.shared.as_ref().is_none_or(|c| c.slot != slot) {
@@ -719,6 +729,8 @@ impl Poser {
                 }
             }
             nodes[data.joints[0]].t = place.into();
+        } else if let Some(clip) = copied {
+            Self::sample(clip, &mut nodes, u32::from(frame), looped);
         } else {
             let name = format!("a_{slot:04}");
             Self::sample_clip(data, &mut nodes, &name, u32::from(frame), looped)?;
@@ -941,6 +953,7 @@ impl Model {
         let mut this = Self {
             shades: outfit.map(|v| v.0),
             poser: Poser::default(),
+            moves: None,
             shine: vec![],
             file: file.into(),
             data,
@@ -1363,6 +1376,33 @@ impl Model {
     fn battle(&mut self, book: &Book, common: &[u8], pose: BattlePose<'_>) -> Result<Vec<Mat4>> {
         self.poser.battle(&self.data, book, common, pose)
     }
+    // Loads the motions of the style that this fighter has now.
+    // False: they were there.
+    fn learn(&mut self, data: &Catalog, fighter: usize, style: usize) -> Result<bool> {
+        if fighter == style {
+            self.moves = None;
+            return Ok(false);
+        }
+        let file = &data.fighters[data.roster[style].first].file;
+        if self.moves.as_ref().is_some_and(|m| &m.file == file) {
+            return Ok(false);
+        }
+        let [own, theirs] = [fighter, style].map(|i| skeleton::scale(&data.combat.fighters[i].skeleton));
+        self.moves = Some(mimic::Moves::load(file, own? / theirs?)?);
+        Ok(true)
+    }
+    // The pose of a fight, by the moves of the style.
+    fn fight(&mut self, data: &Catalog, p: &Player, pose: BattlePose<'_>) -> Result<Vec<Mat4>> {
+        self.learn(data, p.fighter, p.style)?;
+        let copied = match &mut self.moves {
+            Some(moves) if pose.slot & 0x8000 == 0 && pose.victim.is_none() => {
+                Some(moves.clip(&format!("a_{:04}", pose.slot), &self.data.joints)?)
+            }
+            _ => None,
+        };
+        let pose = BattlePose { copied, ..pose };
+        self.poser.battle(&self.data, &data.combat.fighters[p.fighter], &data.combat.common, pose)
+    }
     fn place(&mut self, bones: Vec<Mat4>, pos: Vec2, facing: Vec2) -> Result<Vec<Mat4>> {
         self.poser.place(&self.data, bones, pos, facing)
     }
@@ -1744,6 +1784,18 @@ fn cast<'a>(data: &'a Catalog, g: &Session) -> Vec<(usize, &'a str, Outfit<'a>)>
     list
 }
 
+// The styles that a VS screen can load before the fight: the model, the
+// fighter and the style.
+fn copies(g: &Session) -> Vec<(usize, usize, usize)> {
+    if let Some(m) = g.party.melee.as_ref().filter(|_| g.party.set(g.page)) {
+        return m.seats.iter().enumerate().map(|(i, s)| (i + 1, s.player.fighter, s.player.style)).collect();
+    }
+    if !matches!(g.page, Page::Versus(_)) {
+        return vec![];
+    }
+    g.picks.iter().enumerate().map(|(i, p)| (i + 1, p.id, mimic::style(p.id, Some(g.luck), 1, i))).collect()
+}
+
 #[derive(Default)]
 pub struct View {
     acting: acting::Bank,
@@ -1952,6 +2004,12 @@ impl View {
                 return Ok(false);
             }
         }
+        for (slot, id, style) in copies(g) {
+            let model = self.slots[slot].as_mut().context("missing fighter")?;
+            if model.learn(data, id, style)? {
+                return Ok(false);
+            }
+        }
         Ok(true)
     }
 
@@ -2012,6 +2070,7 @@ impl View {
                     looped: false,
                     victim: None,
                     acting: &acting,
+                    copied: None,
                 };
                 let mut bones = fighter.battle(&data.combat.fighters[pick.id], &banks.body, pose)?;
                 fighter.drape(
@@ -2248,27 +2307,33 @@ impl View {
                 hero.or(entrance.map(|(side, _)| side))
             };
             let who = [0, 1].map(|i| data.flair(f.players[i].fighter, data.model(g.picks[i])));
-            self.flashes.begin(data, &who, g.arena, f.ticks, f.players[0].pos)?;
+            let moves = [0, 1].map(|i| f.players[i].moves(who[i]));
+            let sheets = [who, moves].concat();
+            self.flashes.begin(data, &sheets, g.arena, f.ticks, f.players[0].pos)?;
             for (i, p) in f.players.iter().enumerate() {
                 if solo.is_some_and(|side| side != i) {
                     continue;
                 }
                 let c = data.model(g.picks[i]);
                 let book = f.book(i);
+                let body = &data.combat.fighters[p.fighter];
                 let looped = matches!(
                     p.action,
                     Action::Idle | Action::Step(_) | Action::Block(_) | Action::CrouchWalk | Action::SideWalk(_)
                 );
                 let mut facing = p.facing(if i == 0 { axis } else { -axis });
                 let (motion, tick, receiving) = p.motion(book);
-                let (mut slot, mut frame) = entrance.map_or((motion, tick), |(_, frame)| (book.intro, frame));
+                let (mut slot, mut frame) = entrance.map_or((motion, tick), |(_, frame)| (body.intro, frame));
                 if p.action == Action::ProneRise && slot == 0x81b7 {
                     frame = frame.saturating_sub(5);
                 }
                 let mut looped = looped && !p.recovering();
+                // Scenes are of the body, not of the style.
+                let mut scene = entrance.is_some() || cue.is_some();
                 if let Some(r) = &f.ranked {
                     let poses = &f.poses[i];
                     if awaiting {
+                        scene = true;
                         let (fall, duration) = poses.fall.unwrap_or((0x81eb, 0));
                         let t = g.time as u16;
                         if t < duration && g.page == Page::Continue {
@@ -2281,8 +2346,12 @@ impl View {
                             looped = poses.loss.is_some();
                         }
                         facing = Vec2::X;
-                    } else if matches!(r.cut, Cut::Victory(_)) && !f.finished() {
-                        slot = poses.round.unwrap_or(slot);
+                    } else if matches!(r.cut, Cut::Victory(_))
+                        && !f.finished()
+                        && let Some(round) = poses.round
+                    {
+                        scene = true;
+                        slot = round;
                     }
                 }
                 let acting = &actors[i];
@@ -2332,8 +2401,13 @@ impl View {
                     looped: looped && f.pair.is_none() && entrance.is_none(),
                     victim,
                     acting,
+                    copied: None,
                 };
-                let bones = fighter.battle(book, &data.combat.common, pose)?;
+                let bones = if scene {
+                    fighter.battle(body, &data.combat.common, pose)?
+                } else {
+                    fighter.fight(data, p, pose)?
+                };
                 let bones = if let Some(shot) = &acting.shot {
                     // The camera follows the authored root travel. Removing
                     // that travel here would move the actor out of frame.
@@ -2377,7 +2451,7 @@ impl View {
                     flights.extend(Flight::from(p, book, head, facing, gap));
                 }
                 if vivid {
-                    let who = [i, 1 - i].map(|i| who[i]);
+                    let who = [i, 1 - i].map(|i| if scene { who[i] } else { moves[i] });
                     let doing = match f.pair {
                         _ if let Some((side, clip, t)) = cue => Some(Doing::acts(clip, t, usize::from(i != side), who)),
                         Some(pair) => {

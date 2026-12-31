@@ -1883,6 +1883,8 @@ fn load_every_stage_and_costume() -> Result<()> {
             fight.phase = Phase::Intro(62);
             app.view.draw(data, g, 1.7)?;
             g.game.as_mut().unwrap().phase = Phase::Play;
+            // Mokujin has the strikes of somebody else.
+            let book = &data.combat.fighters[g.game.as_ref().unwrap().players[0].style];
             for action in [
                 Action::Idle,
                 Action::Step(true),
@@ -1905,11 +1907,11 @@ fn load_every_stage_and_costume() -> Result<()> {
                 Action::Down,
             ]
             .into_iter()
-            .chain(data.combat.fighters[id].strikes.keys().copied().map(Action::Attack))
+            .chain(book.strikes.keys().copied().map(Action::Attack))
             {
                 let p = &mut g.game.as_mut().unwrap().players[0];
                 p.action = action;
-                p.frame = if let Action::Attack(a) = action { data.combat.fighters[id].strikes[&a].first } else { 15 };
+                p.frame = if let Action::Attack(a) = action { book.strikes[&a].first } else { 15 };
                 app.view.draw(data, g, 1.7)?;
             }
         }

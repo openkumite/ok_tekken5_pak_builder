@@ -353,6 +353,7 @@ mod tests {
                     looped: true,
                     victim: None,
                     acting: &Default::default(),
+                    copied: None,
                 };
                 let raw = actor.poser.battle(&actor.data, book, &data.combat.common, pose)?;
                 let before = place(&actor.data, raw, -Vec2::X, Vec2::X)?;

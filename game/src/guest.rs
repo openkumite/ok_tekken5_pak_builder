@@ -442,7 +442,7 @@ impl Guest {
             face.shot = None;
         }
         let Posed { slot, frame, looped, receiving, facing, victim } = shown;
-        let pose = BattlePose { slot, frame, looped, receiving, victim, acting: &face };
+        let pose = BattlePose { slot, frame, looped, receiving, victim, acting: &face, copied: None };
         let bones = poser.battle(&d.model, f.book(i), &f.data.common, pose)?;
         let mut bones = poser.place(&d.model, bones, p.pos, facing)?;
         if i == 0 {

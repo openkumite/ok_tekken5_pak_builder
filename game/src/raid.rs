@@ -115,6 +115,13 @@ pub struct Seat {
     brain: Brain,
 }
 impl Seat {
+    // Somebody who copies others has another style in each stage.
+    fn styled(mut self, luck: Option<u32>, stage: usize, seat: usize) -> Self {
+        let p = &mut self.player;
+        p.style = mimic::style(p.fighter, luck, stage as u16 + 1, seat);
+        p.by = p.style;
+        self
+    }
     fn new(fighter: usize, pos: Vec2) -> Self {
         Self {
             player: Player { runner: true, ..Player::new(fighter, pos) },
@@ -280,10 +287,10 @@ impl Raid {
         let mut f = Fight::new(Mode::Versus, [heroes[0]; 2], data.clone(), arena);
         f.melee = true;
         f.seed ^= seed;
+        f.luck = Some(seed);
         let mut seats = vec![Seat::new(heroes[0], Vec2::ZERO); SEATS];
         for (s, &id) in seats.iter_mut().zip(heroes) {
             s.player.fighter = id;
-            s.player.by = id;
         }
         let reach = data.fighters.iter().skip(land.first).map(openers).collect();
         let rules = Rules::new(land.scripts[0].clone(), 1, &Field::default(), &mut vec![]);
@@ -331,7 +338,7 @@ impl Raid {
         self.f.broken = 0;
         for (i, s) in self.seats.iter_mut().enumerate() {
             let controls = s.controls;
-            *s = Seat::new(s.player.fighter, Vec2::ZERO);
+            *s = Seat::new(s.player.fighter, Vec2::ZERO).styled(self.f.luck, stage, i);
             s.controls = controls;
             s.present = i < self.heroes;
             s.set_life(FULL);
@@ -373,7 +380,7 @@ impl Raid {
     }
 
     pub fn book(&self, i: usize) -> &Book {
-        &self.f.data.fighters[self.seats[i].player.fighter]
+        &self.f.data.fighters[self.seats[i].player.style]
     }
     pub fn held(&self, i: usize) -> Option<&Grip> {
         self.grips.iter().find(|g| g.attacker == i || g.victim == i)
@@ -464,7 +471,7 @@ impl Raid {
                     self.seats[k].foe = self.prey(k);
                 }
                 Act::Boss(p) => {
-                    let mut s = Seat::new(self.bosses[self.stage], place(&p));
+                    let mut s = Seat::new(self.bosses[self.stage], place(&p)).styled(self.f.luck, self.stage, BOSS);
                     s.player.locked = turn(&p);
                     s.present = true;
                     s.set_life(FULL);
@@ -533,7 +540,7 @@ impl Raid {
         let axis = self.toward(k);
         let s = &mut self.seats[k];
         s.set_life(0);
-        s.player.by = s.player.fighter;
+        s.player.by = s.player.style;
         let r = Reaction { motion: 0x8140, frames: 50, knockdown: true, slide: (20, 15), ..Reaction::default() };
         s.player.stagger(axis, r, false, false);
     }

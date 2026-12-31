@@ -186,7 +186,8 @@ impl View {
         let mut flights: Vec<Flight> = vec![];
         let who: Vec<_> =
             m.seats.iter().zip(&picks).map(|(s, &p)| data.flair(s.player.fighter, data.model(p))).collect();
-        self.flashes.begin(data, &who, f.arena, f.ticks, m.seats[0].player.pos)?;
+        let moves: Vec<_> = m.seats.iter().zip(&who).map(|(s, &w)| s.player.moves(w)).collect();
+        self.flashes.begin(data, &[&who[..], &moves].concat(), f.arena, f.ticks, m.seats[0].player.pos)?;
         for (i, seat) in m.seats.iter().enumerate() {
             let p = &seat.player;
             let costume = data.model(picks[i]);
@@ -223,8 +224,9 @@ impl View {
                 looped: looped && grip.is_none(),
                 victim,
                 acting: &Default::default(),
+                copied: None,
             };
-            let bones = fighter.battle(book, &data.combat.common, pose)?;
+            let bones = fighter.fight(data, p, pose)?;
             let mut bones = fighter.place(bones, p.pos, facing)?;
             for b in &mut bones {
                 b.w_axis.y += p.raise();
@@ -238,9 +240,9 @@ impl View {
                 Some(grip) => {
                     let (side, other) = if i == grip.attacker { (0, seat.foe) } else { (1, grip.attacker) };
                     let throw = &m.book(grip.attacker).throws[grip.pair.hand];
-                    Some(Doing::held(throw, grip.pair.hand, grip.pair.frame, side, [who[i], who[other]]))
+                    Some(Doing::held(throw, grip.pair.hand, grip.pair.frame, side, [moves[i], moves[other]]))
                 }
-                None => Doing::of(p, book, source, [who[i], p.origin()]),
+                None => Doing::of(p, book, source, [moves[i], p.origin()]),
             };
             let joints = flashes::joints(&fighter.data, &bones);
             self.flashes.watch(&data.combat.flashes, i, doing, &joints, facing);
@@ -279,7 +281,8 @@ impl View {
         (i, t): (usize, u16),
         (aspect, s): (f32, &mut Scene),
     ) -> Result<[[f32; 3]; 2]> {
-        let (p, book) = (&m.seats[i].player, m.book(i));
+        let p = &m.seats[i].player;
+        let book = &data.combat.fighters[p.fighter];
         let clip = m.opening[i].as_ref();
         let bank = data.arcade.scenes.get(p.fighter).and_then(|s| s.acting.as_ref());
         let [acting, _] = match (clip, bank) {
@@ -315,7 +318,8 @@ impl View {
         self.flashes.begin(data, &[who], m.f.arena, m.f.ticks, m.seats[0].player.pos)?;
         let fighter = self.dressed(i + 1, &costume.file, None)?;
         let slot = clip.map_or(book.intro, |c| c.slot);
-        let pose = BattlePose { receiving: false, slot, frame: t, looped: false, victim: None, acting: &acting };
+        let pose =
+            BattlePose { receiving: false, slot, frame: t, looped: false, victim: None, acting: &acting, copied: None };
         let mut bones = fighter.battle(book, &data.combat.common, pose)?;
         if acting.shot.is_none() {
             // The camera of the disc follows the recorded way instead.

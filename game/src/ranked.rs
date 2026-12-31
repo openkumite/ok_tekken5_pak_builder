@@ -378,7 +378,7 @@ impl Fight {
                 }
                 _ if accept
                     && item == Item::Commands
-                    && !self.data.fighters[self.players[0].fighter].commands.is_empty() =>
+                    && !self.data.fighters[self.players[0].style].commands.is_empty() =>
                 {
                     self.list = Some(self.selected[0])
                 }

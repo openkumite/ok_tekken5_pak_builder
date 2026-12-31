@@ -99,6 +99,13 @@ impl View {
             marks()?;
             self.troop.marks = true;
         }
+        let boss = mimic::style(r.bosses[r.stage], r.f.luck, r.stage as u16 + 1, BOSS);
+        let heroes = r.seats[..r.heroes].iter().enumerate().map(|(i, s)| (i + 1, s.player.fighter, s.player.style));
+        for (slot, id, style) in heroes.chain([(CHIEF, r.bosses[r.stage], boss)]) {
+            if self.slots[slot].as_mut().context("missing fighter")?.learn(data, id, style)? {
+                return Ok(false);
+            }
+        }
         self.assign(force, r)
     }
 
@@ -171,6 +178,9 @@ impl View {
         let who = |i: usize| data.flair(r.seats[i].player.fighter, data.model(g.raid_pick(r, i)));
         // The soldiers have no effects of their own.
         let cast: Vec<_> = (0..HEROES).chain([BOSS]).filter(|&i| r.seats[i].present).map(who).collect();
+        let moves = |i: usize| r.seats[i].player.moves(who(i));
+        let learnt = (0..HEROES).chain([BOSS]).filter(|&i| r.seats[i].present).map(moves);
+        let cast: Vec<_> = cast.into_iter().chain(learnt).collect();
         self.flashes.begin(data, &cast, r.f.arena, r.f.ticks, lead.player.pos)?;
         let mut placed = Vec::with_capacity(BOSS + 1);
         for (i, seat) in r.seats.iter().enumerate().take(BOSS + 1) {
@@ -206,10 +216,10 @@ impl View {
                     Some(grip) => {
                         let (side, other) = if i == grip.attacker { (0, seat.foe) } else { (1, grip.attacker) };
                         let throw = &r.book(grip.attacker).throws[grip.pair.hand];
-                        let other = r.seats.get(other).map_or(usize::MAX, |s| s.player.fighter);
-                        Some(Doing::held(throw, grip.pair.hand, grip.pair.frame, side, [who(i), other]))
+                        let other = r.seats.get(other).map_or(usize::MAX, |s| s.player.style);
+                        Some(Doing::held(throw, grip.pair.hand, grip.pair.frame, side, [moves(i), other]))
                     }
-                    None => Doing::of(p, r.book(i), &data.combat.fighters[p.origin()], [who(i), p.origin()]),
+                    None => Doing::of(p, r.book(i), &data.combat.fighters[p.origin()], [moves(i), p.origin()]),
                 };
                 self.flashes.watch(&data.combat.flashes, i.min(HEROES), doing, &joints, p.facing(r.toward(i)));
             }
@@ -305,8 +315,9 @@ impl View {
             looped: looped && grip.is_none(),
             victim,
             acting: &Default::default(),
+            copied: None,
         };
-        let bones = model.battle(book, &data.combat.common, pose)?;
+        let bones = model.fight(data, p, pose)?;
         let mut bones = model.place(bones, p.pos, facing)?;
         for b in &mut bones {
             b.w_axis.y += p.raise() + seat.floor;

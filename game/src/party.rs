@@ -361,6 +361,7 @@ impl Session {
         }
         m.f.controls = self.controls;
         m.f.difficulty = self.difficulty.min(DIFFICULTIES.len() - 1) as u8;
+        m.draw(sdk::random() as u32);
         m.open(p.picks.map(|p| data.arcade.poses(p.id, 0).intro));
         self.arena = p.arena;
         p.melee = Some(m);
@@ -392,6 +393,7 @@ impl Session {
             let mut f = Fight::new(Mode::Versus, [ids[0], ids[1]], data.combat.clone(), self.arena);
             f.poses = self.picks.map(|p| data.arcade.poses(p.id, 0));
             f.set_seed(setup.seed);
+            f.draw(setup.seed);
             f.phase = Phase::Intro(0);
             self.game = Some(f);
             self.go(Page::Battle);
@@ -399,6 +401,7 @@ impl Session {
             let rule = if setup.kind == Kind::Teams { Rule::Teams } else { Rule::All };
             let mut m = Melee::new(rule, ids, setup.human.map(|h| !h), data.combat.clone(), self.arena);
             m.f.set_seed(setup.seed);
+            m.draw(setup.seed);
             m.online = true;
             m.open(setup.picks.map(|p| data.arcade.poses(p.id, 0).intro));
             self.party.melee = Some(m);

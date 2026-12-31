@@ -1,7 +1,7 @@
 //! Local 60 Hz matches. Test both players against the same pre-contact state.
 use crate::{
     book::{Book, Combat, Link, Reaction, Strike},
-    moves,
+    mimic, moves,
 };
 use anyhow::{Context, Result};
 use glam::Vec2;
@@ -81,6 +81,8 @@ impl Action {
 #[derive(Clone, Copy)]
 pub struct Player {
     pub fighter: usize,
+    /// Whose moves this is. Mokujin has those of somebody else.
+    pub style: usize,
     // The fighter whose move list holds the current reaction.
     pub by: usize,
     // The same for the pose held on the tick of a new hit.
@@ -144,6 +146,7 @@ impl Player {
     fn new(fighter: usize, pos: Vec2) -> Self {
         Self {
             fighter,
+            style: fighter,
             by: fighter,
             held_by: fighter,
             pos,
@@ -274,6 +277,10 @@ impl Player {
         }
     }
     // The fighter whose move list holds the clip on the screen.
+    /// Whose moves these are. `who` is the fighter, or a costume of its own.
+    pub fn moves(&self, who: usize) -> usize {
+        if self.style == self.fighter { who } else { self.style }
+    }
     pub fn origin(&self) -> usize {
         let held = self.frame == 0
             && self.contact_pose.is_some()
@@ -806,7 +813,7 @@ impl Player {
                 }
                 // Finish the first part of the step.
                 self.buffer = queued;
-            } else if self.fighter == 18 && matches!(buttons, 4 | 8) && dir == 32 {
+            } else if self.style == 18 && matches!(buttons, 4 | 8) && dir == 32 {
                 self.set(Action::Side(buttons == 4));
                 return;
             } else if let Some(l) = self.steps.button(book, buttons, dir).or_else(|| moves::opener(book, buttons, dir))
@@ -1229,6 +1236,8 @@ pub struct Fight {
     freeze: u8,
     quiet: u16,
     seed: u32,
+    // What the styles come from. None: everybody has the moves of the disc.
+    pub luck: Option<u32>,
     cpu: [u16; 2],
     think: [u8; 2],
     pub data: Arc<Combat>,
@@ -1392,6 +1401,7 @@ impl Fight {
             ticks: 0,
             quiet: 0,
             seed: 9029,
+            luck: None,
             cpu: [0; 2],
             think: [0; 2],
             data,
@@ -1412,6 +1422,31 @@ impl Fight {
             tracking: None,
         }
     }
+    /// Draws the styles of a fighter who copies others.
+    pub fn draw(&mut self, luck: u32) {
+        self.luck = Some(luck);
+        self.restyle();
+    }
+    // The style of this round.
+    fn restyle(&mut self) {
+        let old = self.players.map(|p| p.style);
+        for (i, p) in self.players.iter_mut().enumerate() {
+            p.style = mimic::style(p.fighter, self.luck, self.round, i);
+        }
+        let new = self.players.map(|p| p.style);
+        if new == old {
+            return;
+        }
+        for (i, p) in self.players.iter_mut().enumerate() {
+            p.by = new[1 - i];
+            if new[i] != old[i] && self.mode != Mode::Practice {
+                p.settle_down(&self.data.fighters[new[i]]);
+            }
+        }
+        if self.mode == Mode::Practice {
+            self.drill = Drill::new(&self.data.fighters[new[1]].commands);
+        }
+    }
     pub fn reseed(&mut self, seed: u32) {
         self.seed ^= seed;
     }
@@ -1425,7 +1460,7 @@ impl Fight {
         }
     }
     pub fn book(&self, i: usize) -> &Book {
-        &self.data.fighters[self.players[i].fighter]
+        &self.data.fighters[self.players[i].style]
     }
     // The move list that the reaction of this player comes from.
     pub fn source(&self, i: usize) -> &Book {
@@ -1437,6 +1472,8 @@ impl Fight {
         next.controls = self.controls;
         next.difficulty = self.difficulty;
         next.goal = self.goal;
+        next.luck = self.luck;
+        next.restyle();
         next
     }
     /// What a player shows now, before a cutscene has its say.
@@ -1818,7 +1855,7 @@ impl Fight {
         // foot along the fight axis instead of splitting a radial push.
         let first_flinch = |p: &Player| matches!(p.action, Action::Stun(_, _, false)) && p.frame == 1;
         let attack = |p: &Player| match p.action {
-            Action::Attack(id) => self.data.fighters[p.fighter].strikes[&id].level == 5,
+            Action::Attack(id) => self.data.fighters[p.style].strikes[&id].level == 5,
             _ => false,
         };
         let high = first_flinch(a) && attack(b) || first_flinch(b) && attack(a);
@@ -1966,7 +2003,7 @@ impl Fight {
             }
             return;
         }
-        p.advance(&self.data.fighters[p.fighter], opponent, pad, press, prior[1 - i].pos - prior[i].pos, side);
+        p.advance(&self.data.fighters[p.style], opponent, pad, press, prior[1 - i].pos - prior[i].pos, side);
         // A connected string turns to follow a staggered receiver
         // while keeping its authored footwork on the takeoff axis.
         // Stop tracking once the opponent can sidestep again.
@@ -2017,7 +2054,7 @@ impl Fight {
         let (mut a, b) = (before[i], before[j]);
         a.locked = a.aim.unwrap_or(a.locked);
         let Action::Attack(id) = a.action else { return Event::None };
-        let m = &self.data.fighters[a.fighter].strikes[&id];
+        let m = &self.data.fighters[a.style].strikes[&id];
         let air = b.airborne(self.source(j));
         if a.connected
             || m.first == 0
@@ -2134,7 +2171,7 @@ impl Fight {
         let drift = if blocked { Vec2::ZERO } else { impulse * (0.011 + 0.0012 * f32::from(m.damage.min(32))) };
         let contact_pose = b.motion(self.book(j));
         let strong = !blocked && m.damage >= STRONG;
-        let by = u8::try_from(a.fighter).ok().filter(|_| strong);
+        let by = u8::try_from(a.style).ok().filter(|_| strong);
         let impact = Impact { drift, point: b.pos - a.locked * 0.22, height, blocked, by, age: 0 };
         self.impact = Some(impact);
         let target = &mut self.players[j];
@@ -2153,7 +2190,7 @@ impl Fight {
                 if blocked { crouching } else { low },
             );
             target.held_by = b.origin();
-            target.by = a.fighter;
+            target.by = a.style;
             target.impulse = impulse;
             // A paired throw uses an external frame stream that ends
             // when the grab releases. It cannot become a common slot.
@@ -2438,13 +2475,13 @@ impl Fight {
         self.swapped ^= pair.swap;
     }
     fn land_throw(&mut self, pair: Pair) {
-        let grab = &self.data.fighters[self.players[pair.attacker].fighter].throws[pair.hand];
+        let grab = &self.data.fighters[self.players[pair.attacker].style].throws[pair.hand];
         // Some paired moves end standing. Only keep a grounded receiver
         // when the hips actually finish below the crouching stance.
         if let Some(end) = grab.victim.last()
             && end[0][1] + end[1][1] < 550.
         {
-            let by = self.players[pair.attacker].fighter;
+            let by = self.players[pair.attacker].style;
             let p = &mut self.players[1 - pair.attacker];
             p.locked = pair.axis;
             p.by = by;
@@ -2456,7 +2493,7 @@ impl Fight {
     fn throw_frame(&mut self, mut pair: Pair, pads: [u16; 2]) -> Event {
         let i = pair.attacker;
         let j = 1 - i;
-        let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
+        let t = &self.data.fighters[self.players[i].style].throws[pair.hand];
         let new: [u16; 2] = std::array::from_fn(|k| pads[k] & !pair.held[k] & 15);
         pair.held = pads;
         if pair.frame < 10 && new[1] & 3 == t.escape {
@@ -2503,7 +2540,7 @@ impl Fight {
         if let Some(next) = to.and_then(|to| self.follow_throw(pair, usize::from(to))) {
             pair = next;
         }
-        let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
+        let t = &self.data.fighters[self.players[i].style].throws[pair.hand];
         let Some(&path) = t.path.get(usize::from(pair.frame)) else {
             self.release_pair(pair);
             self.think = [0; 2];
@@ -2514,7 +2551,7 @@ impl Fight {
                 p.steps = Default::default();
             }
             self.land_throw(pair);
-            let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
+            let t = &self.data.fighters[self.players[i].style].throws[pair.hand];
             let receiver = &mut self.players[j];
             if matches!(receiver.action, Action::Ground(_)) && usize::from(pair.frame) < t.victim.len() {
                 receiver.frame = pair.frame;
@@ -2527,7 +2564,7 @@ impl Fight {
             p.decay();
         }
         self.throw_motion(pair, path);
-        let t = &self.data.fighters[self.players[i].fighter].throws[pair.hand];
+        let t = &self.data.fighters[self.players[i].style].throws[pair.hand];
         let mut event = Event::None;
         for &(frame, damage) in &t.hits {
             if frame != pair.frame {
@@ -2568,6 +2605,7 @@ impl Fight {
         next.cracked = self.cracked;
         next.round = self.round.saturating_add(1);
         next.seed = self.seed;
+        next.restyle();
         *self = next;
     }
     pub fn preview(&self) -> Option<usize> {
@@ -2592,7 +2630,7 @@ impl Fight {
         }
         if let Some(row) = self.list {
             let event = self.command_list(input, row);
-            let who = self.players[0].fighter;
+            let who = self.players[0].style;
             if let Some(row) = self.list.filter(|_| self.mode == Mode::Practice && self.training.capture)
                 && self.verdict.is_none_or(|v| (v.0, v.1) != (who, row))
             {

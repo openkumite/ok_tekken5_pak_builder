@@ -509,6 +509,7 @@ mod tests {
                         looped: false,
                         victim: Some(&grab.victim),
                         acting: &Default::default(),
+                        copied: None,
                     };
                     let raw = actor.poser.battle(&actor.data, &data.combat.fighters[id], &data.combat.common, pose)?;
                     let [x, z] = grab.path[t][1];

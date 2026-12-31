@@ -130,7 +130,7 @@ impl Melee {
         });
         let mut seats: [Seat; SEATS] = seats;
         for s in &mut seats {
-            if let Some(book) = f.data.fighters.get(s.player.fighter) {
+            if let Some(book) = f.data.fighters.get(s.player.style) {
                 s.player.settle_down(book);
             }
         }
@@ -154,6 +154,26 @@ impl Melee {
             m.seats[i].player.locked = m.toward(i);
         }
         m
+    }
+
+    /// Draws the styles of the fighters who copy others.
+    pub fn draw(&mut self, luck: u32) {
+        self.f.draw(luck);
+        self.restyle();
+    }
+    // The styles of this round.
+    fn restyle(&mut self) {
+        for i in 0..SEATS {
+            let p = &mut self.seats[i].player;
+            let style = mimic::style(p.fighter, self.f.luck, self.f.round, i);
+            if style != p.style {
+                p.style = style;
+                p.settle_down(&self.f.data.fighters[style]);
+            }
+        }
+        for i in 0..SEATS {
+            self.seats[i].player.by = self.seats[i ^ 1].player.style;
+        }
     }
 
     /// Begins with the entrance of each fighter, one after another.
@@ -191,7 +211,7 @@ impl Melee {
     }
 
     pub fn book(&self, i: usize) -> &Book {
-        &self.f.data.fighters[self.seats[i].player.fighter]
+        &self.f.data.fighters[self.seats[i].player.style]
     }
     pub fn toward(&self, i: usize) -> Vec2 {
         let s = &self.seats[i];
@@ -564,6 +584,8 @@ impl Melee {
         next.f.round = self.f.round.saturating_add(1);
         next.wins = self.wins;
         next.online = self.online;
+        next.f.luck = self.f.luck;
+        next.restyle();
         *self = next;
     }
 
@@ -725,7 +747,7 @@ impl Fight {
                 }
             }
             Action::Attack(id) => {
-                let m = &self.data.fighters[p.fighter].strikes[&id];
+                let m = &self.data.fighters[p.style].strikes[&id];
                 p.strike_travel(m);
                 if p.frame >= m.end {
                     p.set(Action::Idle);

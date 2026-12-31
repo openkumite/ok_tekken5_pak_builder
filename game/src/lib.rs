@@ -10,6 +10,7 @@ pub mod fight;
 mod force;
 mod glb;
 mod lineup;
+mod mimic;
 mod mission;
 mod moves;
 mod online;
@@ -468,6 +469,8 @@ struct Session {
     bout: usize,
     game: Option<Fight>,
     time: u32,
+    // Of the next fight. The styles of Mokujin come from it.
+    luck: u32,
     clip: usize,
     item: usize,
     paused: bool,
@@ -508,6 +511,7 @@ impl Default for Session {
             bout: 0,
             game: None,
             time: 0,
+            luck: 0,
             clip: 0,
             item: 0,
             paused: false,
@@ -698,6 +702,7 @@ impl Session {
     fn versus(&mut self, data: &Catalog, mode: Mode) {
         self.prepare(data, mode);
         self.go(Page::Versus(mode));
+        self.luck = sdk::random() as u32;
     }
     fn prepare(&mut self, data: &Catalog, mode: Mode) {
         if mode == Mode::Arcade && self.ranked() {
@@ -727,6 +732,11 @@ impl Session {
     }
     fn begin(&mut self, data: &Catalog, mode: Mode, entrances: bool) {
         let mut fight = Fight::new(mode, self.picks.map(|p| p.id), data.combat.clone(), self.arena);
+        // The VS screen has drawn the styles and loaded their motions.
+        if !matches!(self.page, Page::Versus(_)) {
+            self.luck = sdk::random() as u32;
+        }
+        fight.draw(self.luck);
         fight.difficulty = self.difficulty as u8;
         fight.controls = self.controls;
         let arcade = self.ranked() && mode == Mode::Arcade;
