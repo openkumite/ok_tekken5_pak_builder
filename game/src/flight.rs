@@ -2,7 +2,8 @@
 //! Ogre and Gon, gas and mist. The pictures come from the fighter's own disc.
 //! Devil Jin's laser and the fire of Jinpachi use the effects of this game.
 use super::*;
-use crate::book::{FIREBALL, FLIGHTS, LASER, Strike};
+use crate::book::{Book, FIREBALL, FLIGHTS, LASER, Strike};
+use crate::fight::{Action, Player};
 
 const FLIGHT: u32 = IMPACT + 64;
 const CELL: u32 = 128;
@@ -24,9 +25,24 @@ pub(super) struct Flight {
     pub gap: f32,
     // Aimed at the floor.
     pub down: bool,
+    // Over the sky, by one who has won.
+    pub win: bool,
 }
 impl Flight {
-    pub(super) fn of(m: &Strike, frame: u16, from: Vec3, axis: Vec2, gap: f32) -> Option<Self> {
+    pub(super) fn from(p: &Player, book: &Book, head: gaze::Head, axis: Vec2, gap: f32) -> Option<Self> {
+        match p.action {
+            Action::Attack(id) => Self::of(book.strikes.get(&id)?, p.frame, head.eyes(), axis, gap),
+            Action::Win => {
+                let (kind, [first, last]) = book.win_flight;
+                let age = p.frame.checked_sub(first).filter(|_| kind != 0)?;
+                let left = (last + 30).saturating_sub(p.frame);
+                let from = head.eyes();
+                Some(Self { kind, age, active: last - first, left, from, axis, gap, down: false, win: true })
+            }
+            _ => None,
+        }
+    }
+    fn of(m: &Strike, frame: u16, from: Vec3, axis: Vec2, gap: f32) -> Option<Self> {
         let age = frame.checked_sub(m.first).filter(|_| m.flight != 0)?;
         let down = m.contacts.last().is_some_and(|c| c[1] < 500);
         Some(Self {
@@ -38,6 +54,7 @@ impl Flight {
             axis,
             gap,
             down,
+            win: false,
         })
     }
 }
@@ -133,6 +150,20 @@ impl Brush<'_> {
     }
 }
 
+// Devil's beam after a victory: up to 6.4 metres in 9 ticks, then from side to
+// side as far as 67.5 degrees round him. It trembles by up to a metre.
+fn sweep(age: u16, ahead: Vec3) -> Vec3 {
+    let up = Vec3::Y * 0.8 * f32::from(age.min(8));
+    let Some(t) = age.checked_sub(9) else { return up };
+    // 24 steps of 512 of the 65536 in a turn, there and back.
+    let step = (t + 24) % 96;
+    let turn = f32::from(step.min(96 - step)) - 24.;
+    let way = Quat::from_rotation_y(turn * std::f32::consts::TAU / 128.) * ahead;
+    let shake = |n: u32| f32::from((n.wrapping_mul(0x41c6_4e6d).wrapping_add(12345) >> 16) as u16 & 0x3ff) / 1000.;
+    let n = u32::from(age) * 2;
+    up + Vec3::new(way.x * shake(n), 0., way.z * shake(n + 1))
+}
+
 fn paint(brush: &mut Brush, f: Flight) {
     let ahead = Vec3::new(f.axis.x, 0., f.axis.y);
     let age = f32::from(f.age);
@@ -141,13 +172,18 @@ fn paint(brush: &mut Brush, f: Flight) {
         1 => {
             // The beam grows by 20 cm a tick, slightly towards the floor.
             let after = f32::from(f.age.saturating_sub(f.active));
-            let t = (1. - after / 30.).max(0.) * fade;
+            let t =
+                if f.win { f32::from(f.left) / f32::from(f.active + 30) } else { (1. - after / 30.).max(0.) * fade };
             if t == 0. {
                 return;
             }
-            let way = (ahead - Vec3::Y * 0.1).normalize();
-            let length = (0.2 * age).clamp(0.2, 12.).min(f.from.y / 0.1);
-            let color = [1., 1., 1., t];
+            let (way, length) = if f.win {
+                let line = sweep(f.age, ahead);
+                (line.normalize_or(Vec3::Y), line.length().max(0.2))
+            } else {
+                ((ahead - Vec3::Y * 0.1).normalize(), (0.2 * age).clamp(0.2, 12.).min(f.from.y / 0.1))
+            };
+            let color = [1., 1., 1., if f.win { 1. } else { t }];
             let half = 0.1 + 0.2 * t;
             let count = (length / 0.5).ceil().max(1.) as u32;
             for k in 0..count {
@@ -284,4 +320,17 @@ pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
         scene.flash = Some((color.map(|c| c * t), [from.x, from.y, from.z]));
     }
     scene.sparks = Some((FLIGHT + u32::from(kind), bytemuck::cast_slice(&out).to_vec()));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_beam_of_a_winner_rises_and_swings() {
+        let ends: Vec<Vec3> = (0..162).map(|t| sweep(t, Vec3::Z)).collect();
+        assert_eq!((ends[0], ends[8]), (Vec3::ZERO, Vec3::Y * 6.4));
+        assert!(ends[9..].iter().all(|e| e.y == 6.4 && e.with_y(0.).length() < 1.5));
+        assert!(ends.iter().any(|e| e.x > 0.4) && ends.iter().any(|e| e.x < -0.4));
+    }
 }
