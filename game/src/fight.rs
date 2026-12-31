@@ -122,6 +122,8 @@ pub struct Player {
     string_hit: bool,
     // The last blow was a counter hit.
     surprise: bool,
+    // The grab follows a blow that has landed.
+    sure: bool,
     // The buttons and the direction of the last tick.
     held: (u16, u16),
     // The clip went on with the clock of the one before.
@@ -179,6 +181,7 @@ impl Player {
             chained_miss: false,
             string_hit: false,
             surprise: false,
+            sure: false,
             held: (0, 0),
             carried: false,
             missed: 0,
@@ -684,18 +687,36 @@ impl Player {
                 if self.frame == 1 && self.opener {
                     self.steps = moves::Footwork::default();
                 }
+                // Some hits lead into a throw by themselves. The clip can
+                // begin on the only tick of the window.
+                let itself = |l: &&Link| l.buttons == 0 && (l.first..=l.last + 1).contains(&self.frame);
+                if self.string_hit
+                    && let Some(&l) = m.grabs.iter().find(itself)
+                {
+                    self.catch(usize::from(l.to), axis);
+                    self.sure = true;
+                    return;
+                }
+                // A chord that waits for its throw does not strike with one
+                // of its buttons.
+                let mut waits = false;
                 if let Some(l) = self.buffer.and_then(|b| b.follow(&m.grabs, self.frame.max(1)))
                     && self.pending.is_none()
                 {
                     // The switch can come later than the press.
                     if self.frame < l.switch.min(m.end) {
                         self.buffer = self.buffer.map(moves::Buffered::keep);
+                        waits = true;
                     } else {
+                        // The clip after a hit has no blow of its own.
+                        let sure = m.first == 0 && self.string_hit;
                         self.catch(usize::from(l.to), axis);
+                        self.sure = sure;
                         return;
                     }
                 }
                 if self.pending.is_none()
+                    && !waits
                     && let Some(l) = self.buffer.and_then(|b| b.follow(&m.links, self.frame))
                 {
                     self.pending = Some(l);
@@ -1024,6 +1045,7 @@ impl Player {
         self.steps = Default::default();
         self.locked = axis;
         self.action = Action::Grab(hand);
+        self.sure = false;
         self.frame = 0;
         self.buffer = None;
         self.pending = None;
@@ -2315,15 +2337,21 @@ impl Fight {
         let b = self.players[j];
         let Action::Grab(hand) = a.action else { return false };
         let delta = b.pos - a.pos;
-        let Some(target) = self.posture_of(j, -delta) else { return false };
+        // A throw out of a blow that has landed takes whoever still reels
+        // from it, also when the same blow begins a fall. Among four the
+        // opponent can be another one by then, who may stand far away.
+        let reels = a.sure && matches!(b.action, Action::Stun(..));
+        let target = if reels { Some(crate::book::STANDING) } else { self.posture_of(j, -delta) };
+        let Some(target) = target else { return false };
         // The same grab has other pairs for whoever crouches, lies or falls.
         let throws = &self.book(i).throws;
         let fits = |&hand: &usize| throws.get(hand).is_some_and(|t| t.target == target);
         let others = throws[hand].others.iter().map(|&hand| usize::from(hand));
         let Some(hand) = std::iter::once(hand).chain(others).find(fits) else { return false };
         let t = &throws[hand];
+        let reach = if a.sure { 2.5 } else { f32::from(t.range) * 0.001 };
         if !(t.first..=t.last).contains(&a.frame)
-            || delta.length() > f32::from(t.range) * 0.001
+            || delta.length() > reach
             || delta.dot(a.locked) <= 0.
             || delta.perp_dot(a.locked).abs() > 0.45
         {
@@ -2808,6 +2836,14 @@ impl Fight {
         for i in 0..2 {
             let side = self.side(i);
             self.players[i].queue(pads[i], press[i], side, self.freeze > 0);
+            // A throw that goes on with these buttons reads them itself.
+            let reads = |c: &crate::book::Chain| c.keys.iter().any(|k| k & press[i] & 15 != 0);
+            if let Some(pair) = self.pair.filter(|pair| pair.attacker == i)
+                && self.book(i).throws[pair.hand].next.iter().any(reads)
+                && let Some(key) = &mut self.players[i].buffer
+            {
+                key.spare = true;
+            }
         }
         self.previous = pads;
         if self.freeze > 0 {

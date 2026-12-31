@@ -559,7 +559,31 @@ impl<'a> List<'a> {
     // The throws in the input table of a move or a stance.
     fn holds(&self, from: &[u8]) -> Result<Vec<Link>> {
         let mut out: Vec<Link> = vec![];
+        // The clip after a hit asks which leg is in front, 48 or 49, whether
+        // the fighter looks at the opponent, 60, and whether both still
+        // stand, 67 and 71. It leads straight to the pair of clips of a
+        // throw, some without a button.
+        let quiet = h(from, 68)? == 0;
+        let sure = |c: &[u8]| -> Result<bool> {
+            let (code, q, to) = (u32_at(c, 0)?, index(c, 4)?, h(c, 8)?);
+            let button = code >> 20 == 0x200 && code >> 16 & 15 != 0 && code & 0xffff <= 0x3ff;
+            if !quiet || q == 0 || to >= 0x8000 || !(button || code == 0) {
+                return Ok(false);
+            }
+            let asks = self.requirements(q)?;
+            Ok(asks.iter().any(|r| matches!(r.0, 67 | 71))
+                && asks.iter().all(|r| matches!(r.0, 48 | 49 | 60 | 67 | 71))
+                && self.name(self.row(11, usize::from(to))?)?.ends_with("_n"))
+        };
         for c in self.cancels(from)? {
+            if sure(c)? {
+                let (buttons, directions) = (h(c, 2)? & 15, h(c, 0)?);
+                if !out.iter().any(|l| l.buttons == buttons && l.directions == directions) {
+                    let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
+                    out.push(Link { buttons, directions, first, last, switch, to: h(c, 8)? });
+                }
+                continue;
+            }
             if !self.button_edge(c)? {
                 continue;
             }
@@ -2445,6 +2469,22 @@ impl Source<'_> {
         let lead = self.list.lead(id)?;
         let grab = self.list.row(11, usize::from(lead.map_or(id, |(grab, _)| grab)))?;
         let mut out = vec![];
+        // After a hit the pair starts at once, and nothing breaks it.
+        if lead.is_none() && h(grab, 68)? == 0 {
+            out.extend(self.part(id, None, true)?.map(|part| Throw {
+                command: command.clone(),
+                escape: 4,
+                grab: part.attacker,
+                range: 10_000,
+                travel: vec![[0; 2]; 3],
+                first: 0,
+                last: 1,
+                end: 2,
+                target: STANDING,
+                ..part
+            }));
+            return Ok(out);
+        }
         // 20 is a tackle from the front.
         for target in [STANDING, 20, CROUCHING].into_iter().chain(FLOOR).chain([FALLING]) {
             out.extend(self.throw(grab, command.clone(), u16::from(target))?);

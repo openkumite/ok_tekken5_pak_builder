@@ -52,7 +52,7 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Tekken 5",
     version: env!("CARGO_PKG_VERSION"),
-    data: 12,
+    data: 13,
     stage: Some("ALPHA"),
     inputs: &[
         Input {

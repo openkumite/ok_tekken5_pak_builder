@@ -210,10 +210,23 @@ impl Buffered {
         Self { remaining: 9, ..self }
     }
     pub fn follow(self, links: &[Link], frame: u16) -> Option<Link> {
-        let at = |t| find(links, self.buttons, self.dir, t).or_else(|| find(links, self.edge, self.dir, t));
+        // The original asks that one button of the entry is new and all of
+        // them are down. Others may go with them: 1+2 is also a 1.
+        let part = |t| {
+            links.iter().copied().find(|l| {
+                l.buttons & self.edge != 0
+                    && l.buttons & self.buttons == l.buttons
+                    && (l.directions == 0 || l.directions & self.dir != 0)
+                    && (l.first..=l.last).contains(&t)
+            })
+        };
+        let at = |t| {
+            find(links, self.buttons, self.dir, t).or_else(|| find(links, self.edge, self.dir, t)).or_else(|| part(t))
+        };
         // The switch happens on the tick after the window. A press on
         // that same tick is still in time.
-        let late = || at(frame.checked_sub(1)?).filter(|l| l.last + 1 == frame && l.switch == l.last);
+        let late =
+            || at(frame.checked_sub(1)?).filter(|l| l.last + 1 == frame && (l.switch == l.last || l.switch == frame));
         at(frame).or_else(late)
     }
 }

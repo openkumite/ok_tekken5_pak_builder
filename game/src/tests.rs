@@ -4490,3 +4490,30 @@ fn commands_of_the_guests_play_to_the_end() -> Result<()> {
     assert!(lost.len() <= 3, "{lost:?}");
     Ok(())
 }
+
+// Heihachi's Demon Executioner asks for 1 and is played with 1+2.
+#[test]
+fn a_chord_presses_each_of_its_buttons() {
+    use crate::{book::Link, moves::Buffered};
+    let link = |buttons, to| Link { buttons, directions: 0, first: 1, last: 14, switch: 14, to };
+    let to = |links: &[Link], pad, press| Buffered::new(pad, press, 0).follow(links, 9).map(|l| l.to);
+    assert_eq!(to(&[link(1, 5)], 3, 3), Some(5));
+    // The entry for the whole chord is the better one.
+    assert_eq!(to(&[link(1, 5), link(3, 6)], 3, 3), Some(6));
+    // A button that was already down starts nothing.
+    assert_eq!(to(&[link(1, 5)], 3, 2), None);
+    // One button is not a chord.
+    assert_eq!(to(&[link(3, 6)], 1, 1), None);
+}
+
+// King's Hi-Jack Backbreaker waits for the tick after its window.
+#[test]
+fn a_press_lasts_until_a_switch_behind_the_window() {
+    use crate::{book::Link, moves::Buffered};
+    let link = |switch| [Link { buttons: 3, directions: 0, first: 1, last: 49, switch, to: 7 }];
+    let to = |switch, frame| Buffered::new(3, 3, 0).follow(&link(switch), frame).map(|l| l.to);
+    assert_eq!(to(50, 49), Some(7));
+    assert_eq!(to(50, 50), Some(7));
+    assert_eq!(to(50, 51), None);
+    assert_eq!(to(20, 50), None);
+}

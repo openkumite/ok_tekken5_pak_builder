@@ -431,14 +431,41 @@ impl Fight {
         };
         let dummy = self.book(1);
         let mut tick = 1u32;
-        for &(pad, len) in &r.pads {
+        let (mut counters, mut before) = (false, 0);
+        // A blow, or the clip it goes on as, that has more after a counter hit.
+        let more = |id: u16| {
+            let next = |id| b.strikes.get(&id);
+            let counts = |m: &crate::book::Strike| m.landings.iter().any(|l| l.on & crate::book::COUNTER != 0);
+            next(id).is_some_and(|m| counts(m) || m.automatic.and_then(|l| next(l.to)).is_some_and(counts))
+        };
+        for (k, &(pad, len)) in r.pads.iter().enumerate() {
+            let (new, dir) = (pad & 15 & !before, moves::direction(pad, 0));
+            let tables = std::iter::once(&b.openers).chain(b.states.values().map(|s| &s.attacks));
+            counters |= new != 0 && tables.filter_map(|t| moves::find(t, pad & 15, dir, 1)).any(|l| more(l.to));
             if let Some(l) = moves::find(&b.openers, pad & 15, moves::direction(pad, 0), 1) {
-                // The catch can sit in the clip behind a short one.
+                // The catch can sit in the clip behind a short one, or
+                // behind a step of the stick.
                 let mut catch = &b.strikes[&l.to];
                 let mut wait = 0;
                 if let Some(next) = catch.automatic.filter(|_| catch.parries.is_empty()) {
                     wait = u32::from(next.switch);
                     catch = &b.strikes[&next.to];
+                }
+                if catch.parries.is_empty() {
+                    let mut at = u32::from(len);
+                    for &(pad, len) in &r.pads[k + 1..] {
+                        let dir = moves::direction(pad, 0);
+                        let step = |l: &&crate::book::Landing| {
+                            l.on == crate::book::HELD && l.input.buttons == 0 && l.input.directions & dir != 0
+                        };
+                        let to = catch.landings.iter().find(step).map(|l| l.input.to);
+                        if let Some(next) = to.and_then(|to| b.strikes.get(&to)).filter(|m| !m.parries.is_empty()) {
+                            wait += at;
+                            catch = next;
+                            break;
+                        }
+                        at += u32::from(len);
+                    }
                 }
                 let windows = &catch.parries;
                 for &input in attacks {
@@ -460,8 +487,14 @@ impl Fight {
                 }
             }
             tick += u32::from(len);
+            before = pad;
         }
-        None
+        // Nothing here catches a blow. The lesson has more after a counter hit, so the
+        // dummy just swings when the recording says: with its slowest basic
+        // blow, as the lesson has to land first.
+        let start = |a: u16| moves::find(&dummy.openers, a, 32, 1).map(|l| (dummy.strikes[&l.to].first, a));
+        let swing = [1, 2, 4, 8].into_iter().filter_map(start).max();
+        swing.filter(|_| r.setup == 8 && counters).map(|(_, input)| (u32::from(r.timing) + 1, input))
     }
     pub(super) fn practice_pads(&mut self, pad: u16) -> [u16; 2] {
         if self.saved.is_some() || self.playback.is_some() {
