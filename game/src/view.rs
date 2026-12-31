@@ -2108,17 +2108,16 @@ impl View {
                 yaw = (0.88 + 0.65 * t) * if i == 0 { -1. } else { 1. };
                 height = 1.04 + 0.29 * t;
             }
-            if let Phase::Result(n) = f.phase
-                && cut.is_none()
-                && f.finished()
-                && let Some(i) = f.winner()
-            {
-                let t = (f32::from(n.saturating_sub(30)) / 55.).min(1.);
-                let fade = t * t * (3. - 2. * t);
-                mid = mid.lerp(f.players[i].pos, fade);
-                d += (3.45 - d) * fade;
-                yaw = fade * if i == 0 { -1.15 } else { 1.15 };
-                height += fade * 0.14;
+            // Who has won and has no scene for it, like a guest, is alone in the picture as well.
+            let hero = f.winner().filter(|&i| {
+                let over = matches!(f.phase, Phase::Result(_)) && f.finished();
+                over && cut.is_none() && cue.is_none() && f.players[i].action == Action::Win
+            });
+            if let Some(i) = hero {
+                mid = f.players[i].pos;
+                d = 3.45;
+                yaw = if i == 0 { -1.15 } else { 1.15 };
+                height = 1.26;
             }
             let shake = jolt(f);
             // Follow the receiver through the lift without zooming in
@@ -2244,7 +2243,7 @@ impl View {
             } else if matches!(cut, Some(Cut::Victory(_))) {
                 f.winner()
             } else {
-                entrance.map(|(side, _)| side)
+                hero.or(entrance.map(|(side, _)| side))
             };
             let who = [0, 1].map(|i| data.flair(f.players[i].fighter, data.model(g.picks[i])));
             self.flashes.begin(data, &who, g.arena, f.ticks, f.players[0].pos)?;
@@ -2357,15 +2356,23 @@ impl View {
                 if playing && f.pair.is_none() {
                     heads[i] = gaze::Head::read(&fighter.data, &bones);
                 }
+                if hero == Some(i)
+                    && let Some(head) = gaze::Head::read(&fighter.data, &bones)
+                {
+                    // The shot is made for a grown human who stands. Gon is small, and the Doctor may lie.
+                    let tall = head.eyes().y / 1.62;
+                    s.target[1] = height * tall.clamp(0.3, 1.3);
+                    let near = tall.clamp(0.65, 1.3);
+                    s.eye[0] = mid.x + (s.eye[0] - mid.x) * near;
+                    s.eye[2] = mid.y + (s.eye[2] - mid.y) * near;
+                }
                 // The demonstrations show them as well.
                 if (playing || preview)
                     && !awaiting
-                    && let Action::Attack(id) = p.action
-                    && let Some(m) = book.strikes.get(&id).filter(|m| m.flight != 0)
                     && let Some(head) = gaze::Head::read(&fighter.data, &bones)
                 {
                     let gap = f.players[0].pos.distance(f.players[1].pos);
-                    flights.extend(Flight::of(m, p.frame, head.eyes(), facing, gap));
+                    flights.extend(Flight::from(p, book, head, facing, gap));
                 }
                 if (playing || preview) && !awaiting {
                     let who = [i, 1 - i].map(|i| who[i]);

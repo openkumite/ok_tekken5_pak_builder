@@ -877,7 +877,12 @@ impl Guest {
         // A button held since before does not count.
         let new = escape && !self.held;
         self.held = escape;
-        let way_out = |p: Pair| self.fight.book(0).throws[p.hand].escape;
+        let way_out = |p: Pair| {
+            let t = &self.fight.book(0).throws[p.hand];
+            // Most throws have a throw of their own for an escape, with its own button.
+            let own = t.escapes.iter().find(|c| (c.first..=c.last).contains(&p.frame.max(1)));
+            own.and_then(|c| c.keys.last().copied()).unwrap_or(t.escape)
+        };
         let press = self.fight.pair.filter(|_| new).map_or(0, way_out);
         self.advance_grab(press);
         self.fight.pair.is_none()
@@ -953,7 +958,8 @@ mod tests {
         let root = std::path::PathBuf::from(root);
         let read = |name: &str| std::fs::read(root.join(name)).with_context(|| name.to_owned());
         let catalog = Catalog::parse(&read("manifest.json")?)?;
-        for (i, (name, _)) in catalog.arenas().enumerate() {
+        // (those borrowed from Tekken 4 have their songs beside them)
+        for (i, (name, _)) in catalog.arenas().enumerate().take(crate::TRACK.len()) {
             let (ring, mut m) = catalog.arena(&read, i)?;
             ensure!(ring.keep(Vec2::ZERO) == Vec2::ZERO && (5. ..60.).contains(&ring.keep(Vec2::X * 99.).x), "{name}");
             // From behind a wall nothing hides the fight.
@@ -1051,11 +1057,15 @@ mod tests {
                     }
                 }
                 ensure!(g[0].grab(&seen[1]).is_some(), "{buttons} grabs nobody");
+                let Action::Grab(front) = g[0].me().action else { anyhow::bail!("no grab") };
                 g[0].begin_grab(&seen[1]);
                 if behind {
                     let hand = g[0].fight.pair.context("no throw")?.hand;
+                    let book = g[0].fight.book(0);
+                    let own = book.throws[front].around[0].map(usize::from);
                     ensure!(
-                        g[0].fight.book(0).positional[0].is_none_or(|h| h == hand),
+                        // (a throw's own pair from behind comes before the common one)
+                        own.or(book.positional[0]).is_none_or(|h| h == hand),
                         "from behind it is throw {hand}"
                     );
                 }

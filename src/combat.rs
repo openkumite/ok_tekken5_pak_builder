@@ -2102,7 +2102,9 @@ impl Source<'_> {
         let l = &self.list;
         let m = l.row(11, usize::from(clip))?;
         let name = l.name(m)?;
-        let names = [victim_name(name), Some(format!("{name}_y"))];
+        // Both halves of King's stf_n1 and leg4_en1 have numbers.
+        let numbered = |n, y| name.rsplit_once(n).map(|(base, part)| format!("{base}{y}{part}"));
+        let names = [victim_name(name), Some(format!("{name}_y")), numbered("_n", "_y"), numbered("_en", "_ey")];
         for want in names.iter().flatten() {
             for id in clip + 1..=clip + 6 {
                 if l.row(11, usize::from(id)).is_ok_and(|r| l.name(r).ok() == Some(want.as_str())) {
@@ -2115,6 +2117,19 @@ impl Source<'_> {
         }
         let id = h(l.row(0, index(l.hit(m)?, 8)?)?, 52)?;
         Ok((id != 0 && id < 0x8000 && l.name(l.row(11, usize::from(id))?)?.ends_with('y')).then_some(id))
+    }
+    // Where the clip of the one who is held stops in the air, or folded up,
+    // another one lets the body down: hp_y goes on as hp_yE.
+    fn tail(&self, id: u16) -> Result<Option<u16>> {
+        let l = &self.list;
+        let m = l.row(11, usize::from(id))?;
+        // Jack-5's longest toss has no end of its own, but comes down as his others.
+        if l.name(m)? == "houriG_yBr" {
+            return Ok(Some(id + 1));
+        }
+        let to = h(l.cancels(m)?.last().context("no end entry")?, 8)?;
+        let goes_on = to < 0x8000 && l.name(l.row(11, usize::from(to))?)?.strip_suffix('E') == Some(l.name(m)?);
+        Ok(goes_on.then_some(to))
     }
     // The chords of an input inside a throw, the direction and the time for all.
     fn keys(&self, code: u32) -> Result<Option<(Vec<u16>, u16, u16)>> {
@@ -2213,11 +2228,22 @@ impl Source<'_> {
         };
         let attacker = self.motion(m)?;
         let body = decode(attacker)?;
-        let victim = match (receiver, held) {
+        let mut victim = match (receiver, held) {
             (Some(id), _) => decode(self.motion(l.row(11, usize::from(id))?)?)?,
             (None, Some(pose)) => vec![*pose],
             (None, None) => return Ok(None),
         };
+        let tail = receiver.map(|id| self.tail(id)).transpose()?.flatten();
+        let landing = victim.len() as u16;
+        if let Some(id) = tail {
+            let [x, z] = victim.last().map(|f| [0, 2].map(|k| f[0][k] + f[1][k])).context("empty throw")?;
+            // It starts at the place where the clip before has ended.
+            victim.extend(decode(self.motion(l.row(11, usize::from(id))?)?)?.into_iter().map(|mut f| {
+                f[0][0] += x;
+                f[0][2] += z;
+                f
+            }));
+        }
         let (next, escapes, then) = self.followers(clip, receiver)?;
         let ground = |f: &motion::Frame| {
             let (p, _) = motion::pose(f, self.scale);
@@ -2239,13 +2265,15 @@ impl Source<'_> {
         // Basic throws often carry damage on the attacking track.
         // Rear grabs and some special throws use the receiving track.
         let other = receiver.map(|id| l.row(11, usize::from(id))).transpose()?;
-        for (track, opcode) in [(Some(m), 0x803b), (other, 0x803c)] {
+        let after = tail.map(|id| l.row(11, usize::from(id))).transpose()?;
+        for (track, opcode, start) in [(Some(m), 0x803b, 0), (other, 0x803c, 0), (after, 0x803c, landing)] {
             let Some(track) = track.filter(|t| index(t, 48).is_ok_and(|i| i != u32::MAX as usize)) else { continue };
             for cmd in l.table(8)?.as_chunks::<8>().0.iter().skip(index(track, 48)?) {
                 let frame = h(cmd, 0)?;
                 if frame == 0 {
                     break;
                 }
+                let frame = frame.saturating_add(start);
                 if h(cmd, 2)? == opcode && usize::from(frame) < path.len() {
                     let d = if h(cmd, 4)? == 0 { base } else { cmd[4] };
                     if d > 0 {
@@ -2350,7 +2378,8 @@ impl Source<'_> {
                 if part.is_none() {
                     // Only a body on the floor stays as it is.
                     let body = &throws[k].victim;
-                    let at = if at == 0 { body.len() } else { usize::from(at).min(body.len()) };
+                    let end = body.len().min(throws[k].path.len());
+                    let at = if at == 0 { end } else { usize::from(at).min(end) };
                     let pose = body[at.saturating_sub(1)];
                     if pose[0][1] + pose[1][1] < 550. {
                         part = self.part(to, Some(&pose), false)?;
@@ -2902,6 +2931,7 @@ impl Source<'_> {
             pace,
             dash: [movement(0x8001)?, movement(0x8002)?],
             win: special("_Win_A")?,
+            win_flight: Default::default(),
             intro: special("_Start_A")?,
             reactions,
             exits,
@@ -3149,6 +3179,28 @@ pub(crate) fn story_takes(disc: &Disc, hero: usize, files: &dyn Vfs) -> Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// `OK_T5_ISO` is the disc. Whoever is thrown must not stop in the air or folded up.
+    #[test]
+    fn thrown_bodies_come_down() -> Result<()> {
+        let Some(path) = std::env::var_os("OK_T5_ISO") else { return Ok(()) };
+        let image = ok_converter_common::disc::Disc::open_path(std::path::Path::new(&path))?;
+        let disc = Disc::open(image.data()?)?;
+        let bytes = common(&disc)?;
+        let common = Bank::parse(&bytes)?;
+        let files = ok_converter_common::io::StdFs(std::env::temp_dir().join("ok_t5_throws"));
+        for (name, range) in FIGHTERS {
+            let (book, _) = fighter(&disc, &common, range.start, &files)?;
+            for t in &book.throws {
+                let hips = t.victim.last().map_or(0., |f| f[0][1] + f[1][1]);
+                // A throw that goes on may hold the body up. 550 is where a crouch begins.
+                let goes_on = !t.next.is_empty() || !t.then.is_empty();
+                ensure!(goes_on || !(230. ..550.).contains(&hips) && hips < 1200., "{name} {}: {hips}", t.clip);
+                // Nobody lies still through a whole clip while the other one works. Lei staggers beside them.
+                ensure!(goes_on || t.victim.len() > 1 || t.path.len() < 100, "{name} {} has no victim", t.clip);
+            }
+        }
+        Ok(())
+    }
     #[test]
     fn paired_motion_names() {
         for (input, expected) in

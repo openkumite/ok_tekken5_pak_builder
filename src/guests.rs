@@ -400,6 +400,10 @@ impl<'a> Tag<'a> {
         let rest: Vec<M3> = s.list("nodes").iter().map(|n| rotation(&place(n))).collect();
         let slots = JOINTS.map(|j| names.iter().position(|n| *n == j));
         for a in s.list("animations") {
+            // The clips of the demo count from 0 again.
+            if a["name"].as_str().is_some_and(|n| n.starts_with("embu_")) {
+                continue;
+            }
             let id = crate::third::motion(&a["name"])? as u16;
             let mut poses: Vec<Pose> = vec![];
             for c in a["channels"].as_array().into_iter().flatten() {
@@ -549,6 +553,10 @@ impl Fighter<'_> {
     // Each hit can have conditions about the opponent. The last has none.
     fn hit(&self, m: &Move) -> Result<&Hit> {
         self.tag.hits.iter().skip(m.hit).take(32).find(|h| h.gate.is_none()).context("strike without a hit")
+    }
+    fn flight(&self, m: &Move) -> u8 {
+        let end = m.attack.as_ref().map_or(0, |a| a.bones.end0);
+        self.basics.flights.iter().find(|f| (f.0, f.1) == (self.body, end)).map_or(0, |f| f.2)
     }
     fn strikes(&self, m: &Move) -> bool {
         m.active[0] != 0 && self.hit(m).is_ok_and(|h| h.damage_type != 1 && (1..256).contains(&h.damage))
@@ -757,8 +765,7 @@ impl Fighter<'_> {
         let [first, mut last] = [m.active[0], m.active[1].max(m.active[0])];
         let attack = m.attack.as_ref();
         let ends = attack.map_or([0; 2], |a| [a.bones.end0, a.bones.end1]);
-        let flights = self.basics.flights.iter();
-        let flight = flights.filter(|f| f.0 == self.body && f.1 == ends[0]).map(|f| f.2).next().unwrap_or(0);
+        let flight = self.flight(m);
         // These two still strike after the move has let them go.
         let lasts = match flight {
             FIRE => 24,
@@ -1189,6 +1196,7 @@ impl Fighter<'_> {
             walk: [self.step(0x410)?, self.step(0x110)?],
             dash: [self.step(0x8001)?, self.step(0x8002)?],
             win: motion(self.basics.win)?,
+            win_flight: self.named(self.basics.win).map(|m| (self.flight(m), m.active))?,
             intro: motion(self.basics.intro)?,
             base: self.basics.stand,
             alternate,
@@ -2169,6 +2177,9 @@ mod tests {
             assert!(blows > 50 && from > 20);
             let model = if moveset == 19 { 239 } else { 247 };
             tag.learn(&files.read(&format!("characters/model_{model}.glb"))?)?;
+            if moveset == 18 {
+                assert_eq!(tag.motion(0)?.len(), 65, "{name} moves as in the demo");
+            }
             for id in [stand, crouch] {
                 let m = f.named(id)?;
                 let frames = tag.motion(m.motion)?;

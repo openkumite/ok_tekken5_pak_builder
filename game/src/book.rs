@@ -302,6 +302,8 @@ pub struct Book {
     pub pace: [[Vec<i16>; 2]; 2],
     pub dash: [u16; 2],
     pub win: u16,
+    // What the victory pose lets fly, and its first and last tick: see FLIGHTS.
+    pub win_flight: (u8, [u16; 2]),
     pub intro: u16,
     pub base: u16,
     pub states: BTreeMap<u16, State>,

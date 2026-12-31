@@ -230,12 +230,9 @@ impl View {
                 b.w_axis.y += p.raise();
             }
             let head = if grip.is_none() { gaze::Head::read(&fighter.data, &bones) } else { None };
-            if let Action::Attack(id) = seat.player.action
-                && let Some(blow) = m.book(i).strikes.get(&id)
-                && let Some(head) = &head
-            {
+            if let Some(head) = head {
                 let gap = seat.player.pos.distance(m.seats[seat.foe].player.pos);
-                flights.extend(Flight::of(blow, seat.player.frame, head.eyes(), facing, gap));
+                flights.extend(Flight::from(p, book, head, facing, gap));
             }
             let doing = match grip {
                 Some(grip) => {
