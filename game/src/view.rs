@@ -539,7 +539,7 @@ struct Shared {
 #[derive(Clone, PartialEq, Eq)]
 enum PoseId {
     Battle(u16),
-    Within(std::rc::Rc<str>),
+    Within(std::sync::Arc<str>),
 }
 
 #[derive(Clone)]
