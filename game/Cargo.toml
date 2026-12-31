@@ -22,6 +22,7 @@ postcard = { version = "1", default-features = false, features = ["alloc"] }
 anyhow.workspace = true
 filmcraft-mpeg2v = { version = "0.9", default-features = false }
 bytemuck = "1"
+claxon = { version = "0.4", default-features = false }
 glam = { version = "=0.34.3", features = ["libm", "scalar-math"] }
 image = { version = "0.25.10", default-features = false, features = ["png"] }
 kumite_assets = { git = "https://github.com/openkumite/openkumite", branch = "main" }

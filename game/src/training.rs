@@ -276,7 +276,7 @@ impl Screen {
         self.buttons(690., 904., false);
         self.letters(770., 904., "CANCEL", WHITE, Align::Left);
         if f.training.capture && f.training.mode == Freestyle {
-            self.body(150., 478., 19., Align::Center, WHITE, moves::status(b, c));
+            self.body(150., 478., 19., Align::Center, WHITE, f.verdict.map_or("", |v| v.2));
             self.body(150., 436., 20., Align::Center, GOLD, &moves::notation(c));
         }
     }

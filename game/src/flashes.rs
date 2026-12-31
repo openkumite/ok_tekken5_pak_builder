@@ -7,6 +7,7 @@ use super::*;
 use crate::ALEX;
 use crate::book::{Flash, Flashes as Effects, GROUND, Halo, Layer, Show};
 use crate::fight::Impact;
+use crate::view::vapor::Vapor;
 use std::collections::BTreeMap;
 
 const SHEET: u32 = IMPACT + 1024;
@@ -54,13 +55,18 @@ impl<'a> Doing<'a> {
 
 /// A layer of an effect in the air.
 #[derive(Clone, Copy)]
-struct Live {
+pub(super) struct Live {
     // The owner of a layer of one's own, the effect and which of its layers.
     from: (Option<u8>, u8, usize),
     tick: u32,
-    at: Vec3,
+    pub at: Vec3,
     toward: Vec2,
     seed: u32,
+}
+impl Live {
+    pub fn new(at: Vec3, toward: Vec2, seed: u32) -> Self {
+        Self { from: (None, 0, 0), tick: 0, at, toward, seed }
+    }
 }
 
 #[derive(Default)]
@@ -76,6 +82,8 @@ pub(super) struct Flashes {
     origin: Vec2,
     count: u32,
     pub ground: cracks::Ground,
+    // The arena whose vapor is loaded.
+    air: String,
     // The sheets the renderer holds, and the meshes of the last picture.
     sheets: std::collections::BTreeSet<u32>,
     meshes: Vec<u32>,
@@ -104,7 +112,13 @@ impl Flashes {
     /// Before the fighters of a picture. `origin` moves with the arena.
     pub fn begin(&mut self, data: &Catalog, fighters: &[usize], arena: usize, ticks: u32, origin: Vec2) -> Result<()> {
         // The stages of Tekken Force are not in the list, and do not crack.
-        self.ground.begin(data.stages.get(arena).map_or("", |s| &s.file), ticks)?;
+        let stage = data.stages.get(arena);
+        let file = stage.map_or("", |s| &s.file);
+        self.ground.begin(file, ticks)?;
+        if self.air != file {
+            self.air = file.into();
+            stage.and_then(|s| s.vapor.as_ref()).map_or(Ok(()), |v| v.load())?;
+        }
         // A replay or another round begins with nothing in the air.
         let passed = ticks.wrapping_sub(self.tick);
         if passed > 60 {
@@ -244,7 +258,7 @@ impl Flashes {
         }
     }
 
-    pub fn draw(&mut self, all: &Effects, s: &mut Scene) -> Result<()> {
+    pub fn draw(&mut self, all: &Effects, vapor: Option<&Vapor>, s: &mut Scene) -> Result<()> {
         let (eye, target) = (Vec3::from(s.eye), Vec3::from(s.target));
         let lens = Lens::new(eye, target);
         let tick = self.tick;
@@ -259,7 +273,7 @@ impl Flashes {
             let out = lists.entry(sheet(f.from, layer)).or_insert((layer.added, vec![]));
             for n in 0..layer.count {
                 if let Some(p) = particle(layer, f, n, age as u16, &lens) {
-                    lens.sprite(&mut out.1, layer, &p);
+                    lens.sprite(&mut out.1, layer, &p, layer.color.map(f32::from));
                 }
             }
             true
@@ -272,10 +286,13 @@ impl Flashes {
                 let [alpha, half] = [f32::from(layer.alpha[0]) / 128., f32::from(layer.size[0]) * MM];
                 let p = Particle { at, half, alpha, angle: 0., picture: picture as u16 };
                 let out = lists.entry(plate(*who, layer)).or_insert((layer.added, vec![]));
-                lens.sprite(&mut out.1, layer, &p);
+                lens.sprite(&mut out.1, layer, &p, layer.color.map(f32::from));
             }
         }
         let mut meshes = self.ground.draw()?;
+        if let Some(v) = vapor {
+            meshes.extend(v.draw(tick, &lens, target, (s.fov * 0.5).tan())?);
+        }
         for (id, (added, vertices)) in lists {
             if vertices.is_empty() || !self.sheets.contains(&id) {
                 continue;
@@ -295,17 +312,17 @@ impl Flashes {
     }
 }
 
-struct Particle {
-    at: Vec3,
+pub(super) struct Particle {
+    pub at: Vec3,
     half: f32,
-    alpha: f32,
+    pub alpha: f32,
     // In turns.
     angle: f32,
     picture: u16,
 }
 
 // From 0 to 1, the same for the whole life of a particle.
-fn chance(seed: u32, n: u16, k: u32) -> f32 {
+pub(super) fn chance(seed: u32, n: u16, k: u32) -> f32 {
     let mut x = seed.wrapping_mul(0x9e37_79b9) ^ (u32::from(n) << 16 | k).wrapping_mul(0x85eb_ca6b);
     for _ in 0..2 {
         x = (x ^ x >> 15).wrapping_mul(0x2c1b_3c6d);
@@ -319,7 +336,7 @@ fn heading(up: f32, side: f32) -> Vec3 {
     Vec3::new(up.cos() * side.sin(), up.sin(), up.cos() * side.cos())
 }
 
-fn particle(l: &Layer, f: &Live, n: u16, age: u16, lens: &Lens) -> Option<Particle> {
+pub(super) fn particle(l: &Layer, f: &Live, n: u16, age: u16, lens: &Lens) -> Option<Particle> {
     let luck = |k: u32| chance(f.seed, n, k);
     let spread = Vec3::from(l.spread.map(f32::from)) * 0.01;
     let t = f32::from(age);
@@ -406,19 +423,19 @@ fn particle(l: &Layer, f: &Live, n: u16, age: u16, lens: &Lens) -> Option<Partic
     })
 }
 
-struct Lens {
-    eye: Vec3,
-    right: Vec3,
-    up: Vec3,
-    back: Vec3,
+pub(super) struct Lens {
+    pub eye: Vec3,
+    pub right: Vec3,
+    pub up: Vec3,
+    pub back: Vec3,
 }
 impl Lens {
-    fn new(eye: Vec3, target: Vec3) -> Self {
+    pub fn new(eye: Vec3, target: Vec3) -> Self {
         let back = (eye - target).normalize_or(Vec3::Z);
         let right = Vec3::Y.cross(back).normalize_or(Vec3::X);
         Self { eye, right, up: back.cross(right), back }
     }
-    fn sprite(&self, out: &mut Vec<Vertex>, l: &Layer, p: &Particle) {
+    pub fn sprite(&self, out: &mut Vec<Vertex>, l: &Layer, p: &Particle, color: [f32; 3]) {
         if p.half <= 0. || p.alpha <= 0. {
             return;
         }
@@ -433,7 +450,7 @@ impl Lens {
         // more than the picture has, but its alpha cannot.
         let light = if l.added { 2. * p.alpha } else { p.alpha };
         let more = if l.added { light.max(1.) } else { 1. };
-        let [r, g, b] = l.color.map(|c| f32::from(c) / 128. * more);
+        let [r, g, b] = color.map(|c| c / 128. * more);
         let color = [r, g, b, light.min(1.)];
         let [columns, rows] = l.grid.map(f32::from);
         let (n, across) = (p.picture, u16::from(l.grid[0]));

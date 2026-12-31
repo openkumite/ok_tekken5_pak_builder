@@ -17,8 +17,6 @@ pub(crate) enum State {
     // A fragment in the air: a bit for each prop that throws it when it gets
     // a crack, and when it breaks.
     Piece(u32, u32),
-    // A panel of the floor, whole or with a hole.
-    Panel(u8, bool),
     // A door of Tekken Force, by its number in the script.
     Door(u8),
 }
@@ -67,10 +65,6 @@ fn state(file: &str, name: &str, props: &[Prop], doors: &[Vec<u16>]) -> Option<S
         return None;
     }
     let (Some(arena), Some(id)) = (number(file), id(name)) else { return Some(State::Always) };
-    if arena == 6 && (1000..=1007).contains(&id) {
-        let id = id - 1000;
-        return Some(State::Panel(id as u8 / 2, id % 2 == 1));
-    }
     if name.contains("O_MATRIX") && loose(arena, id) {
         return Some(State::Loose);
     }
@@ -92,25 +86,23 @@ pub struct Wear {
     // The place, direction and age in ticks of flying pieces.
     pub burst: Option<(Vec3, Vec2, u32)>,
     pub prop: u8,
-    // A bit for each panel of the floor that broke.
-    pub panels: u8,
 }
 
 impl Wear {
-    pub(super) fn new(f: &crate::fight::Fight) -> Self {
+    // `floor`: what broke in the floor. The fight does not know of it.
+    pub(super) fn new(f: &crate::fight::Fight, floor: u32) -> Self {
         let burst = f.thud.and_then(|t| {
             t.prop?;
             Some((Vec3::new(t.point.x, t.height, t.point.y), t.normal, f.ticks.wrapping_sub(t.tick)))
         });
         let prop = f.thud.and_then(|t| t.prop).unwrap_or_default();
-        Self { broken: f.broken, cracked: f.cracked, burst: burst.filter(|b| b.2 < FLIGHT), prop, panels: 0 }
+        Self { broken: f.broken | floor, cracked: f.cracked, burst: burst.filter(|b| b.2 < FLIGHT), prop }
     }
     pub(crate) fn shows(&self, state: State) -> bool {
         match state {
             State::Always | State::Door(_) => true,
             State::Intact(k) => self.broken & (1 << k) == 0,
             State::Broken(k) => self.broken & (1 << k) != 0,
-            State::Panel(k, broken) => (self.panels & (1 << k) != 0) == broken,
             State::Loose => self.burst.is_some(),
             State::Fresh(k) => (self.cracked | self.broken) & (1 << k) == 0,
             State::Cracked(k) => self.cracked & !self.broken & (1 << k) != 0,

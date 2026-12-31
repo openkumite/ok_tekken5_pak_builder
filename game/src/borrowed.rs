@@ -54,13 +54,73 @@ pub(super) struct Rules {
     // Its middle and the range of the distance.
     distance: Option<[f32; 5]>,
     // Its middle and radius, for the order of the see-through parts.
-    pub sort: Option<[f32; 4]>,
+    sort: Option<[f32; 4]>,
     mirror: Option<Mirror>,
     solid: bool,
     // Opacity of the vertices for one in the file.
     pub gain: f32,
-    // The eye and the opacity in the vertices now.
-    seen: Option<(Vec3, f32)>,
+    // The eye, the way of a stream and the opacity in the vertices now.
+    seen: Option<(Vec3, Vec3, f32)>,
+    // How far a stream carried the part.
+    way: Vec3,
+    stream: bool,
+}
+
+/// A moving picture that says how strongly each corner of a light shows. On
+/// the disc it is a pass of its own that nobody sees.
+pub(super) struct Veil {
+    size: [usize; 2],
+    alpha: Vec<f32>,
+    scroll: Vec2,
+    // The place on the picture and the strength, by the vertex.
+    at: Vec<[f32; 3]>,
+}
+impl Veil {
+    pub(super) fn read(node: &Value) -> Option<Self> {
+        let m = &node["mask"];
+        let size = list(&m["size"])?.map(|v| v as usize);
+        let alpha: Vec<_> =
+            m["alpha"].as_array()?.iter().map(|v| v.as_f64().unwrap_or_default() as f32 / 255.).collect();
+        let at = m["at"].as_array()?.iter().map(list).collect::<Option<_>>()?;
+        (size[0] > 0 && size[0].checked_mul(size[1]) == Some(alpha.len()) && !alpha.is_empty()).then_some(Self {
+            size,
+            alpha,
+            scroll: list(&m["scroll"])?.into(),
+            at,
+        })
+    }
+    /// Its strength on the average.
+    pub(super) fn mean(&self) -> f32 {
+        self.alpha.iter().sum::<f32>() / self.alpha.len() as f32
+    }
+    pub(super) fn shows(&self, vertex: usize, seconds: f32) -> f32 {
+        let Some(&[u, v, strength]) = self.at.get(vertex) else { return 0. };
+        let [w, h] = self.size;
+        let texels = |v: f32, n: usize| {
+            let v = v.rem_euclid(1.) * n as f32 + n as f32 - 0.5;
+            (v as usize % n, v.fract())
+        };
+        let (x, fx) = texels(u + self.scroll.x * seconds, w);
+        let (y, fy) = texels(v + self.scroll.y * seconds, h);
+        let row = |y: usize| self.alpha[y * w + x] * (1. - fx) + self.alpha[y * w + (x + 1) % w] * fx;
+        (row(y) * (1. - fy) + row((y + 1) % h) * fy) * strength
+    }
+}
+
+/// Keys of water or sand that slides along X: time, way and height. A part
+/// outside the stream waits deep below it.
+pub(super) fn flow(node: &Value) -> Vec<[f32; 3]> {
+    node["flow"].as_array().into_iter().flatten().filter_map(list).collect()
+}
+
+/// Where the stream carries a part. None: it is out of the stream.
+pub(super) fn drift(keys: &[[f32; 3]], seconds: f32) -> Option<Vec3> {
+    let t = seconds % keys.last()?[0].max(0.01);
+    let k = keys.iter().rposition(|k| k[0] <= t)?;
+    let ([a, x, y], [b, to, down]) = (keys[k], *keys.get(k + 1).unwrap_or(&keys[k]));
+    let f = if b > a { (t - a) / (b - a) } else { 0. };
+    // Between two keys it is either in the stream or jumps.
+    (y > -0.5 && down > -0.5 && (to - x).abs() <= 4. * (b - a)).then(|| Vec3::X * (x + (to - x) * f))
 }
 
 impl Rules {
@@ -81,6 +141,8 @@ impl Rules {
             solid: false,
             gain: 1.,
             seen: None,
+            way: Vec3::ZERO,
+            stream: node["flow"].is_array(),
         }
     }
     /// Somebody of the crowd, who never stands before the lens.
@@ -93,6 +155,7 @@ impl Rules {
     /// The part needs new vertices when the eye moves.
     pub(super) fn moves(&self) -> bool {
         self.face
+            || self.stream
             || self.eye
             || self.mirror.is_some()
             || (!self.solid && (self.angle.is_some() || self.distance.is_some()))
@@ -111,9 +174,24 @@ impl Rules {
     pub(super) fn stays(&self) -> bool {
         !self.eye
     }
+    /// A stream carried it so far.
+    pub(super) fn carry(&mut self, way: Vec3) {
+        self.way = way;
+    }
+    pub(super) fn way(&self) -> Vec3 {
+        self.way
+    }
     /// The vertices changed in another way.
     pub(super) fn forget(&mut self) {
         self.seen = None;
+    }
+
+    /// How far a see-through part is, to draw the farthest first. Something
+    /// as large as the sky counts with its radius.
+    pub(super) fn far(&self, eye: Vec3) -> Option<f32> {
+        let [x, y, z, radius] = self.sort?;
+        let d = (Vec3::new(x, y, z) + self.way).distance(eye);
+        Some(if radius > 25. { d.max(radius) } else { d })
     }
 
     /// How much of the part shows, 0 to 1.
@@ -137,7 +215,7 @@ impl Rules {
         if let Some([x, y, z, near, far]) = self.distance
             && f >= 1.
         {
-            f = ramp(eye.distance(Vec3::new(x, y, z)), near, far);
+            f = ramp(eye.distance(Vec3::new(x, y, z) + self.way), near, far);
         }
         if self.solid { f32::from(f >= 0.5) } else { f }
     }
@@ -152,13 +230,14 @@ impl Rules {
         eye: Vec3,
         opacity: f32,
     ) -> bool {
-        if let Some((old, shown)) = self.seen
+        if let Some((old, way, shown)) = self.seen
             && old.distance_squared(eye) < 0.02 * 0.02
+            && way.distance_squared(self.way) < 0.004 * 0.004
             && (shown - opacity).abs() < 0.02
         {
             return false;
         }
-        self.seen = Some((eye, opacity));
+        self.seen = Some((eye, self.way, opacity));
         let at = place.w_axis.truncate();
         let turn = if self.face {
             let d = eye - at;
@@ -166,7 +245,7 @@ impl Rules {
         } else if self.eye {
             Mat4::from_translation(Vec3::new(eye.x, 0., eye.z))
         } else {
-            Mat4::IDENTITY
+            Mat4::from_translation(self.way)
         };
         for (v, &i) in vertices.iter_mut().zip(source) {
             let rest = &data.vertices[i];
@@ -190,12 +269,6 @@ fn ramp(v: f32, full: f32, gone: f32) -> f32 {
     ((v - gone) / (full - gone)).clamp(0., 1.)
 }
 
-/// Farthest first. Something as large as the sky counts with its radius.
-pub(super) fn far(sort: [f32; 4], eye: Vec3) -> f32 {
-    let d = Vec3::new(sort[0], sort[1], sort[2]).distance(eye);
-    if sort[3] > 25. { d.max(sort[3]) } else { d }
-}
-
 /// Some passes multiply the picture behind them. The engine can only mix
 /// and add, so turn them into black with an alpha and a white light.
 pub(super) fn texels(kind: &str, rgba: &mut [u8]) {
@@ -203,6 +276,7 @@ pub(super) fn texels(kind: &str, rgba: &mut [u8]) {
         let a = f32::from(t[3]);
         *t = match kind {
             "shade" => [0, 0, 0, 255 - t[3]],
+            "full" => [t[0], t[1], t[2], 255],
             "shade_raw" => [0, 0, 0, (255. - a * 255. / 128.).max(0.) as u8],
             _ => [255, 255, 255, ((a - 128.) * 255. / 128. * 0.5).max(0.) as u8],
         };
@@ -350,6 +424,39 @@ mod tests {
     }
 
     #[test]
+    fn a_moving_mask_fades_the_corners_of_a_light() {
+        let node = serde_json::json!({"mask": {
+            "size": [2, 2], "alpha": [0, 0, 255, 255], "scroll": [0., 0.5], "at": [[0.5, 0.25, 1.], [0.5, 0.75, 0.5]],
+        }});
+        let veil = Veil::read(&node).unwrap();
+        let shows = |k, t| (veil.shows(k, t) * 100.).round();
+        assert_eq!([0., 0.5, 1., 2.].map(|t| shows(0, t)), [0., 50., 100., 0.]);
+        assert_eq!([0., 1., 2.].map(|t| shows(1, t)), [50., 0., 50.]);
+        assert_eq!((veil.shows(2, 0.), veil.mean()), (0., 0.5));
+        assert!(Veil::read(&serde_json::json!({})).is_none());
+    }
+
+    #[test]
+    fn a_stream_carries_its_parts_and_brings_them_back() {
+        let node = serde_json::json!({
+            "flow": [[0., 0., -1000.], [2., 0., -1000.], [2.02, 9., 0.], [6., 3., 0.], [6.02, 0., -1000.], [10., 0., -1000.]],
+            "sort": [1., 0., 0., 2.],
+        });
+        let keys = flow(&node);
+        let at = |t: f32| drift(&keys, t).map(|v| v.x);
+        assert_eq!([1., 2.01, 6.01, 8.].map(at), [None; 4]);
+        assert!((at(4.01).unwrap() - 6.).abs() < 0.01 && (at(14.01).unwrap() - 6.).abs() < 0.01);
+        // The end of one way and the start of the next.
+        let keys = [[0., 0., 0.], [5., 5., 0.], [5.02, -1., 0.], [6., 0., 0.]];
+        assert_eq!([2.5, 5.01, 6.].map(|t| drift(&keys, t).map(|v| v.x)), [Some(2.5), None, Some(0.)]);
+        assert_eq!(drift(&[], 1.), None);
+        let mut r = Rules::read(&node, &Value::Null);
+        assert!(r.moves() && r.stays() && r.still());
+        r.carry(Vec3::X * 3.);
+        assert_eq!(r.far(Vec3::ZERO), Some(4.));
+    }
+
+    #[test]
     fn a_front_stays_in_a_wider_picture() {
         // Seen until the lens turns 109 degrees away, then its other side.
         let part = |angle| Rules { solid: true, angle: Some(angle), ..Rules::read(&Value::Null, &Value::Null) };
@@ -406,7 +513,7 @@ mod tests {
 
     #[test]
     fn numbered_nodes_follow_the_break_scripts() {
-        let prop = |intact, broken| Prop { height: 1., intact, broken, pieces: vec![9, 301], ..Default::default() };
+        let prop = |intact, broken| Prop { intact, broken, pieces: vec![9, 301], ..Default::default() };
         let tough =
             Prop { tough: true, fresh: vec![20], cracked: vec![21], chips: vec![22, 23], ..prop(vec![23], vec![]) };
         let props = [prop(vec![3, 9], vec![4]), prop(vec![5], vec![]), tough];

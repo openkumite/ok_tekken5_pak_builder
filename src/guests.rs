@@ -5,8 +5,8 @@
 use crate::flashes::Table;
 use crate::{
     book::{
-        Book, CleanHit, Cue, DirectionChange, Flash, Flashes, GROUND, IMPULSE_TICKS, Link, Reaction, Receiver,
-        Sequence, Show, State, Strike, Throw,
+        Book, CleanHit, Cue, DirectionChange, Flash, Flashes, GROUND, GUARDED, HIT, IMPULSE_TICKS, Landing, Link,
+        Reaction, Receiver, Sequence, Show, State, Strike, Throw,
     },
     combat::{bake, receive, rise, stance},
     drape::{Loose, Push, Shade, Strand, Wings},
@@ -598,9 +598,9 @@ impl Fighter<'_> {
             if c.win_start > c.win_end || !self.playable(c.dest)? {
                 continue;
             }
-            // With this mark, each of the buttons does it alone.
+            // With this mark, any of the buttons does it.
             let either = c.cmd & 16 != 0 && buttons != 15;
-            let singles = [1, 2, 4, 8].into_iter().filter(|b| either && buttons & b != 0);
+            let singles = (1..15).filter(|b| either && b & !buttons == 0);
             for buttons in singles.chain((!either).then_some(buttons)) {
                 let link = Link {
                     buttons,
@@ -617,6 +617,44 @@ impl Fighter<'_> {
             }
         }
         Ok(links)
+    }
+    // Where a blow leads once it has landed.
+    fn landings(&self, alias: u16, m: &Move) -> Result<Vec<Landing>> {
+        let either = if self.basics.old { 57 } else { 60 };
+        let mut out: Vec<Landing> = vec![];
+        for c in self.cancels(m)? {
+            let on = match c.cond {
+                26 => HIT,
+                27 | 28 => GUARDED,
+                n if n == either => HIT | GUARDED,
+                _ => continue,
+            };
+            if c.kind != "command" || c.cmd >= 0x4000 || c.dest == alias || c.dest < self.basics.moves {
+                continue;
+            }
+            if c.win_start > c.win_end || c.win_end < m.active[0] || c.win_end > 255 || c.exec > 255 {
+                continue;
+            }
+            // Throws have their own rules.
+            let Some(to) = self.get(c.dest).filter(|to| to.active[0] == 0 || self.strikes(to)) else { continue };
+            let buttons = c.cmd & 15;
+            let input = Link {
+                buttons,
+                directions: directions(c.cmd),
+                first: c.win_start,
+                last: c.win_end,
+                switch: c.exec,
+                to: c.dest,
+            };
+            match out.iter_mut().find(|l| l.input == input) {
+                Some(l) => l.on |= on,
+                None => {
+                    let keep = to.motion == m.motion && matches!(c.transition_type, 1..=3 | 20..=22);
+                    out.push(Landing { on, keep, input });
+                }
+            }
+        }
+        Ok(out)
     }
     // What a move turns into with no input: its next hit, or the blow that
     // its preparation leads to.
@@ -783,6 +821,7 @@ impl Fighter<'_> {
         }
         let hit = self.hit(m)?;
         out.charge = self.charge(m)?;
+        out.landings = self.landings(alias, m)?;
         out.damage = hit.damage as u8;
         out.level = match m.attack_mask.level {
             1 => 1,
@@ -1117,6 +1156,7 @@ impl Fighter<'_> {
             }
             let s = self.strike(id).with_context(|| format!("strike {id}"))?;
             todo.extend(s.links.iter().chain(&s.automatic).chain(&s.charge).map(|l| l.to));
+            todo.extend(s.landings.iter().map(|l| l.input.to));
             strikes.insert(id, s);
         }
         let mut reactions: BTreeMap<u16, Receiver> = BTreeMap::new();
@@ -2310,7 +2350,8 @@ mod tests {
             assert!((1100..2000).contains(&head[1]) && (0..250).contains(&foot[1]), "{head:?} {foot:?}");
             for s in b.strikes.values() {
                 assert!(s.first == 0 || s.end > s.last && s.damage > 0 && s.hit.motion != 0 && s.guard.motion != 0);
-                for l in s.links.iter().chain(&s.automatic).chain(&s.charge) {
+                let landings = s.landings.iter().map(|l| &l.input);
+                for l in s.links.iter().chain(&s.automatic).chain(&s.charge).chain(landings) {
                     assert!(b.strikes.contains_key(&l.to));
                 }
             }

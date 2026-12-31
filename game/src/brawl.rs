@@ -170,7 +170,7 @@ impl View {
             s.lights[0].color = [0.29, 0.55, 0.94];
             s.lights[1].color = [0.26, 0.43, 0.78];
         }
-        let panels = self.flashes.ground.panels(f.ticks);
+        let floor = self.floor(data, f);
         if let Some((i, t)) = m.entrance() {
             return self.opening(data, g, m, (i, t), (aspect, s));
         }
@@ -180,7 +180,7 @@ impl View {
         stage.half = m.lens.width * 0.5;
         stage.sight = batch::Sight::new(s, aspect);
         stage.wide = borrowed::wide(s.fov, aspect);
-        stage.stage(s, Some((m.lens.mid, m.lens.right.perp())), Wear { panels, ..Wear::new(f) })?;
+        stage.stage(s, Some((m.lens.mid, m.lens.right.perp())), Wear::new(f, floor))?;
         let picks = group_picks(g);
         let mut placed = Vec::with_capacity(SEATS);
         let mut flights: Vec<Flight> = vec![];
@@ -269,7 +269,7 @@ impl View {
         }
         flight::draw(s, &flights);
         self.flashes.struck(&data.combat.flashes, f.impact, 0.);
-        self.flashes.draw(&data.combat.flashes, s)?;
+        self.flashes.draw(&data.combat.flashes, data.vapor(f.arena), s)?;
         Ok(ends(m))
     }
 
@@ -307,10 +307,11 @@ impl View {
             (s.eye, s.target) = ([eye.x, height + 0.03, eye.y], [mid.x, height, mid.y]);
         }
         let toward = (Vec2::new(s.eye[0], s.eye[2]) - mid).normalize_or(Vec2::Y);
+        let floor = self.floor(data, &m.f);
         let stage = self.arena(data, m.f.arena)?;
         stage.sight = None;
         stage.wide = borrowed::wide(s.fov, aspect);
-        stage.stage(s, Some((mid, toward)), Wear::new(&m.f))?;
+        stage.stage(s, Some((mid, toward)), Wear::new(&m.f, floor))?;
         let costume = data.model(group_picks(g)[i]);
         let fighter = self.dressed(i + 1, &costume.file, None)?;
         let slot = clip.map_or(book.intro, |c| c.slot);

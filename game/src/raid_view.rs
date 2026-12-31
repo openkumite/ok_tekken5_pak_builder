@@ -76,7 +76,6 @@ impl View {
                     .map(|b| crate::book::Prop {
                         min: [0.; 2],
                         max: [0.; 2],
-                        height: 0.,
                         intact: b.intact.clone(),
                         broken: b.broken.clone(),
                         pieces: b.pieces.clone(),
@@ -241,7 +240,7 @@ impl View {
             sparks(s, crate::fight::Impact { height: h.height + up, ..h }, false);
         }
         self.flashes.struck(&data.combat.flashes, r.f.impact, lead.floor);
-        self.flashes.draw(&data.combat.flashes, s)?;
+        self.flashes.draw(&data.combat.flashes, None, s)?;
         if let Some(hit) = r.f.thud {
             let up = r.seats[hit.side.min(BOSS)].floor;
             scenery::dust(s, crate::fight::walls::Thud { height: hit.height + up, ..hit }, r.f.ticks);

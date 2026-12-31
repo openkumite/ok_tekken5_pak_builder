@@ -278,11 +278,15 @@ impl Screen {
                 if life > 0. {
                     self.image(WITHIN + 12, [left + 69.5, y + 19.5, 201. * life, 12.5], [0., 0., life, 1.], WHITE);
                 }
+                let devil = h.devil.gauge / crate::within::FULL;
+                if devil > 0. {
+                    self.image(WITHIN + 30, [left + 69.5, y + 32.4, 201. * devil, 12.5], [0., 0., devil, 1.], WHITE);
+                }
                 self.body(left + 78., y + 46., 24., Align::Left, color, &name);
                 y += 66.;
             }
             let p = h.jin.pos;
-            let Some([x, y]) = lens.project(glam::Vec3::new(p.x, overhead(&h.jin), p.y), 4. / 3.) else {
+            let Some([x, y]) = lens.project(p.with_y(overhead(&h.jin)), 4. / 3.) else {
                 continue;
             };
             let corners = vec![self.xy(x - 13., y - 20.), self.xy(x + 13., y - 20.), self.xy(x, y)];

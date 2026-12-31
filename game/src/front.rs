@@ -1,6 +1,6 @@
 // Disc menu coordinates normalized to the 1280 by 960 emulator viewport.
 use super::*;
-use crate::{DIFFICULTIES, ROWS, VS_TICKS};
+use crate::{DIFFICULTIES, ROWS, VS_TICKS, within::Entry};
 
 const FACES: [u32; 33] = [
     120, 114, 116, 112, 126, 119, 106, 125, 101, 0, 108, 110, 113, 0, 100, 105, 111, 115, 123, 117, 118, 107, 95, 96,
@@ -49,7 +49,7 @@ const CAPTION: [&str; MENU.len()] = [
     "Choose three fighters per side. The last team standing wins.",
     "Defeat as many opponents as you can with one life bar.",
     "Practice different moves and techniques.\nPress START during play to change various functions and settings.",
-    "Enter Laboratory A as Jin and fight your way past the guards.\nLeft or Right selects co-op or a stage to explore with a free camera.",
+    "Enter Laboratory A as Jin and fight your way past the guards.\nLeft or Right selects co-op, a stage or your saved game.",
     "The original arcade games are unavailable in this build.",
     "View fighter costumes, accessories and animations.",
     "Set the computer opponent's difficulty.",
@@ -185,11 +185,7 @@ impl Screen {
             self.letters(1212., height(cursor), &text, [52, 255, 22, 255], Align::Right);
         }
         if !options && cursor == 7 && data.within.as_ref().is_some_and(|a| !a.stages.is_empty()) {
-            let choice = g
-                .tour
-                .as_ref()
-                .map_or_else(|| if g.coop { "CO-OP" } else { "PLAY" }.to_owned(), |t| format!("STAGE {}", t.stage + 1));
-            self.letters(1212., height(7), &choice, [52, 255, 22, 255], Align::Right);
+            self.letters(1212., height(7), &g.entry.label(), [52, 255, 22, 255], Align::Right);
         }
         self.bar([0., 787., 1280., 173.], [0, 0, 0, 144]);
         self.bar([0., 786., 1280., 1.], [255, 255, 255, 55]);
@@ -205,19 +201,17 @@ impl Screen {
             );
             description.as_str()
         } else if cursor == 7
-            && let (Some(t), Some(assets)) = (&g.tour, &data.within)
+            && let (Entry::Stage(n), Some(assets)) = (g.entry, &data.within)
+            && let Some(stage) = assets.stages.get(n)
+            && !g.unavailable
         {
-            let stage = &assets.stages[t.stage];
-            description = format!(
-                "Explore {} with a free camera. {} rooms.\nLeft or Right changes stage. Select Play to return to the fight.",
-                stage.name,
-                stage.rooms.len()
-            );
+            description =
+                format!("Begin at {}. {} rooms.\nLeft or Right changes stage.", stage.name, stage.rooms.len());
             description.as_str()
-        } else if cursor == 7 && g.coop {
-            "Enter Laboratory A with up to four players or CPU partners.\nNetwork Play has this mode too."
+        } else if cursor == 7 && g.entry == Entry::Group && !g.unavailable {
+            "Go through all five stages with up to four players or CPU partners.\nNetwork Play has this mode too."
         } else if cursor == 7 && g.unavailable {
-            "Rebuild the pak from your disc to play Laboratory A."
+            "Rebuild the pak from your disc to play Devil Within."
         } else if cursor == crate::FORCE && g.unavailable {
             "Add a Tekken 4 disc in the pak builder to play Tekken Force."
         } else {

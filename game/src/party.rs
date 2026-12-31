@@ -9,7 +9,7 @@ use crate::{
     },
     lineup::{Lineup, Step},
     online::{Address, Kind, Link, Setup, State},
-    within::{self, Crew},
+    within::{self, Crew, Entry},
 };
 use kumite_sdk::{self as sdk, Input, Key};
 
@@ -284,7 +284,7 @@ impl Session {
                 if self.party.link.is_some() {
                     self.close_party();
                     self.party.row = 0;
-                } else if page == Page::Party && !self.coop {
+                } else if page == Page::Party && self.entry != Entry::Group {
                     self.party.row = 2;
                     self.lineup(Step::Mode);
                 } else {
@@ -294,8 +294,8 @@ impl Session {
             Key::Start | Key::Button(_) => {
                 self.party.notice.clear();
                 match row {
-                    _ if page == Page::Party && key == Key::Start => self.begin_raid(),
-                    Row::Fight if page == Page::Party => self.begin_raid(),
+                    _ if page == Page::Party && key == Key::Start => self.begin_raid(data),
+                    Row::Fight if page == Page::Party => self.begin_raid(data),
                     Row::Fight => {
                         if let Some(l) = &mut self.party.link {
                             if l.ready() {
@@ -344,10 +344,10 @@ impl Session {
         }
     }
 
-    fn begin_raid(&mut self) {
-        self.within = within::Run::group(self.party.crew);
-        self.tour = None;
-        self.go(Page::Within);
+    fn begin_raid(&mut self, data: &Catalog) {
+        self.entry = Entry::Group;
+        let ready = data.within.as_ref().is_some_and(|a| self.enter_within(a, self.party.crew));
+        self.go(if ready { Page::Within } else { Page::Menu });
         sdk::share_keyboard(self.party.crew[1] == Crew::Player);
     }
 
@@ -375,8 +375,11 @@ impl Session {
         let Some(link) = &self.party.link else { return };
         let setup = link.setup;
         if setup.kind == Kind::Within {
-            self.within = within::Run::online(setup.human, link.seat);
-            self.tour = None;
+            let Some(all) = data.within.as_ref().and_then(within::Run::read) else {
+                return self.drop_link("DEVIL WITHIN IS NOT IN THIS PAK".into());
+            };
+            self.within = within::Run::online(setup.human, link.seat, all);
+            self.within.begin(within::Run::stage_start(0));
             return self.go(Page::Within);
         }
         if setup.kind == Kind::Force {
@@ -406,7 +409,8 @@ impl Session {
     // Advance the online match by the pads of everybody. True: the page
     // handled this tick. Menus and the pause work on one computer only.
     pub(super) fn online_tick(&mut self, data: &Catalog, input: &Input) -> bool {
-        let loading = self.loading && self.raid().is_some_and(|r| r.scene == Scene::Card);
+        let loading =
+            self.loading && (self.page == Page::Within || self.raid().is_some_and(|r| r.scene == Scene::Card));
         let Some(link) = &mut self.party.link else { return false };
         if let Err(why) = link.poll() {
             self.drop_link(why);

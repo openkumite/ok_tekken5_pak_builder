@@ -146,17 +146,31 @@ impl Screen {
     fn pic(&mut self, id: u32, r: [f32; 4]) {
         self.image(id, r, FULL, WHITE);
     }
+    fn boss_life(&mut self, y: f32, life: f32) {
+        self.pic(WITHIN + 43, [360., y - 4., 576., 24.]);
+        if life > 0. {
+            self.image(WITHIN + 42, [371., y - 4., 552. * life, 24.], [0., 0., life, 1.], WHITE);
+        }
+    }
     fn laboratory(&mut self, r: &crate::within::Run) {
-        use crate::within::{FLOOR, LIFE, State};
+        use crate::within::{FULL as FULL_GAUGE, LIFE, State, stage::MAP};
+        use glam::Vec3Swizzles;
         let me = r.me();
         self.pic(WITHIN + 15, [0., 22., 564., 172.]);
         let life = f32::from(me.jin.hp) / f32::from(LIFE);
         if life > 0. {
             self.image(WITHIN + 12, [139., 61., 402. * life, 25.], [0., 0., life, 1.], WHITE);
         }
+        let devil = me.devil.gauge / FULL_GAUGE;
+        if devil > 0. {
+            // A full gauge calls.
+            let glow = devil >= 1. && !me.devil.on && r.ticks % 40 < 20;
+            let tint = if glow { [255, 255, 255, 150] } else { WHITE };
+            self.image(WITHIN + 30, [139., 86.8, 402. * devil, 25.], [0., 0., devil, 1.], tint);
+        }
         self.pic(WITHIN + 41, [235., 134., 48., 48.]);
         self.pic(WITHIN + 45, [280., 146., 23., 23.]);
-        for (i, b) in format!("{:06}", r.room.score.min(999999)).bytes().enumerate() {
+        for (i, b) in format!("{:06}", r.gold.min(999_999)).bytes().enumerate() {
             self.pic(WITHIN + 40 - u32::from(b - b'0'), [307. + 29. * i as f32, 144., 32., 28.]);
         }
         if me.hits >= 2 {
@@ -166,31 +180,76 @@ impl Screen {
             }
             self.pic(WITHIN + 27, [1150., 143., 87., 58.]);
         }
-        if let Some(i) = me.locked {
-            use glam::Vec3;
-            let (eye, at, fov) = r.lens();
-            let forward = (Vec3::from(at) - Vec3::from(eye)).normalize();
-            let right = forward.cross(Vec3::Y).normalize();
-            let up = right.cross(forward);
-            let p = r.room.soldiers[i].pos;
-            let d = Vec3::new(p.x, FLOOR + 1.17, p.y) - Vec3::from(eye);
-            let target = Vec3::new(d.dot(right), d.dot(up), -d.dot(forward));
-            if target.z < -0.1 {
-                let scale = 480. / (-target.z * (fov * 0.5).tan());
-                let x = 640. + target.x * scale;
-                let y = 480. - target.y * scale;
-                let w = 182.;
-                self.pic(WITHIN + 11, [x - w * 0.5, y - w * 0.5, w, w]);
+        let (eye, target, fov) = r.lens();
+        let lens = crate::view::Lens { eye: eye.into(), target: target.into(), fov, near: 0. };
+        for s in &r.shots {
+            if let Some([x, y]) = lens.project(s.pos, 4. / 3.) {
+                let size = (150. / s.pos.distance(eye.into()).max(1.)).clamp(6., 60.);
+                for (k, color) in [(1., [255, 150, 40, 170]), (0.55, [255, 244, 200, 255])] {
+                    let k = k * size;
+                    let corners = [(0., -k), (k, 0.), (0., k), (-k, 0.)].map(|(a, b)| self.xy(x + a, y + b)).to_vec();
+                    self.out.push(Draw::Polygon { corners, color });
+                }
             }
         }
-        // The floor plan stays north-up while the player marker turns.
-        let map = |x: f32, z: f32| [1130. + (x - 120.) * 4.2, 756. + (z - 16.) * 4.2];
-        for [x, z, w, d] in crate::within::WALKWAY {
-            let [l, t] = map(x, z);
-            self.bar([l, t, w * 4.2, d * 4.2], [210, 214, 220, 86]);
+        for h in &r.heroes {
+            if let Some([from, to]) = h.devil.beam {
+                self.beam(&lens, from, to);
+            }
+            // The change of form goes off like a flash around him.
+            if h.devil.flash > 0
+                && let Some([x, y]) = lens.project(h.jin.pos + glam::Vec3::Y * 1.05, 4. / 3.)
+            {
+                let k = f32::from(h.devil.flash) / 24.;
+                let w = 1500. * (1.3 - k) / h.jin.pos.distance(eye.into()).max(1.);
+                let tint = [255, 255, 255, (k * 255.) as u8];
+                self.image(WITHIN + 29, [x - w * 0.5, y - w * 0.5, w, w], FULL, tint);
+            }
+        }
+        if let Some(e) = me.target(&r.foes)
+            && let Some([x, y]) = lens.project(e.body.pos + glam::Vec3::Y * 1.17, 4. / 3.)
+        {
+            let w = 182.;
+            self.pic(WITHIN + 11, [x - w * 0.5, y - w * 0.5, w, w]);
+        }
+        if let Some(r) = r.place.as_ref().and_then(|p| p.reactor.as_ref()) {
+            for (at, size) in r.souls() {
+                if let Some([x, y]) = lens.project(at, 4. / 3.) {
+                    let w = size * 1900. / at.distance(eye.into()).max(1.);
+                    self.image(WITHIN + 29, [x - w * 0.5, y - w * 0.5, w, w], FULL, [160, 220, 255, 230]);
+                }
+            }
+            self.boss_life(880., r.life());
+        }
+        // A boss shows what is left of him.
+        for (i, e) in r.foes.iter().filter(|e| e.boss).take(2).enumerate() {
+            self.boss_life(880. - 34. * i as f32, f32::from(e.body.hp) / f32::from(e.life));
+        }
+        // The floor plan stays north-up around the player. Other floors are left out.
+        let here = me.jin.pos;
+        let (size, half) = (4.2, 108.);
+        for &[x, y, z, n] in &r.map {
+            if (f32::from(y) - here.y).abs() > 2.6 {
+                continue;
+            }
+            let left = ((f32::from(x) * MAP - here.x) * size).clamp(-half, half);
+            let right = ((f32::from(x + n) * MAP - here.x) * size).clamp(-half, half);
+            let top = (f32::from(z) * MAP - here.z) * size;
+            if right > left && top.abs() < half {
+                self.bar([1140. + left, 756. + top, right - left, MAP * size], [210, 214, 220, 86]);
+            }
+        }
+        let on = |p: glam::Vec3| {
+            let d = (p - here).xz() * size;
+            (d.abs().max_element() < half && (p.y - here.y).abs() < 2.6).then_some([1140. + d.x, 756. + d.y])
+        };
+        for e in r.foes.iter().filter(|e| e.body.hp > 0) {
+            if let Some([x, y]) = on(e.body.pos) {
+                self.bar([x - 4., y - 4., 8., 8.], [240, 60, 44, 255]);
+            }
         }
         for h in &r.heroes {
-            let [x, y] = map(h.jin.pos.x, h.jin.pos.y);
+            let Some([x, y]) = on(h.jin.pos) else { continue };
             let dir = h.jin.facing;
             let corners = [dir * 12., -dir * 8. + dir.perp() * 8., -dir * 8. - dir.perp() * 8.]
                 .into_iter()
@@ -201,11 +260,18 @@ impl Screen {
         if r.heroes.len() > 1 {
             self.partners(r);
         }
+        if r.saved > 0 && r.state == State::Play {
+            self.center(560., 40., GOLD, "GAME SAVED");
+        }
+        if r.blank > 0 {
+            self.bar([-640., 0., 2560., 960.], [0, 0, 0, (r.blank * 12).min(255) as u8]);
+        }
         let (title, action) = match r.state {
             State::Play => return,
             State::Paused => ("PAUSE", "RESUME"),
             State::Defeat => ("GAME OVER", "RETRY"),
-            State::Clear => ("SECTION CLEAR", "PLAY AGAIN"),
+            State::Clear if r.last() => ("DEVIL WITHIN CLEAR", "MODE SELECT"),
+            State::Clear => ("STAGE CLEAR", "NEXT STAGE"),
         };
         self.bar([0., 0., 1280., 960.], [0, 0, 0, 110]);
         self.bar([0., 392., 1280., 172.], INK);
@@ -216,6 +282,36 @@ impl Screen {
             WHITE,
             format!("START   {action}           {}   MODE SELECT", if self.touch { "SELECT" } else { "BACK" }),
         );
+    }
+
+    // From the eyes to where it burns, with the glow of the disc at both ends.
+    fn beam(&mut self, lens: &crate::view::Lens, from: glam::Vec3, to: glam::Vec3) {
+        // What lies behind the picture has no place in it.
+        let ahead = (lens.target - lens.eye).normalize_or_zero();
+        let depth = |p: glam::Vec3| (p - lens.eye).dot(ahead);
+        let (mut a, mut b) = (from, to);
+        let close = 0.3;
+        if depth(a) < close && depth(b) < close {
+            return;
+        }
+        if depth(a) < close {
+            a = a.lerp(b, (close - depth(a)) / (depth(b) - depth(a)));
+        } else if depth(b) < close {
+            b = b.lerp(a, (close - depth(b)) / (depth(a) - depth(b)));
+        }
+        let (Some(p), Some(q)) = (lens.project(a, 4. / 3.), lens.project(b, 4. / 3.)) else { return };
+        let (p, q) = (glam::Vec2::from(p), glam::Vec2::from(q));
+        let side = (q - p).normalize_or(glam::Vec2::X).perp();
+        let width = |v: glam::Vec3| (70. / depth(v).max(close)).clamp(2., 60.);
+        let (wide, thin) = (width(a), width(b));
+        for (k, color) in [(1., [190, 20, 90, 110]), (0.55, [240, 60, 140, 190]), (0.2, [255, 235, 245, 255])] {
+            let corners = [p + side * wide * k, q + side * thin * k, q - side * thin * k, p - side * wide * k];
+            let corners = corners.map(|c| self.xy(c.x, c.y)).to_vec();
+            self.out.push(Draw::Polygon { corners, color });
+        }
+        for (at, w) in [(p, wide * 5.), (q, thin * 7.)] {
+            self.pic(WITHIN + 29, [at.x - w * 0.5, at.y - w * 0.5, w, w]);
+        }
     }
 
     fn gauge(&mut self, f: &crate::fight::Fight, i: usize) {
@@ -591,44 +687,8 @@ pub fn draw(data: &Catalog, g: &Session, [w, h]: [f32; 2]) -> Vec<Draw> {
         Page::Melee => s.melee(data, g, w / h.max(1.)),
         Page::Prologue(_) | Page::Dialogue(_) => s.story(data, g),
         Page::Within => {
-            if let (Some(t), Some(assets)) = (&g.tour, &data.within) {
-                let stage = &assets.stages[t.stage];
-                let room = t.room(assets);
-                s.bar([32., 36., 520., 92.], INK);
-                s.label(52., 65., 29., Align::Left, GOLD, format!("{}   /   {}", t.stage + 1, stage.name));
-                s.label(
-                    52.,
-                    102.,
-                    22.,
-                    Align::Left,
-                    WHITE,
-                    format!(
-                        "{}    ·    {} / {}    ·    {} spawns",
-                        t.label(),
-                        t.area + 1,
-                        stage.rooms.len(),
-                        room.enemies
-                    ),
-                );
-                s.bar([32., 852., 1216., 76.], INK);
-                {
-                    let text = s.hint(
-                        "Arrows   Move / turn       H + arrows   Look / strafe       J / K   Descend / rise",
-                        "D-pad   Move / turn       R1 + D-pad   Look / strafe       Cross / Circle   Descend / rise",
-                    );
-                    s.center(875., 22., WHITE, text);
-                }
-                {
-                    let text = s.hint(
-                        "U / I   Previous / next room       Enter   Reset view       Esc   Mode Select",
-                        "Square / Triangle   Previous / next room       START   Reset view       SELECT   Mode Select",
-                    );
-                    s.center(905., 22., GOLD, text);
-                }
-            } else {
-                s.laboratory(&g.within);
-                s.waiting(g);
-            }
+            s.laboratory(&g.within);
+            s.waiting(g);
         }
         Page::Battle => s.battle(data, g),
         Page::Continue | Page::GameOver => s.game_end(g),

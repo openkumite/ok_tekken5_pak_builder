@@ -118,6 +118,14 @@ pub struct Player {
     prey: bool,
     chained_miss: bool,
     string_hit: bool,
+    // The last blow was a counter hit.
+    surprise: bool,
+    // The buttons and the direction of the last tick.
+    held: (u16, u16),
+    // The clip went on with the clock of the one before.
+    carried: bool,
+    // Presses that came to nothing.
+    pub missed: u8,
     // Keep playing the last clip while neutral control is available.
     recovery: Option<Action>,
     reaction: Reaction,
@@ -167,6 +175,10 @@ impl Player {
             prey: false,
             chained_miss: false,
             string_hit: false,
+            surprise: false,
+            held: (0, 0),
+            carried: false,
+            missed: 0,
             recovery: None,
             reaction: Reaction::default(),
             contact_pose: None,
@@ -321,6 +333,7 @@ impl Player {
         }
         self.frame = 0;
         self.chained_miss = false;
+        self.carried = false;
         self.action = Action::Attack(to);
         self.connected = false;
         self.locked = axis;
@@ -354,10 +367,19 @@ impl Player {
         }
     }
     fn queue(&mut self, pad: u16, press: u16, side: usize, frozen: bool) {
+        let old = self.buffer;
         if press & 15 != 0 {
-            self.buffer = Some(moves::Buffered::new(pad, press, side));
+            let mut key = moves::Buffered::new(pad, press, side);
+            key.spare = self.pending.is_some_and(|l| l.buttons == key.buttons);
+            self.buffer = Some(key);
         } else if !frozen {
-            self.buffer = self.buffer.and_then(moves::Buffered::age);
+            self.buffer = old.and_then(moves::Buffered::age);
+        }
+        // A chord whose buttons arrive one by one replaces its own start.
+        let dropped =
+            |b: moves::Buffered| !b.spare && (self.buffer.is_none() || press & 15 != 0 && b.buttons & !pad != 0);
+        if old.is_some_and(dropped) {
+            self.missed = self.missed.saturating_add(1);
         }
     }
     fn take_damage(&mut self, damage: u8, practice: bool) {
@@ -485,6 +507,7 @@ impl Player {
     }
     fn advance(&mut self, book: &Book, opponent: &Book, pad: u16, press: u16, separation: Vec2, side: usize) {
         self.act(book, opponent, pad, press, separation, side);
+        self.held = (pad & 15, moves::direction(pad, side));
         self.away = match self.action {
             Action::Attack(id) => book.strikes.get(&id).is_some_and(|m| m.away),
             Action::Approach(_) => self.steps.posture(book).is_some_and(|s| s.away),
@@ -674,8 +697,26 @@ impl Player {
                 self.pending = self.pending.or_else(|| moves::steer(m, self.frame, dir, side));
                 moves::hold(m, self.frame, dir, &mut self.pending);
                 let mut m = m;
-                let landing = m.on_contact.filter(|l| self.connected && (l.first..=l.last).contains(&(self.frame - 1)));
-                if let Some((to, t)) = moves::transition(book, id, self.frame, self.pending.or(landing), dir, gap) {
+                let on = match (self.string_hit, self.surprise) {
+                    (false, _) => crate::book::GUARDED,
+                    (true, false) => crate::book::HIT,
+                    (true, true) => crate::book::HIT | crate::book::COUNTER,
+                };
+                let on = if self.connected { on } else { 0 };
+                if self.pending.is_none()
+                    && let Some((l, pressed)) = [Some((pad & 15, dir)), self.carried.then_some(self.held)]
+                        .into_iter()
+                        .flatten()
+                        // What was let go on this very tick still counts
+                        // in a clip that took over the clock.
+                        .find_map(|held| moves::landing(m, self.frame.saturating_sub(1), on, held, self.buffer))
+                {
+                    self.pending = Some(l);
+                    if pressed {
+                        self.buffer = None;
+                    }
+                }
+                if let Some((to, t)) = moves::transition(book, id, self.frame, self.pending, dir, gap) {
                     // A preparation or a cancelled wind-up has not yet had
                     // a chance to hit. Carry the previous result through it.
                     let attempted = m.first != 0 && self.frame > m.first;
@@ -699,13 +740,14 @@ impl Player {
                         self.chained_miss = missed;
                         // The switch tick already belongs to the next
                         // strike. Do not insert a second startup frame.
-                        if attempted || t == 1 {
-                            self.frame = 1;
+                        if attempted || t > 0 {
+                            self.frame = t.max(1);
                             self.strike_travel(&book.strikes[&to]);
                         }
                         return;
                     }
                     self.chained_miss = missed;
+                    self.carried = true;
                     self.action = Action::Attack(to);
                     self.connected = false;
                     self.pending = None;
@@ -1194,6 +1236,8 @@ pub struct Fight {
     pub list: Option<usize>,
     pub selected: [usize; 2],
     pub playback: Option<(usize, usize, u8)>,
+    // How the demonstration of a fighter's command went.
+    pub verdict: Option<(usize, usize, &'static str)>,
     // Park the paused session while the recording runs in isolation.
     saved: Option<Box<Fight>>,
     finish_delay: u8,
@@ -1283,6 +1327,26 @@ fn opening(arena: usize) -> Vec2 {
     }
 }
 
+/// Play the recording of a command and see whether every press took effect.
+pub fn judge(data: &Arc<Combat>, who: usize, row: usize) -> &'static str {
+    let c = &data.fighters[who].commands[row];
+    let guess = moves::status(&data.fighters[who], c);
+    if matches!(guess, "Throw input" | "Directional inputs only") {
+        return guess;
+    }
+    let mut f = Fight::new(Mode::Practice, [who, (who + 1) % data.fighters.len().min(33)], data.clone(), 0);
+    f.paused = true;
+    f.list = Some(row);
+    f.tick(&Input { keys: vec![(0, Key::Start)], ..Default::default() });
+    for _ in 0..c.demo().pads.iter().map(|&(_, n)| usize::from(n)).sum::<usize>() * 8 + 240 {
+        f.tick(&Input::default());
+        if f.playback.is_none() && f.pair.is_none() && f.players[0].action == Action::Idle {
+            break;
+        }
+    }
+    if f.players[0].missed == 0 { "Button sequence mapped" } else { "Partial input support" }
+}
+
 impl Fight {
     pub fn new(mode: Mode, ids: [usize; 2], data: Arc<Combat>, arena: usize) -> Self {
         let origin = opening(arena);
@@ -1335,6 +1399,7 @@ impl Fight {
             list: None,
             selected: [0; 2],
             playback: None,
+            verdict: None,
             saved: None,
             finish_delay: 0,
             melee: false,
@@ -2097,6 +2162,7 @@ impl Fight {
         target.air_hits = if air { air_hits.saturating_add(1) } else { 0 };
         self.players[i].connected = true;
         self.players[i].string_hit = !blocked;
+        self.players[i].surprise = counter;
         if blocked {
             return Event::Guard;
         }
@@ -2525,7 +2591,14 @@ impl Fight {
             }
         }
         if let Some(row) = self.list {
-            return self.command_list(input, row);
+            let event = self.command_list(input, row);
+            let who = self.players[0].fighter;
+            if let Some(row) = self.list.filter(|_| self.mode == Mode::Practice && self.training.capture)
+                && self.verdict.is_none_or(|v| (v.0, v.1) != (who, row))
+            {
+                self.verdict = Some((who, row, judge(&self.data, who, row)));
+            }
+            return event;
         }
         if let Phase::Intro(n) = self.phase
             && !self.paused

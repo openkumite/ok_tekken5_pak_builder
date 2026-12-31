@@ -2,15 +2,16 @@
 
 Build an [OpenKumite](https://github.com/openkumite/openkumite) pak from your own **Tekken 5 USA disc for PlayStation 2 (SLUS-21059)**. The pak includes a motion gallery and experimental 60 Hz local fights. Rust game logic runs as WebAssembly inside OpenKumite. No BIOS or PS2 emulator is required.
 
-**Rebuild your pak from the disc.** The builder now uses pak data version 8, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 17, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
+**Rebuild your pak from the disc.** The builder now uses pak data version 10, so OpenKumite asks for a fresh conversion of older paks. It pairs the updated logic with combat format 20, wall hits and breakable scenery, Story and Arcade data and all 37 Devil Within rooms. Save the new pak separately to keep your previous build.
 
-- An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects and music that ends with a knockout, and [Tekken Force](#tekken-force) with all four stages. See [the Tekken 4 disc](#tekken-4-disc).
+- An optional **Tekken 4** disc adds its 13 arenas, with their crowds, breakable objects, flowing water, steam, mist, ambient sounds and music that ends with a knockout, and [Tekken Force](#tekken-force) with all four stages. See [the Tekken 4 disc](#tekken-4-disc).
 - An optional **Tekken Tag Tournament** disc adds seven fighters, with Angel as a costume of Devil and Alex as one of Roger Jr. See [the Tekken Tag disc](#tekken-tag-tournament-disc).
 - An optional **Tekken 3** disc adds Gon and Dr. Bosconovitch. See [the Tekken 3 disc](#tekken-3-disc).
-- Devil Within has a playable opening encounter for one to four players and a free camera for all five stages. See [controls and room list](#tekken-devil-within).
+- **Devil Within** runs all five stages from the data of the disc, for one to four players: enemies, doors and keys, switches, moving blocks, falling floors, save rooms, bosses and the devil form. See [controls](#tekken-devil-within).
 - VS Battle and 4 Players play disc camera, face, hand, speech and subtitle tracks for the entrance of every fighter. The camera follows launches and lateral movement, fighters track their opponent, and loose clothing moves during fights, Story scenes and gallery playback.
 - Hard falls and slams crack the floor and the ice, and hits into the wall break the objects of the arena.
 - Every fighter of Tekken 5 shows their own effect on strong hits, such as the fire of Paul and the lightning of Jin and Kazuya, and moves show theirs at the hands and feet. Pictures, sizes and timing come from the disc. The guests from Tekken Tag Tournament and Tekken 3 show those of their own discs, and lights burn around Unknown's wolf.
+- Combat format 19 lets strings go on after a hit, a guard or a counter hit, and with a direction or button that is held or let go, as on the disc.
 - Combat format 17 adds stances with their own movement and attacks, attacks out of a sidestep, throws out of strings, throws on crouching, lying and falling opponents, Devil Jin’s lasers and the fire of Jinpachi. Throws lead into their follow-ups, a run ends in a tackle, fighters kick from the floor and with the back turned, and a short hop and every jump have their own attacks. Yoshimitsu’s sword has its real reach.
 - Combat format 11 adds Hwoarang’s right stance and follow-ups. Press both kicks together to switch stances. Hold back through a forward right kick to stay in left stance.
 - Arcade Battle uses opponent names, ranks and costume palettes. Story Battle includes rival routes, narrated prologues, animated encounters and character endings. The [combat notes](docs/combat.md) cover PCSX2 comparisons and remaining differences.
@@ -60,7 +61,7 @@ Add `--t4` and `--ttt` as well to use all four discs. Dr. Bosconovitch starts ea
 
 **All 33 fighters and 18 arenas are unlocked by default.** For the starting selection from a fresh USA save, turn off **Unlock all characters and arenas** in the builder or add `--without t5/unlocks` to the conversion command. This leaves 20 fighters and 13 arenas selectable. The restriction applies to both players, Team Battle and the gallery. Arcade opponents and stage assignments stay intact. The selection is fixed when you build the pak. Arcade rank changes leave these unlock settings alone.
 
-The full pak takes about 4.1 GB. Add `--without t5/music` to omit the 42 music tracks and save about 524 MB. Voices, sound effects and the stereo audio in ending movies remain available. Conversion uses temporary files next to the pak. An archive needs another 4.5 GB for the unpacked image. A failed conversion leaves an existing finished pak intact.
+The full pak takes about 4.3 GB. Add `--without t5/music` to omit the 42 music tracks and the five songs of Devil Within and save about 667 MB. Voices, sound effects and the stereo audio in ending movies remain available. Conversion uses temporary files next to the pak. An archive needs another 4.5 GB for the unpacked image. A failed conversion leaves an existing finished pak intact.
 
 ## Play
 
@@ -77,7 +78,7 @@ On first launch, choose a difficulty with Up or Down and press **Enter**. The ga
 - **Network Play** runs a 1 VS 1, 2 VS 2 or Free for All match, Devil Within or Tekken Force, between devices. See [Network play](#network-play).
 - **Practice** starts in Freestyle. See the controls below.
 - **Tekken Force** needs the Tekken 4 disc. Use Left or Right on its menu row to set one to four players. See [Tekken Force](#tekken-force).
-- **Tekken Devil Within** starts in Laboratory A. Use Left or Right on its menu row to switch between Play, Co-op and five stage previews.
+- **Tekken Devil Within** starts in Laboratory A. Use Left or Right on its menu row to choose a new game, the saved game, Co-op or one of the five stages.
 - **Customize** opens the motion gallery. Orbit and zoom with the arrows. U / I step through clips, K changes arena and J pauses. While paused, U / I jump ten clips and K cycles through accessories. Enter returns to fighter selection.
 - **Options** sets CPU difficulty. **Arcade History** is still unavailable.
 
@@ -105,9 +106,7 @@ The original is for one player, so the rules for a group are our own. Choose **C
 - On one device all players share a picture that follows player one, or the next one standing. Whoever stays behind for a second returns to the leader. In a network game each player has a camera of their own.
 - Start on any controller pauses on one device. Nobody can pause a network game.
 
-#### Explore the stages
-
-Highlight **Tekken Devil Within**, press **Left** or **Right** to choose **Stage 1** through **Stage 5**, then press **Enter**. Each preview starts at the player entrance. The free camera can pass through doors and walls. Only **Play** and **Co-op** run the opening encounter.
+#### Play the campaign
 
 | Stage | Location | Rooms |
 | --- | --- | ---: |
@@ -117,14 +116,7 @@ Highlight **Tekken Devil Within**, press **Left** or **Right** to choose **Stage
 | 4 | Blue Ruins A | 9 |
 | 5 | Blue Ruins B | 9 |
 
-Every stage has four main rooms, a boss room and a save room. Egypt has one side room and each Blue Ruins stage has three.
-
-- **U / I** move to the previous or next room across all five stages.
-- **Up / Down** move forward and back. **Left / Right** turn. Hold **H** with the arrows to look up or down and strafe.
-- **J / K** lower or raise the camera. **Enter** resets the view to the entrance.
-- **Esc** returns to Mode Select. Use Left or Right to choose **Play** again.
-
-#### Play the opening encounter
+Highlight **Tekken Devil Within** and press **Left** or **Right** to choose **New Game**, **Continue**, **Co-op** or a stage, then press **Enter**. Continue appears once you have saved in a save room.
 
 Move with **WASD** or the arrows. A held direction stays steady as the chase camera turns. Release and press again to move in the new camera direction.
 
@@ -133,15 +125,18 @@ Move with **WASD** or the arrows. A held direction stays steady as the chase cam
 | Punch | U or F | Square |
 | Guard | Hold I or G | Triangle |
 | Kick | J or V | Cross |
-| Jump | K or B | Circle |
+| Jump, and again in the air | K or B | Circle |
 | Lock on | Hold H or L | Hold R1 |
-| Switch target while locked on | O or Tab | L2 or R2 |
+| Switch target while locked on | O or Tab | L2 |
+| Become the devil, or Jin again | O or Tab with Guard | R2 with Triangle |
+| Beam of the devil | O or Tab with Punch or Kick | R2 with Square or Cross |
 
-Run forward to the floor grate and turn left toward the glass door. Hit the door once. The panel rises and you can pass underneath. Turn right at the bend to meet the soldiers. Hold lock-on to face a target while walking backward or sideways.
+- Hits fill the devil gauge. When it is full, Jin can change into the devil. The gauge runs down, and each beam takes some of it.
+- Break statues and crates for keys, life and gold. A key opens the door that belongs to it. Push blocks onto switches by walking into them.
+- Jump at a high edge to hang from it and pull yourself up. Whoever falls out of a room loses some life and returns.
+- In the fourth boss room, jump from the outer stones onto the circling platforms. A crystal can be hit while its barrier is down.
 
-Tap punch or kick repeatedly to chain up to four strikes. Try punch followed by kick, kick during a run, or punch or kick during a jump. The two blue crates can be smashed. **Enter** pauses and resumes. **Esc** from pause or the result screen returns to Mode Select. **Enter** at the result screen retries the section.
-
-This first section ends on the upper walkway. Later encounters, transformations, bosses and campaign saves are still in development. See the [implementation notes](docs/combat.md#tekken-devil-within).
+**Enter** pauses and resumes. **Esc** from pause or the result screen returns to Mode Select. Every stage can be finished. How the enemies fight and how hard they are is still approximate. See the [implementation notes](docs/combat.md#tekken-devil-within).
 
 ### Story Battle
 
@@ -232,9 +227,9 @@ The optional compact command notation uses **f** for toward the opponent, **b** 
 
 The fighter selector has 33 fighters and 79 named costumes. The converter’s extra placeholder stays in the asset index. The pak also contains 693 customization items, 18 stages including Empty, menu and effect pictures, music, and selected battle voices and sound effects. The renderer blends weighted joints, plays crowd and scenery animations and handles scrolling textures. Menu lettering, command icons, life bars, round calls, portraits, arena thumbnails and the animated impact effects use graphics from the local conversion. The menu cursor, confirm, cancel and VS effects use the pitch, gain and stereo timing measured in PCSX2. Some materials, lighting, camera moves, animation transitions and sound cues differ from the original.
 
-The command list has 2,971 named entries and 3,252 recorded input sequences. Demonstrations use the first recording. Defensive Training offers 2,687 entries, including 131 that use a different recording for the drill. “Button sequence mapped” means the input checker found a route for the button presses. It cannot confirm the intended move, contact or damage. “Throw input” includes positional grabs and the opening grab of some longer sequences. “Partial input support” means at least one step could not be resolved. The [combat notes](docs/combat.md) explain what is decoded and where the simulation still makes estimates.
+The command list has 2,971 named entries and 3,252 recorded input sequences. Demonstrations use the first recording. Defensive Training offers 2,687 entries, including 131 that use a different recording for the drill. The label comes from playing the demonstration against a dummy. “Button sequence mapped” means that every button press took effect. It does not confirm that the moves match the original. “Throw input” includes positional grabs and the opening grab of some longer sequences. “Partial input support” means that at least one press came to nothing. The [combat notes](docs/combat.md) explain what is decoded and where the simulation still makes estimates.
 
-Devil Within gameplay ends on the first walkway. The remaining rooms are available as previews. The pak omits the bundled arcade games, online play and PS2 memory card import. It skips the PS2 startup and memory card screens. Use the converter’s standalone viewer to browse additional media.
+The pak omits the bundled arcade games, online play and PS2 memory card import. It skips the PS2 startup and memory card screens. Use the converter’s standalone viewer to browse additional media.
 
 ## Development
 

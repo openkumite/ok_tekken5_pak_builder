@@ -42,7 +42,7 @@ use ok_tekken5_converter::{archive::Disc, pack};
 
 const LOGIC: &[u8] = include_bytes!("../logic/tekken5.wasm");
 const UNLOCKS: &str = "unlocks";
-const MUSIC_BYTES: u64 = 524_000_000;
+const MUSIC_BYTES: u64 = 667_000_000;
 
 const ARENAS: &str = "t4";
 const FIGHTERS: &str = "ttt";
@@ -52,18 +52,18 @@ pub const GAME: Game = Game {
     id: pack::KIND,
     name: "Tekken 5",
     version: env!("CARGO_PKG_VERSION"),
-    data: 8,
+    data: 10,
     stage: Some("ALPHA"),
     inputs: &[
         Input {
             id: pack::KIND,
             name: "Tekken 5",
-            about: "PlayStation 2, USA (SLUS-21059). Story Battle, Arcade, local fights, practice, motion gallery and the opening of Devil Within and its five stages to explore.",
+            about: "PlayStation 2, USA (SLUS-21059). Story Battle, Arcade, local fights, practice, motion gallery and Devil Within.",
             choose: "Choose the USA disc image (.iso, .chd, .cue with .bin), or a .zip or .7z containing it.",
             required: true,
             kind: InputKind::Image,
             types: &[],
-            bytes: 4_050_000_000,
+            bytes: 4_320_000_000,
             optional: &[
                 Part { id: pack::OPTIONAL[0].0, name: "Music", bytes: MUSIC_BYTES },
                 Part { id: UNLOCKS, name: "Unlock all characters and arenas", bytes: 0 },
@@ -227,7 +227,7 @@ impl PakBuilder for Tekken5 {
         labels["endings"] = serde_json::to_value(ending::add(&disc, &files, job)?)?;
         job.go()?;
         (job.log)("[t5] Converting all five Devil Within stages");
-        let within = within::add(&disc, &files, || job.go())?;
+        let within = within::add(&disc, &files, !skip.contains(&pack::OPTIONAL[0].0), || job.go())?;
         let (levels, force) = if from.contains_key(ARENAS) {
             self.arenas(from, job, &files, &combat::common(&disc)?)?
         } else {

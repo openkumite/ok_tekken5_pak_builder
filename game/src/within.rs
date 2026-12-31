@@ -1,59 +1,144 @@
-//! The upper floor of Laboratory A, area 1. Coordinates in the EVB and
-//! room meshes are millimetres. Movement here is in metres per 60 Hz tick.
-use crate::{Page, Session, audio};
-use glam::Vec2;
+//! Devil Within: Jin's way through the stages of the disc, alone or with
+//! others. Metres and ticks of 60 Hz. The rooms bring their own rules.
+use crate::{
+    Page, Session, audio,
+    book::{Area, Brawler, Within},
+    fight::Impact,
+};
+use glam::{Vec2, Vec3, Vec3Swizzles};
 use kumite_sdk::{self as sdk, Input, Key, button};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    rc::Rc,
+};
+
+mod body;
+mod crew;
+mod devil;
+mod foes;
+mod reactor;
+mod solid;
+pub mod stage;
+mod vm;
+pub use body::Body;
+use body::{Action, pace, turn};
+pub use crew::{Crew, overhead};
+use devil::POWER;
+pub use devil::{Devil, FULL};
+pub use foes::{Enemy, Shot};
+use stage::{Event, Item, Place, Way};
+use vm::Globals;
 
 #[derive(serde::Deserialize)]
 pub struct Assets {
-    #[serde(default)]
-    pub stages: Vec<tour::Stage>,
+    pub stages: Vec<Stage>,
     pub hud: Vec<Hud>,
-    pub room: crate::script::Asset,
-    pub jin: crate::script::Asset,
-    pub soldier: crate::script::Asset,
+    pub moves: String,
+    /// The models of the fighters by their codes.
+    pub actors: BTreeMap<String, String>,
+    pub items: String,
+    /// Empty when the pak was built without music.
+    #[serde(default)]
+    pub music: BTreeMap<String, crate::Tune>,
+}
+#[derive(serde::Deserialize)]
+pub struct Stage {
+    pub name: String,
+    pub rooms: Vec<Room>,
+}
+#[derive(serde::Deserialize)]
+pub struct Room {
+    pub file: String,
+    pub layout: String,
+    pub fog: Option<[f32; 5]>,
+}
+impl Room {
+    /// Its name on the disc, such as `lab_A_001`.
+    pub fn id(&self) -> &str {
+        self.layout.rsplit('/').next().unwrap_or("").trim_end_matches(".room")
+    }
 }
 
-pub const FLOOR: f32 = 8.;
-pub const LIFE: u8 = 100;
-pub const GUARD_LIFE: u8 = 48;
-const OBJECTS: [(&str, Vec2); 3] = [
-    ("gim_lab_boxA_col_p00_000131", Vec2::new(105., 17.)),
-    ("gim_lab_boxA_col_p00_000130", Vec2::new(105., 11.)),
-    (DOOR_NAME, Vec2::new(112., 30.5)),
-];
-const DOOR: usize = 2;
-mod crew;
-mod moves;
-mod tour;
-use crate::fight::Impact;
-pub use crew::{Crew, overhead};
-use moves::Strike;
-pub use tour::Tour;
+/// Is this node of a room, or of what lies around, ever moved?
+pub fn moves(node: &str) -> bool {
+    const LOOSE: [&str; 9] = [
+        "BossStage04_Sat",
+        "BossStage04_Cry",
+        "BossStage04_Core",
+        "doorA_col",
+        "doorA_key",
+        "floorA_fal",
+        "boxD",
+        "switchA",
+        "pendulum",
+    ];
+    node.starts_with("gold_")
+        || node.starts_with("life_")
+        || node.starts_with("gim_") && (LOOSE.iter().any(|l| node.contains(l)) || node.contains("trestleB"))
+}
 
+/// What the row of the menu starts.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Entry {
+    #[default]
+    New,
+    Saved,
+    Group,
+    Stage(usize),
+}
+impl Entry {
+    fn all(stages: usize) -> Vec<Self> {
+        let mut all = vec![Self::New];
+        all.extend(sdk::saved(SAVE).map(|_| Self::Saved));
+        all.push(Self::Group);
+        all.extend((0..stages).map(Self::Stage));
+        all
+    }
+    pub fn label(self) -> String {
+        match self {
+            Self::New => "NEW GAME".into(),
+            Self::Saved => "CONTINUE".into(),
+            Self::Group => "CO-OP".into(),
+            Self::Stage(n) => format!("STAGE {}", n + 1),
+        }
+    }
+}
 #[derive(serde::Deserialize)]
 pub struct Hud {
     pub file: String,
     pub slot: u32,
 }
 
-pub const DOOR_NAME: &str = "gim_lab_doorA_col_p00_000125";
+pub const LIFE: u16 = 500;
+pub const ALONE: [Crew; 4] = [Crew::Player, Crew::Nobody, Crew::Nobody, Crew::Nobody];
 // Every seat but the first wears another shade.
 pub const TINTS: [Option<[f32; 3]>; 4] =
     [None, Some([0.78, 0.92, 1.35]), Some([0.8, 1.12, 0.78]), Some([1.22, 1.08, 0.72])];
+/// So many bodies of enemies are ready in a room at most.
+pub const CAST: usize = 14;
 const PUNCH: u16 = 1;
 const GUARD: u16 = 2;
 const KICK: u16 = 4;
 const JUMP: u16 = 8;
 const LOCK: u16 = button::TAG | button::SHOULDERS[2];
-const CHANGE: u16 = button::SHOULDERS[1] | button::SHOULDERS[3] | button::TARGET;
-// Marks the bodies of the current contact until its length is known.
-const HELD: u8 = u8::MAX;
-const START_RUN: u32 = 36;
-const FLIGHT: u8 = 48;
+const CHANGE: u16 = button::SHOULDERS[1] | button::TARGET;
 const BOOM: f32 = 4.6;
 // One picture for several players needs more room.
 const WIDE_BOOM: f32 = 6.4;
+const SEEN: f32 = 9.;
+const BLANK: u16 = 20;
+// The columns of the inputs in the move table.
+const BY_PUNCH: usize = 0;
+const BY_KICK: usize = 1;
+const BY_BOTH: usize = 3;
+const RUN_PUNCH: usize = 4;
+const RUN_KICK: usize = 5;
+const AIR_PUNCH: usize = 6;
+const AIR_KICK: usize = 7;
+const FALLEN_PUNCH: usize = 8;
+const FORWARD_KICK: usize = 9;
+const GUARD_PUNCH: usize = 10;
+const GUARD_KICK: usize = 11;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum State {
@@ -61,172 +146,6 @@ pub enum State {
     Paused,
     Defeat,
     Clear,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Action {
-    Stand,
-    StartRun,
-    Run,
-    Walk,
-    Back,
-    Left,
-    Right,
-    Guard,
-    Block,
-    Jump,
-    Land,
-    Hurt,
-    BodyHit,
-    Down,
-    Rise,
-    Strike(Strike),
-}
-
-pub struct Body {
-    pub pos: Vec2,
-    pub facing: Vec2,
-    pub hp: u8,
-    action: Action,
-    pub frame: u32,
-    air: u8,
-    velocity: Vec2,
-    push: Vec2,
-    contacted: bool,
-    // Ticks this body holds still after a hit in a group.
-    halt: u8,
-}
-
-impl Body {
-    fn new(pos: Vec2, facing: Vec2, hp: u8) -> Self {
-        Self {
-            pos,
-            facing,
-            hp,
-            action: Action::Stand,
-            frame: 0,
-            air: 0,
-            velocity: Vec2::ZERO,
-            push: Vec2::ZERO,
-            contacted: false,
-            halt: 0,
-        }
-    }
-    fn set(&mut self, a: Action) {
-        if a != self.action {
-            self.frame = 0;
-            self.action = a;
-            self.contacted = false;
-        }
-    }
-    fn fallen(&self) -> bool {
-        matches!(self.action, Action::Down | Action::Rise)
-    }
-    fn free(&self) -> bool {
-        matches!(
-            self.action,
-            Action::Run
-                | Action::StartRun
-                | Action::Walk
-                | Action::Back
-                | Action::Left
-                | Action::Right
-                | Action::Stand
-                | Action::Guard
-                | Action::Jump
-        )
-    }
-    fn advance(&mut self, pass: [bool; 3]) {
-        self.frame = self.frame.wrapping_add(1);
-        if self.push.length_squared() > 0.000001 {
-            slide(self, self.push, pass);
-            self.push *= 0.89;
-        }
-        if self.air > 0 {
-            self.air -= 1;
-            if self.air == 0 {
-                self.set(Action::Land);
-                self.velocity = Vec2::ZERO;
-                return;
-            }
-        }
-        match self.action {
-            Action::StartRun if self.frame >= START_RUN => self.set(Action::Run),
-            Action::Strike(s) if self.frame >= s.data().end => {
-                self.set(if self.air > 0 { Action::Jump } else { Action::Stand })
-            }
-            Action::Down if self.hp > 0 && self.frame >= 50 => self.set(Action::Rise),
-            Action::Rise if self.frame >= 48 => self.set(Action::Stand),
-            Action::Block if self.frame >= 12 => self.set(Action::Guard),
-            Action::Land if self.frame >= 8 => self.set(Action::Stand),
-            Action::Hurt | Action::BodyHit if self.frame >= 22 => self.set(Action::Stand),
-            _ => {}
-        }
-    }
-    pub fn height(&self) -> f32 {
-        if self.air == 0 {
-            return 0.;
-        }
-        // Vertical displacement in naco_jump11, through first floor contact.
-        // Air strikes use their own torso pose but follow the same flight.
-        let f = f32::from(FLIGHT - self.air);
-        let t = ((f - 8.) / 40.).clamp(0., 1.);
-        4. * 2.62 * t * (1. - t)
-    }
-    pub fn motion(&self, hero: bool) -> (&'static str, u32, bool) {
-        use Action::*;
-        let clip = match self.action {
-            Stand if hero => "amjz_kamae",
-            Stand => "nken_kamae02",
-            StartRun => "naco_run00",
-            Run => "naco_run01",
-            Walk => "naco_walk02",
-            Back => "naco_walkb",
-            Left => "naco_wkleft_4",
-            Right => "naco_wkright_4",
-            Hurt => "Tco_y_kao100",
-            BodyHit => "Tco_y_hara",
-            Down if self.frame < 50 => "dwfkao00",
-            Rise => "naco_Uaohs",
-            Down => "noco_ao",
-            Guard => "naco_gurd",
-            Block => "naco_gurd2hm",
-            Jump => return ("naco_jump11", u32::from(FLIGHT - self.air), false),
-            Land => "naco_chaku",
-            Strike(s) => s.data().clip,
-        };
-        (clip, self.frame, matches!(self.action, Stand | Run | Guard | Walk | Back | Left | Right))
-    }
-    fn hit(&mut self, s: Strike, dir: Vec2) {
-        self.hp = self.hp.saturating_sub(s.data().damage);
-        self.air = 0;
-        self.velocity = Vec2::ZERO;
-        let knockdown = self.hp == 0 || matches!(s, Strike::P4 | Strike::K4 | Strike::Mid | Strike::Slide);
-        self.set(if knockdown {
-            Action::Down
-        } else if s.kick() {
-            Action::BodyHit
-        } else {
-            Action::Hurt
-        });
-        self.push = dir
-            * if knockdown {
-                0.33
-            } else if s.kick() {
-                0.058
-            } else {
-                0.031
-            };
-        self.frame = 0;
-    }
-    fn move_attack(&mut self, s: Strike, pass: [bool; 3]) -> bool {
-        let m = s.data();
-        slide(self, self.facing * m.travel(self.frame), pass);
-        if self.frame + 3 == m.contact {
-            audio::play(35, if s.kick() { 31 } else { 30 }, 0.23, None);
-        }
-        !self.contacted && (m.contact.saturating_sub(1)..=m.contact + 3).contains(&self.frame)
-    }
 }
 
 /// One Jin with his own camera and lock-on. Alone, or one of a group.
@@ -239,28 +158,30 @@ pub struct Hero {
     shoulder: f32,
     camera_rise: f32,
     previous: u16,
-    pending: Option<(bool, u8)>,
+    // Which buttons wait for their turn, and for how long.
+    pending: Option<(u16, u8)>,
+    /// The foe he looks at, by his place in the layout.
     pub locked: Option<usize>,
     pub hits: u8,
     combo_time: u8,
-    // The guards around him take turns.
-    next_guard: usize,
-    wait: u8,
     // How far a partner has helped him up, and how long he is out of sight.
     help: u8,
     astray: u8,
+    pub devil: Devil,
+}
+
+fn right(v: Vec2) -> Vec2 {
+    v.perp()
 }
 
 impl Hero {
     fn new(seat: usize, crew: Crew) -> Self {
-        // Player entry. The others start behind and beside him.
-        let start = [(120., 16.), (122., 14.), (122., 17.), (124., 15.5)][seat];
         Self {
-            jin: Body::new(start.into(), -Vec2::X, LIFE),
+            jin: Body::new(Vec3::ZERO, Vec2::Y, LIFE, false),
             seat,
             crew,
-            camera: -Vec2::X,
-            heading: -Vec2::X,
+            camera: Vec2::Y,
+            heading: Vec2::Y,
             shoulder: 0.,
             camera_rise: 0.,
             previous: 0,
@@ -268,238 +189,190 @@ impl Hero {
             locked: None,
             hits: 0,
             combo_time: 0,
-            next_guard: 0,
-            wait: 0,
             help: 0,
             astray: 0,
+            devil: Devil::default(),
         }
-    }
-
-    fn eye(&self, room: &Room, boom: f32) -> Vec2 {
-        // Stop before the first wall, even when the far end of the
-        // camera ray would fall inside another walkable strip.
-        let mut distance = 0.;
-        let mut direction = self.camera;
-        // Against the side of the passage let the boom slide inwards
-        // rather than snapping up to an overhead camera at lock-on.
-        let p = self.jin.pos;
-        if p.x < 108. && p.y >= 40. && self.camera.x.abs() > 0.4 {
-            let desired_z = (p.y - self.camera.y * boom + self.shoulder).clamp(40.55, 43.45);
-            let z = (p.y - desired_z) / boom;
-            direction = Vec2::new((1. - z * z).sqrt().copysign(self.camera.x), z);
-        }
-        for _ in 0..(boom * 10.) as usize {
-            if !allowed(self.jin.pos - direction * (distance + 0.1), room.pass, 0.17) {
-                let mut step = 0.05;
-                for _ in 0..5 {
-                    if allowed(self.jin.pos - direction * (distance + step), room.pass, 0.17) {
-                        distance += step;
-                    }
-                    step *= 0.5;
-                }
-                break;
-            }
-            distance += 0.1;
-        }
-        self.jin.pos - direction * distance
     }
 
     // The target overlay uses the very same lens as the 3D pass.
-    fn lens(&self, room: &Room, boom: f32) -> ([f32; 3], [f32; 3], f32) {
-        let eye = self.eye(room, boom);
-        let d = eye.distance(self.jin.pos);
-        let t = (1. - d / boom).clamp(0., 1.);
-        let close = t * t * (3. - 2. * t);
-        let rise = self.camera_rise;
+    fn lens(&self, place: Option<&Place>, boom: f32) -> ([f32; 3], [f32; 3], f32) {
+        let feet = self.jin.pos.with_y(self.jin.pos.y - self.camera_rise);
+        let ahead = Vec3::new(self.camera.x, 0., self.camera.y);
+        let side = right(self.camera) * self.shoulder;
         // Look over the partners who follow the leader.
-        let above = if boom > BOOM { 1.25 * (1. - close) } else { 0. };
-        let aim = self.jin.pos + self.camera * (1.25 - 1.04 * close);
-        let from = [eye.x, FLOOR + 2.16 + 2.95 * close + rise + above, eye.y];
-        let to = [aim.x, FLOOR + 1.48 - 0.66 * close + rise, aim.y];
-        (from, to, 2. * (0.75 * 31_f32.to_radians().tan()).atan())
+        let above = if boom > BOOM { 1.25 } else { 0. };
+        let head = feet + Vec3::Y * 1.55;
+        let want = feet - ahead * boom + Vec3::new(side.x, 2.16 + above, side.y);
+        let open = |from: Vec3, to: Vec3| place.map_or(1., |p| p.sight(from, to));
+        let k = (open(head, want) - 0.18 / boom).clamp(0.08, 1.);
+        let mut eye = head + (want - head) * k;
+        // Close to a wall look down over his shoulder.
+        let t = 1. - k;
+        let close = t * t * (3. - 2. * t);
+        let up = eye + Vec3::Y * 1.7 * close;
+        eye += (up - eye) * (open(eye, up) - 0.12).clamp(0., 1.);
+        let aim = feet + ahead * (1.25 - 1.04 * close) + Vec3::Y * (1.48 - 0.5 * close);
+        (eye.into(), aim.into(), 2. * (0.75 * 31_f32.to_radians().tan()).atan())
     }
 
-    fn direction(&mut self, room: &Room, pad: u16, shared: Option<Vec2>) -> Vec2 {
+    fn direction(&mut self, foes: &[Enemy], pad: u16, shared: Option<Vec2>) -> Vec2 {
         let axes = button::UP | button::DOWN | button::LEFT | button::RIGHT;
         let held = |k| f32::from(u8::from(pad & k != 0));
         let forward = held(button::UP) - held(button::DOWN);
         let side = held(button::RIGHT) - held(button::LEFT);
         // Keep the direction of a held stick in world space as the
         // camera swings round. A fresh deflection uses the new camera.
-        if let (Some(i), None) = (self.locked, shared) {
-            self.heading = (room.soldiers[i].pos - self.jin.pos).normalize_or(self.camera);
+        if let (Some(e), None) = (self.target(foes), shared) {
+            self.heading = (e.body.flat() - self.jin.flat()).normalize_or(self.camera);
         } else if (pad ^ self.previous) & (axes | LOCK) != 0 {
             self.heading = shared.unwrap_or(self.camera);
         }
-        (self.heading * forward + self.heading.perp() * side).normalize_or_zero()
+        (self.heading * forward + right(self.heading) * side).normalize_or_zero()
     }
 
-    fn target(&mut self, room: &Room, pad: u16, press: u16) {
-        if pad & LOCK == 0 || self.jin.hp == 0 || !room.pass[DOOR] || self.jin.pos.y < 39. {
+    pub fn target<'a>(&self, foes: &'a [Enemy]) -> Option<&'a Enemy> {
+        foes.iter().find(|e| Some(e.index) == self.locked)
+    }
+
+    fn lock(&mut self, foes: &[Enemy], pad: u16, press: u16) {
+        if pad & LOCK == 0 || self.jin.hp == 0 {
             self.locked = None;
             return;
         }
-        let visible = |i: usize| {
-            let e = &room.soldiers[i];
-            e.hp > 0 && !e.fallen() && e.pos.distance(self.jin.pos) < 9.
+        let gap = |e: &Enemy| e.body.pos.distance(self.jin.pos);
+        let mut seen: Vec<_> = foes.iter().filter(|e| e.body.hp > 0 && !e.body.fallen() && gap(e) < SEEN).collect();
+        seen.sort_by(|a, b| gap(a).total_cmp(&gap(b)).then(a.index.cmp(&b.index)));
+        let current = seen.iter().position(|e| Some(e.index) == self.locked);
+        let next = match current {
+            Some(_) if press & CHANGE != 0 => {
+                // The next one by number, so that the button visits all.
+                let own = self.locked.unwrap_or(0);
+                let after = seen.iter().filter(|e| e.index > own).min_by_key(|e| e.index);
+                after.or_else(|| seen.iter().min_by_key(|e| e.index)).copied()
+            }
+            Some(i) => Some(seen[i]),
+            None => seen.first().copied(),
         };
-        let current = self.locked.filter(|&i| visible(i));
-        let count = room.soldiers.len();
-        let next = current.and_then(|i| (1..count).map(|k| (i + k) % count).find(|&k| visible(k)));
-        if press & CHANGE != 0 && next.is_some() {
-            self.locked = next;
-        } else {
-            self.locked = current.or_else(|| {
-                (0..count).filter(|&i| visible(i)).min_by(|&i, &j| {
-                    let gap = |k: usize| room.soldiers[k].pos.distance_squared(self.jin.pos);
-                    gap(i).total_cmp(&gap(j))
-                })
-            });
-        }
+        self.locked = next.map(|e| e.index);
     }
 
-    fn steer(&mut self, room: &Room, dir: Vec2) {
-        self.camera_rise += (self.jin.height() * 0.61 - self.camera_rise) * 0.14;
+    fn steer(&mut self, foes: &[Enemy], dir: Vec2) {
+        // The picture follows a jump only partly, and a fall at once.
+        let lift = if self.jin.ground { 0. } else { self.jin.authored() * 0.39 };
+        self.camera_rise += (lift - self.camera_rise) * 0.14;
+        let target = self.target(foes).map(|e| e.body.flat() - self.jin.flat());
         // Keep the target visible past Jin's shoulder. Keep the chosen
         // side until release, even when a sidestep crosses the centre.
-        let offset = if self.locked.is_some() {
-            if self.shoulder.abs() < 0.08 {
-                1.62_f32.copysign(42. - self.jin.pos.y)
-            } else {
-                1.62_f32.copysign(self.shoulder)
-            }
-        } else {
-            0.
+        let offset = match target {
+            Some(_) if self.shoulder.abs() < 0.08 => 1.62,
+            Some(_) => 1.62_f32.copysign(self.shoulder),
+            None => 0.,
         };
         self.shoulder += (offset - self.shoulder) * 0.13;
-        let want = if let Some(i) = self.locked {
-            let d = (room.soldiers[i].pos - self.jin.pos).normalize_or(self.camera);
-            // In close quarters let the fighters cross in the frame.
-            // Only reverse the chase camera after a clear side change.
-            if d.x.abs() < 0.55 && self.camera.x.abs() > 0.5 {
-                Vec2::new(0.85_f32.copysign(self.camera.x), d.y * 0.5).normalize()
-            } else {
-                d
-            }
-        } else if dir != Vec2::ZERO && dir.dot(self.camera) > -0.65 {
-            dir
-        } else {
-            return;
+        let want = match target {
+            Some(d) => d.normalize_or(self.camera),
+            None if dir != Vec2::ZERO && dir.dot(self.camera) > -0.65 => dir,
+            None => return,
         };
-        let rate = if self.locked.is_some() { 0.085 } else { 0.045 };
+        let rate = if target.is_some() { 0.085 } else { 0.045 };
         self.camera = turn(self.camera, want, rate);
     }
 
-    fn strike(&mut self, room: &Room, s: Strike) {
+    // Which blow the buttons mean here.
+    fn choose(&self, who: &Brawler, foes: &[Enemy], keys: u16, pad: u16, dir: Vec2) -> Option<u8> {
+        if let Some(beam) = self.beam_for(keys, pad) {
+            return Some(beam);
+        }
+        let kick = keys & KICK != 0;
+        let both = keys & (PUNCH | KICK) == PUNCH | KICK;
+        let ahead = |e: &&Enemy| {
+            let d = e.body.flat() - self.jin.flat();
+            e.body.hp > 0 && e.body.fallen() && d.length() < 1.5 && d.normalize_or_zero().dot(self.jin.facing) > 0.4
+        };
+        let toward = self.locked.is_some() && dir.dot(self.jin.facing) > 0.7;
+        let column = match () {
+            () if !self.jin.ground => {
+                if kick {
+                    AIR_KICK
+                } else {
+                    AIR_PUNCH
+                }
+            }
+            () if both => BY_BOTH,
+            () if matches!(self.jin.action, Action::Run) && dir != Vec2::ZERO => {
+                if kick {
+                    RUN_KICK
+                } else {
+                    RUN_PUNCH
+                }
+            }
+            () if pad & GUARD != 0 => {
+                if kick {
+                    GUARD_KICK
+                } else {
+                    GUARD_PUNCH
+                }
+            }
+            () if !kick && foes.iter().any(|e| ahead(&e)) => FALLEN_PUNCH,
+            () if kick && toward => FORWARD_KICK,
+            () => {
+                if kick {
+                    BY_KICK
+                } else {
+                    BY_PUNCH
+                }
+            }
+        };
+        let blow = |column: usize| who.starts.get(column).copied().filter(|b| *b > 0);
+        let beam = |b: &u8| who.blows.get(usize::from(*b)).is_some_and(|m| !m.beam.is_empty());
+        // Some of the devil's columns are beams. Without the gauge he strikes.
+        blow(column).filter(|b| !beam(b) || self.devil.beams()).or_else(|| blow(if kick { BY_KICK } else { BY_PUNCH }))
+    }
+
+    fn strike(&mut self, foes: &[Enemy], blow: u8) {
         let jin = &mut self.jin;
-        if let Some(d) = room
-            .soldiers
+        let near = foes
             .iter()
-            .enumerate()
-            .filter(|(i, e)| e.hp > 0 && !e.fallen() && self.locked.is_none_or(|k| *i == k))
-            .map(|(_, e)| e.pos - jin.pos)
+            .filter(|e| e.body.hp > 0 && self.locked.is_none_or(|k| e.index == k))
+            .filter(|e| (e.body.pos.y - jin.pos.y).abs() < 2.)
+            .map(|e| e.body.flat() - jin.flat())
             .filter(|d| d.length() < 2.6 && d.normalize_or_zero().dot(jin.facing) > 0.52)
-            .min_by(|a, b| a.length_squared().total_cmp(&b.length_squared()))
-        {
+            .min_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+        if let Some(d) = near {
             jin.facing = d.normalize_or(jin.facing);
         }
-        jin.set(Action::Strike(s));
+        jin.set(Action::Strike(blow));
+        // The same blow can come twice in a string.
+        (jin.frame, jin.contacted) = (0, false);
         self.pending = None;
     }
 
-    fn attack(&mut self, room: &mut Room, s: Strike) {
-        if !self.jin.move_attack(s, room.pass) {
-            return;
-        }
-        let jin = &self.jin;
-        let reach = if s.kick() { 1.58 } else { 1.35 };
-        let height = jin.height()
-            + match s {
-                Strike::Slide => 0.48,
-                Strike::AirK => 0.62,
-                _ if s.kick() => 1.12,
-                _ => 1.36,
-            };
-        let tip = jin.pos + jin.facing * (reach - 0.42);
-        // Check the limb against each panel's nearest point, including
-        // glancing contact near an edge, not just the centre of a crate.
-        for (i, (_, center)) in OBJECTS.iter().enumerate() {
-            if room.pass[i] || i == DOOR && room.lift.is_some() || i != DOOR && height > 2.1 {
-                continue;
-            }
-            let extent = if i == DOOR { Vec2::new(2., 0.2) } else { Vec2::splat(1.2) };
-            let point = tip.clamp(*center - extent, *center + extent);
-            let d = point - jin.pos;
-            if point.distance(tip) < 0.48 && d.dot(jin.facing) > 0. {
-                if i == DOOR {
-                    room.lift = Some(0);
-                } else {
-                    room.pass[i] = true;
-                    room.score += 100;
-                }
-                self.jin.contacted = true;
-                self.jin.halt = room.contact(point, height, false, s.kick());
-                return;
-            }
-        }
-        if height > 1.95 {
-            return;
-        }
-        let mut hit = None;
-        for (i, e) in room.soldiers.iter_mut().enumerate() {
-            let d = e.pos - jin.pos;
-            let along = d.dot(jin.facing);
-            let across = d.dot(jin.facing.perp()).abs();
-            if e.hp == 0 || e.fallen() || along < 0.25 || along > reach || across > if s.kick() { 0.76 } else { 0.54 } {
-                continue;
-            }
-            e.hit(s, jin.facing);
-            e.halt = HELD;
-            if e.hp == 0 {
-                room.score += 500;
-            }
-            if e.fallen() && self.locked == Some(i) {
-                self.locked = None;
-            }
-            self.hits = self.hits.saturating_add(1);
-            self.combo_time = 66;
-            hit = Some(e.pos - jin.facing * 0.3);
-        }
-        if let Some(p) = hit {
-            self.jin.contacted = true;
-            self.jin.halt = room.contact(p, height, false, s.kick());
-            for e in room.soldiers.iter_mut().filter(|e| e.halt == HELD) {
-                e.halt = self.jin.halt;
-            }
-        }
-    }
-    fn control(&mut self, room: &mut Room, pad: u16, press: u16, dir: Vec2) {
+    fn control(&mut self, who: &Brawler, place: &mut Place, foes: &[Enemy], pad: u16, press: u16, dir: Vec2) {
         use Action::*;
-        let can_turn = self.jin.free() || matches!(self.jin.action, Strike(s) if self.jin.frame+3<s.data().contact);
-        if can_turn {
-            if let Some(i) = self.locked {
-                let d = room.soldiers[i].pos - self.jin.pos;
+        let early = |b: &Body| b.blow(who).is_some_and(|m| b.frame + 3 < u32::from(m.first));
+        if self.jin.free() || early(&self.jin) {
+            if let Some(e) = self.target(foes) {
+                let d = e.body.flat() - self.jin.flat();
                 self.jin.facing = turn(self.jin.facing, d.normalize_or(self.jin.facing), 0.33);
             } else if dir != Vec2::ZERO && self.jin.free() {
                 self.jin.facing = turn(self.jin.facing, dir, 0.35);
             }
         }
         if self.jin.free() {
-            if press & JUMP != 0 && self.jin.air == 0 {
-                self.jin.air = FLIGHT;
-                self.jin.velocity = dir * 0.087;
+            if press & JUMP != 0 && self.jin.ground && self.jin.action != Jump {
                 self.jin.set(Jump);
+            } else if press & JUMP != 0 && !self.jin.ground {
+                self.jin.leap(dir);
             }
-            if let Some((kick, _)) = self.pending {
-                let attack = match (kick, self.jin.air > 0) {
-                    (true, true) => moves::Strike::AirK,
-                    (false, true) => moves::Strike::AirP,
-                    (true, false) if self.jin.action == Run && dir != Vec2::ZERO => moves::Strike::Slide,
-                    (true, false) => moves::Strike::K,
-                    _ => moves::Strike::P,
-                };
-                self.strike(room, attack);
-            } else if self.jin.air == 0 {
+            // A second button within three ticks makes it both.
+            let keys = self.pending.filter(|(k, n)| *n < 22 || *k == PUNCH | KICK).map(|(k, _)| k);
+            if let Some(blow) = keys.and_then(|k| self.choose(who, foes, k, pad, dir)) {
+                self.strike(foes, blow);
+                if self.jin.blow(who).is_some_and(|b| !b.beam.is_empty()) {
+                    self.pay();
+                }
+            } else if self.jin.ground && self.jin.action != Jump {
                 let action = if pad & GUARD != 0 {
                     Guard
                 } else if dir == Vec2::ZERO {
@@ -508,7 +381,7 @@ impl Hero {
                     match dir.dot(self.jin.facing) {
                         d if d > 0.6 => Walk,
                         d if d < -0.6 => Back,
-                        _ if dir.dot(self.jin.facing.perp()) > 0. => Right,
+                        _ if dir.dot(right(self.jin.facing)) > 0. => Right,
                         _ => Left,
                     }
                 } else if self.jin.action == Run {
@@ -518,122 +391,111 @@ impl Hero {
                 };
                 self.jin.set(action);
             }
-        } else if let Strike(s) = self.jin.action
-            && let Some((k, _)) = self.pending
-            && self.jin.frame >= s.data().cancel
-            && let Some(next) = s.follow(k)
+        } else if let (Some(m), Some((keys, _))) = (self.jin.blow(who), self.pending)
+            && self.jin.frame >= m.follows()
         {
-            self.strike(room, next);
-        }
-        if self.jin.air > 0 {
-            self.jin.velocity = self.jin.velocity.lerp(dir * 0.09, 0.052);
-            let v = self.jin.velocity;
-            slide(&mut self.jin, v, room.pass);
-        } else {
-            let speed = match self.jin.action {
-                StartRun => 0.026 + 0.093 * (self.jin.frame as f32 / START_RUN as f32),
-                Run => 3.8 / 32.,
-                Walk => 1.8 / 34.,
-                Back => 1.57 / 40.,
-                Left | Right => 1.715 / 30.,
-                _ => 0.,
-            };
-            let mut v = dir * speed;
-            // Guide a straight approach through the tapered entrance.
-            // A lateral input always overrides this small correction.
-            if (23.0..38.).contains(&self.jin.pos.y) && dir.y > 0.98 {
-                let edge = (112. - self.jin.pos.x).clamp(-3., 3.);
-                v.x += (edge - edge.clamp(-0.28, 0.28)).clamp(-speed * 0.4, speed * 0.4);
+            let next = m.next.get(if keys & KICK != 0 { BY_KICK } else { BY_PUNCH }).copied().unwrap_or(0);
+            if next > 0 {
+                self.strike(foes, next);
             }
-            slide(&mut self.jin, v, room.pass);
         }
-        if let Strike(s) = self.jin.action {
-            self.attack(room, s);
+        if self.jin.action == Hang {
+            let ahead = dir.dot(self.jin.facing);
+            if press & JUMP != 0 || ahead > 0.5 {
+                self.jin.climb(true);
+            } else if ahead < -0.5 || press & GUARD != 0 {
+                self.jin.climb(false);
+            }
+        }
+        if matches!(self.jin.action, Hang | Climb) {
+            return;
+        }
+        if self.jin.ground && self.jin.action == Jump {
+            self.jin.glide(dir);
+        }
+        if !self.jin.ground {
+            self.jin.glide(dir);
+            let v = self.jin.velocity;
+            self.jin.travel(v, place);
+            self.jin.grasp(place);
+            return;
+        }
+        if matches!(self.jin.action, StartRun | Run | Walk | Back | Left | Right) {
+            let (name, frame, looped) = self.jin.motion(who);
+            let step = who.clips.get(name).map_or(Vec2::ZERO, |c| pace(c, frame, looped));
+            let touched = self.jin.travel(dir * step.length(), place);
+            if let Some(i) = touched {
+                place.shove(i, dir * step.length());
+            }
         }
     }
 }
 
-/// What everybody shares: the guards, the door and the crates.
-pub struct Room {
-    pub soldiers: Vec<Body>,
+/// Everything read from the disc once for the whole campaign.
+#[derive(Default)]
+pub struct Data {
+    pub fighters: Vec<Brawler>,
+    /// The rooms of every stage, by their names on the disc.
+    pub stages: Vec<Vec<String>>,
+}
+impl Data {
+    #[cfg(test)]
+    pub fn hero(&self) -> &Brawler {
+        &self.fighters[0]
+    }
+    /// Jin's other form. Nothing in paks that lack it.
+    pub fn devil(&self) -> Option<usize> {
+        self.fighters.iter().position(|f| f.code == "devil")
+    }
+    /// Who a hero is now, by his place in the list.
+    pub fn form(&self, hero: &Hero) -> usize {
+        self.devil().filter(|_| hero.devil.on).unwrap_or(0)
+    }
+}
+
+/// What a group takes from room to room, and what a save keeps.
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+pub struct Progress {
+    pub stage: usize,
+    pub room: String,
+    pub chamber: Option<String>,
+    pub at: Option<([f32; 3], [f32; 2])>,
+    pub globals: Globals,
+    pub gone: BTreeMap<String, BTreeSet<String>>,
+    pub gold: u32,
     pub score: u32,
-    // The first two flags are the crates. The last is clearance under the door.
-    pass: [bool; 3],
-    lift: Option<u8>,
-    pub impact: Option<Impact>,
-    freeze: u8,
-    engaged: bool,
-    group: bool,
-}
-
-impl Room {
-    fn new(players: usize) -> Self {
-        // The first active pair (EVB records 360 and 361). Each further
-        // player brings one more guard.
-        let guard = |i: usize| {
-            let (row, side) = ((i / 2) as f32, (i % 2) as f32);
-            Body::new(Vec2::new(91. - 2. * row, 41. + 2. * side), Vec2::X, GUARD_LIFE)
-        };
-        Self {
-            soldiers: (0..players + 1).map(guard).collect(),
-            score: 0,
-            pass: [false; 3],
-            lift: None,
-            impact: None,
-            freeze: 0,
-            engaged: false,
-            group: players > 1,
-        }
-    }
-    pub fn hidden(&self, name: &str) -> bool {
-        OBJECTS[..DOOR].iter().enumerate().any(|(i, (n, _))| self.pass[i] && *n == name)
-    }
-    pub fn door_height(&self) -> f32 {
-        // The panel starts moving on contact, clears Jin partway through
-        // its stroke and comes to rest in the lintel.
-        let t = f32::from(self.lift.unwrap_or(0)) / 36.;
-        4.6 * t * t * (3. - 2. * t)
-    }
-    fn remaining(&self) -> usize {
-        self.soldiers.iter().filter(|e| e.hp > 0).count()
-    }
-
-    // The ticks that both sides hold still.
-    fn contact(&mut self, point: Vec2, height: f32, blocked: bool, kick: bool) -> u8 {
-        self.impact = Some(Impact { point, height: FLOOR + height, blocked, by: None, age: 0, drift: Vec2::ZERO });
-        let still = if blocked {
-            2
-        } else if kick {
-            5
-        } else {
-            3
-        };
-        audio::play(
-            35,
-            if blocked {
-                2
-            } else if kick {
-                16
-            } else {
-                7
-            },
-            0.4,
-            None,
-        );
-        // A group plays on while two of them collide.
-        if self.group {
-            return still;
-        }
-        self.freeze = still;
-        0
-    }
+    pub life: Vec<u16>,
+    /// The devil's gauges, and who is the devil now.
+    pub gauges: Vec<(u16, bool)>,
 }
 
 pub struct Run {
     pub heroes: Vec<Hero>,
-    pub room: Room,
+    pub foes: Vec<Enemy>,
+    pub shots: Vec<Shot>,
+    pub place: Option<Place>,
     pub state: State,
     pub ticks: u32,
+    pub gold: u32,
+    pub score: u32,
+    pub stage: usize,
+    pub impact: Option<Impact>,
+    /// The song that the room asked for.
+    pub song: Option<String>,
+    /// Counts down after the group came to another place.
+    pub blank: u16,
+    /// Shows that a save was made.
+    pub saved: u16,
+    /// Where there is ground, for the map: square, height and length to the east.
+    pub map: Vec<[i16; 4]>,
+    /// Which fighter every body of the room is.
+    pub cast: Vec<usize>,
+    pub data: Rc<Data>,
+    globals: Globals,
+    gone: BTreeMap<String, BTreeSet<String>>,
+    start: Progress,
+    freeze: u8,
+    dice: u32,
     // Several players on one device look through the camera of the leader.
     shared: bool,
     lead: usize,
@@ -645,52 +507,207 @@ pub struct Run {
 
 impl Default for Run {
     fn default() -> Self {
-        Self::group([Crew::Player, Crew::Nobody, Crew::Nobody, Crew::Nobody])
+        Self::group(ALONE, Rc::default())
     }
 }
 
+/// Reads the layout of a room.
+fn layout(id: &str) -> Option<Area> {
+    postcard::from_bytes(&sdk::file(&format!("assets/t5/within/{id}.room"))?).ok()
+}
+
 impl Run {
-    fn play(&mut self, pads: [u16; 4]) {
+    /// The fighters of the disc. Nothing for paks without the campaign.
+    pub fn read(assets: &Assets) -> Option<Rc<Data>> {
+        let all: Within = postcard::from_bytes(&sdk::file(&format!("assets/{}", assets.moves))?).ok()?;
+        let stages = assets.stages.iter().map(|s| s.rooms.iter().map(|r| r.id().to_string()).collect()).collect();
+        (!all.fighters.is_empty()).then(|| Rc::new(Data { fighters: all.fighters, stages }))
+    }
+
+    /// Begin a stage, or go on from a save. False: the pak has no such room.
+    pub fn begin(&mut self, from: Progress) -> bool {
+        self.stage = from.stage;
+        self.globals = from.globals.clone();
+        self.gone = from.gone.clone();
+        (self.gold, self.score) = (from.gold, from.score);
+        for (i, h) in self.heroes.iter_mut().enumerate() {
+            h.jin.hp = from.life.get(i).copied().filter(|l| *l > 0).unwrap_or(LIFE);
+            let (gauge, on) = from.gauges.get(i).copied().unwrap_or_default();
+            h.devil = Devil::new(on, f32::from(gauge));
+        }
+        let room = if from.room.is_empty() {
+            self.data.stages.get(self.stage).and_then(|s| s.first()).cloned().unwrap_or_default()
+        } else {
+            from.room.clone()
+        };
+        let way = Way {
+            room: Some(room.clone()),
+            chamber: from.chamber.clone(),
+            pos: from.at.map(|(p, _)| p.into()),
+            facing: from.at.map_or(Vec2::Y, |(_, f)| f.into()),
+        };
+        self.start = from;
+        let Some(area) = layout(&room) else { return false };
+        self.settle(&room, area, &way)
+    }
+    /// The model of the room.
+    pub fn room<'a>(&self, assets: &'a Assets) -> Option<&'a Room> {
+        let id = &self.place.as_ref()?.id;
+        assets.stages.iter().flat_map(|s| &s.rooms).find(|r| r.id() == id)
+    }
+    pub fn stage_start(stage: usize) -> Progress {
+        Progress { stage, ..Default::default() }
+    }
+
+    // Everybody arrives in a room.
+    fn settle(&mut self, room: &str, area: Area, way: &Way) -> bool {
+        let none = BTreeSet::new();
+        let gone = self.gone.get(room).unwrap_or(&none);
+        let chamber = Place::chamber_of(&area, way.chamber.as_deref()).or_else(|| way.chamber.clone());
+        let chamber = chamber.filter(|c| c.starts_with("chamber"));
+        let Some(place) = Place::new(room, area, chamber.as_deref(), self.heroes.len(), gone) else { return false };
+        self.map = place.plan();
+        self.cast = foes::cast(&place, &self.data.fighters, self.heroes.len());
+        self.foes.clear();
+        self.shots.clear();
+        let (pos, facing) = place.entry(Some(way));
+        self.place = Some(place);
+        self.gather_at(pos, facing);
+        true
+    }
+
+    // The group stands behind and beside the first.
+    fn gather_at(&mut self, pos: Vec3, facing: Vec2) {
+        let Some(place) = &self.place else { return };
+        let side = right(facing);
+        let spots = [Vec2::ZERO, side * 1.1, -side * 1.1, -facing * 1.2];
+        for (h, spot) in self.heroes.iter_mut().zip(spots) {
+            let mut jin = Body::new(pos, facing, h.jin.hp, false);
+            jin.travel(spot, place);
+            jin.ground = true;
+            if let Some((y, on)) = place.floor(jin.flat(), pos.y - 1.5, pos.y + 0.6) {
+                (jin.pos.y, jin.on) = (y, on);
+            } else {
+                jin.pos = pos;
+                jin.ground = false;
+            }
+            jin.safe = jin.pos;
+            jin.set(Action::Stand);
+            h.jin = jin;
+            (h.camera, h.heading, h.shoulder, h.camera_rise) = (facing, facing, 0., 0.);
+            (h.locked, h.pending, h.astray) = (None, None, 0);
+        }
+        self.blank = BLANK;
+        self.freeze = 0;
+    }
+
+    fn progress(&self, way: Option<&Way>) -> Progress {
+        let place = self.place.as_ref();
+        Progress {
+            stage: self.stage,
+            room: way.and_then(|w| w.room.clone()).or_else(|| place.map(|p| p.id.clone())).unwrap_or_default(),
+            chamber: way.and_then(|w| w.chamber.clone()).or_else(|| place.map(|p| p.chamber.clone())),
+            at: way.and_then(|w| Some((w.pos?.into(), w.facing.into()))),
+            globals: self.globals.clone(),
+            gone: self.gone.clone(),
+            gold: self.gold,
+            score: self.score,
+            life: self.heroes.iter().map(|h| h.jin.hp).collect(),
+            gauges: self.heroes.iter().map(|h| (h.devil.gauge as u16, h.devil.on)).collect(),
+        }
+    }
+    fn remember(&mut self) {
+        if let Some(p) = &self.place {
+            let gone = p.gone().map(str::to_string).collect();
+            self.gone.insert(p.id.clone(), gone);
+        }
+    }
+
+    // Through a door: to another part of the room or to another room.
+    fn walk_on(&mut self, way: Way) {
+        self.remember();
+        match way.room.clone() {
+            Some(room) => {
+                // The numbers below the keys belong to the script of a room.
+                self.globals.retain(|k, _| *k >= 100);
+                self.start = self.progress(Some(&way));
+                let Some(area) = layout(&room) else {
+                    self.state = State::Clear;
+                    return;
+                };
+                if !self.settle(&room, area, &way) {
+                    self.state = State::Clear;
+                }
+            }
+            None => {
+                if let Some(p) = &mut self.place {
+                    p.enter();
+                    let (pos, facing) = p.entry(Some(&way));
+                    self.gather_at(pos, facing);
+                }
+                self.start = self.progress(Some(&way));
+            }
+        }
+        // Whoever lay on the ground comes along on his feet.
+        for h in self.heroes.iter_mut().filter(|h| h.jin.hp == 0) {
+            h.jin.hp = LIFE / 4;
+        }
+    }
+
+    pub(super) fn play(&mut self, pads: [u16; 4]) {
+        if self.place.is_none() || self.data.fighters.is_empty() {
+            return;
+        }
         let lead = self.leading();
         if lead != self.lead {
             self.heroes[lead].camera = self.heroes[self.lead].camera;
             self.lead = lead;
         }
         let shared = self.shared.then(|| self.heroes[lead].camera);
+        let held = self.place.as_ref().is_some_and(|p| p.held);
         let mut steps = [(0, 0, Vec2::ZERO); 4];
         for (h, step) in steps.iter_mut().enumerate().take(self.heroes.len()) {
             let brain = (self.heroes[h].crew == Crew::Computer).then(|| self.think(h));
             let hero = &mut self.heroes[h];
-            let pad = brain.map_or(pads[hero.seat], |b| b.0);
+            let pad = if held { 0 } else { brain.map_or(pads[hero.seat], |b| b.0) };
             let press = pad & !hero.previous;
-            hero.target(&self.room, pad, press);
+            hero.lock(&self.foes, pad, press);
             let dir = match brain {
-                Some((_, dir)) => dir,
-                None => hero.direction(&self.room, pad, shared),
+                Some((_, dir)) if !held => dir,
+                Some(_) => Vec2::ZERO,
+                None => hero.direction(&self.foes, pad, shared),
             };
             hero.previous = pad;
-            if press & (PUNCH | KICK) != 0 {
-                hero.pending = Some((press & KICK != 0, 24));
+            let keys = press & (PUNCH | KICK);
+            if keys != 0 {
+                // Both at once, or the second right after the first.
+                let old = hero.pending.filter(|(_, n)| *n >= 21).map_or(0, |(k, _)| k);
+                hero.pending = Some((keys | old, 24));
             }
             *step = (pad, press, dir);
         }
-        let room = &mut self.room;
-        if let Some(hit) = &mut room.impact {
+        self.blank = self.blank.saturating_sub(1);
+        self.saved = self.saved.saturating_sub(1);
+        if let Some(hit) = &mut self.impact {
             hit.age += 1;
             if hit.age >= 16 {
-                room.impact = None;
+                self.impact = None;
             }
         }
-        if let Some(f) = &mut room.lift {
-            *f = (*f + 1).min(36);
-            room.pass[DOOR] = room.door_height() > 2.05;
-        }
-        if room.freeze > 0 {
-            room.freeze -= 1;
+        if self.freeze > 0 {
+            self.freeze -= 1;
             return;
         }
         self.ticks = self.ticks.wrapping_add(1);
+        let near: Vec<_> = self.heroes.iter().filter(|h| h.jin.hp > 0).map(|h| h.jin.pos).collect();
+        let Some(mut place) = self.place.take() else { return };
+        place.tick(&mut self.globals, &near);
+        let data = self.data.clone();
+        let able = data.devil().is_some();
         for (hero, (pad, press, dir)) in self.heroes.iter_mut().zip(steps) {
+            let changed = hero.transform(able, pad, press);
+            let press = if changed { 0 } else { press };
+            let who = &data.fighters[data.form(hero)];
             hero.combo_time = hero.combo_time.saturating_sub(1);
             if hero.combo_time == 0 {
                 hero.hits = 0;
@@ -699,217 +716,210 @@ impl Run {
                 hero.jin.halt -= 1;
                 continue;
             }
-            hero.jin.advance(room.pass);
+            hero.jin.advance(who, &place);
             if hero.jin.hp > 0 {
-                hero.control(room, pad, press, dir);
+                hero.control(who, &mut place, &self.foes, pad, press, dir);
             }
             hero.pending = hero.pending.and_then(|(k, n)| n.checked_sub(1).map(|t| (k, t)));
-        }
-        self.guards();
-        if self.state == State::Defeat {
-            return;
-        }
-        for (hero, (.., dir)) in self.heroes.iter_mut().zip(steps) {
-            hero.steer(&self.room, dir);
-        }
-        self.partners();
-        if self.room.remaining() == 0 && self.heroes.iter().any(|h| h.jin.hp > 0 && h.jin.pos.x < END) {
-            self.state = State::Clear;
-        }
-    }
-
-    // The hero a guard goes for: the closest who stands on the walkway.
-    fn prey(&self, guard: &Body) -> Option<usize> {
-        let open = |b: &Body| b.hp > 0 && b.pos.y >= 39. && b.pos.x <= 110.;
-        (0..self.heroes.len()).filter(|&h| open(&self.heroes[h].jin)).min_by(|&a, &b| {
-            let rank = |h: usize| {
-                let jin = &self.heroes[h].jin;
-                (jin.fallen(), jin.pos.distance_squared(guard.pos))
-            };
-            let (a, b) = (rank(a), rank(b));
-            a.0.cmp(&b.0).then(a.1.total_cmp(&b.1))
-        })
-    }
-
-    fn guards(&mut self) {
-        let prey: Vec<_> = self.room.soldiers.iter().map(|e| self.prey(e)).collect();
-        let room = &mut self.room;
-        let count = room.soldiers.len();
-        for (h, hero) in self.heroes.iter_mut().enumerate() {
-            hero.wait = hero.wait.saturating_sub(1);
-            let jin = &hero.jin;
-            let ready = |&i: &usize| {
-                let e = &room.soldiers[i];
-                prey[i] == Some(h) && e.hp > 0 && e.free() && e.pos.distance(jin.pos) < 1.65
-            };
-            room.engaged |= jin.hp > 0 && room.soldiers.iter().any(|e| e.pos.distance(jin.pos) < 3.35);
-            if !ready(&hero.next_guard)
-                && let Some(i) = (1..count).map(|k| (hero.next_guard + k) % count).find(ready)
-            {
-                hero.next_guard = i;
-            }
-        }
-        for (i, prey) in prey.into_iter().enumerate() {
-            let e = &mut room.soldiers[i];
-            if e.halt > 0 {
-                e.halt -= 1;
-                continue;
-            }
-            e.advance(room.pass);
-            let Some(hero) = prey.map(|h| &mut self.heroes[h]) else { continue };
-            if e.hp == 0 {
-                continue;
-            }
-            let d = hero.jin.pos - e.pos;
-            let gap = d.length();
-            if e.free() {
-                e.facing = turn(e.facing, d.normalize_or(e.facing), 0.16);
-                // In PCSX2 the first pair meets the player at about x=94.7.
-                // The second guard hangs back while his partner attacks.
-                let hold = hero.jin.fallen()
-                    || (!room.engaged && e.pos.x >= 94.65 - 2. * (i / 2) as f32)
-                    || (hero.wait > 0 && hero.next_guard == i && gap < 2.2);
-                if hold {
-                    e.set(Action::Stand);
-                } else if gap > 1.45 {
-                    e.set(Action::Walk);
-                    slide(e, e.facing * (1.8 / 34.), room.pass);
-                } else if hero.wait == 0 && hero.next_guard == i && d.dot(e.facing) > 0.7 * gap {
-                    e.set(Action::Strike(if i % 2 == 0 { Strike::Jab } else { Strike::Mid }));
-                    hero.wait = 54;
-                    hero.next_guard = (i + 1) % count;
-                } else {
-                    e.set(Action::Stand);
-                }
-            }
-            if let Action::Strike(s) = e.action
-                && e.move_attack(s, room.pass)
-            {
-                let jin = &mut hero.jin;
-                let delta = jin.pos - e.pos;
-                let dir = e.facing;
-                let reach = if s.kick() { 1.53 } else { 1.24 };
-                if (0.1..reach).contains(&delta.dot(dir))
-                    && delta.dot(dir.perp()).abs() < 0.56
-                    && !jin.fallen()
-                    && jin.height() < 1.1
-                    && !matches!(jin.action, Action::Hurt | Action::BodyHit)
-                {
-                    e.contacted = true;
-                    let blocked = matches!(jin.action, Action::Guard | Action::Block) && jin.facing.dot(dir) < -0.25;
-                    if blocked {
-                        jin.set(Action::Block);
-                        jin.push = dir * 0.016;
-                    } else {
-                        jin.hit(s, dir);
-                        hero.pending = None;
-                        hero.hits = 0;
-                        if hero.crew == Crew::Player && self.own.is_none_or(|own| own == hero.seat) {
-                            sdk::rumble(if self.own.is_some() { 0 } else { hero.seat as u8 }, 0.25, 0.22);
-                        }
-                    }
-                    let point = hero.jin.pos - dir * 0.33;
-                    let still = room.contact(point, if s.kick() { 1.1 } else { 1.32 }, blocked, s.kick());
-                    hero.jin.halt = still;
-                    room.soldiers[i].halt = still;
+            // Out of the depth he returns to where he stood, a little hurt.
+            if place.below(hero.jin.pos) {
+                let life = hero.jin.hp.saturating_sub(LIFE / 10);
+                let safe = hero.jin.safe;
+                hero.jin = Body::new(safe, hero.jin.facing, if hero.jin.hp > 0 { life } else { 0 }, false);
+                if hero.jin.hp == 0 {
+                    hero.jin.set(Action::Down);
                 }
             }
         }
+        self.place = Some(place);
+        for h in 0..self.heroes.len() {
+            let who = &data.fighters[data.form(&self.heroes[h])];
+            self.hero_blow(h, who);
+            self.beam(h, who);
+        }
+        self.arrivals();
+        self.enemies();
+        self.traps();
+        self.told();
         if self.heroes.iter().all(|h| h.jin.hp == 0) {
             self.state = State::Defeat;
             return;
         }
-        let pass = room.pass;
-        for i in 1..count {
-            let (before, after) = room.soldiers.split_at_mut(i);
-            for e in before {
-                separate(e, &mut after[0], pass);
-            }
+        for (hero, (.., dir)) in self.heroes.iter_mut().zip(steps) {
+            hero.steer(&self.foes, dir);
         }
-        for h in 0..self.heroes.len() {
-            let (before, after) = self.heroes.split_at_mut(h);
-            for e in &mut room.soldiers {
-                separate(&mut after[0].jin, e, pass);
-            }
-            for other in before {
-                separate(&mut other.jin, &mut after[0].jin, pass);
-            }
+        self.partners();
+        if self.state == State::Play
+            && let Some(way) = self.place.as_mut().and_then(|p| p.way.take())
+        {
+            self.walk_on(way);
         }
     }
-}
 
-// Walkable strips from the upper floor in lab_A_001. Test the four corners
-// of the footprint, so overlapping strips don't catch a foot at a seam.
-pub const WALKWAY: [[f32; 4]; 6] = [
-    [104., 10., 22., 8.],
-    [108., 18., 18., 4.],
-    [108., 22., 8., 8.],
-    [110., 30., 4., 14.],
-    [82., 40., 28., 4.],
-    [82., 26., 4., 14.],
-];
-// Past the last guards, where the second bend begins.
-const END: f32 = 88.5;
-const BENDS: [f32; 2] = [108., 88.];
-// The pillars of the entrance, two metres wide.
-const PILLARS: [Vec2; 4] = [Vec2::new(117., 11.), Vec2::new(125., 11.), Vec2::new(117., 21.), Vec2::new(125., 21.)];
-fn floor(p: Vec2) -> bool {
-    // Both bends are quarter circles, not square corners. The pipe bends
-    // around (108,38) and (88,38) with 2 m and 6 m inner and outer radii.
-    if p.y >= 38.
-        && let Some(x) = BENDS.into_iter().find(|&x| if x > 100. { p.x >= x } else { p.x <= x })
-    {
-        return (4.0..=36.).contains(&p.distance_squared(Vec2::new(x, 38.)));
-    }
-    WALKWAY.iter().any(|&[x, z, w, d]| (x..=x + w).contains(&p.x) && (z..=z + d).contains(&p.y))
-}
-fn allowed(pos: Vec2, pass: [bool; 3], radius: f32) -> bool {
-    for x in [-radius, radius] {
-        for z in [-radius, radius] {
-            if !floor(pos + Vec2::new(x, z)) {
-                return false;
+    // What the room says: things taken, broken and opened, music and the end.
+    fn told(&mut self) {
+        for e in self.news() {
+            match e {
+                Event::Take(item, at) => {
+                    match item {
+                        Item::Gold(n) => self.gold += n,
+                        Item::Trophy(_) => self.score += 1000,
+                        Item::Life(n) => {
+                            let near = self.heroes.iter_mut().filter(|h| h.jin.hp > 0);
+                            let gap = |h: &Hero| h.jin.pos.distance_squared(at);
+                            if let Some(h) = near.min_by(|a, b| gap(a).total_cmp(&gap(b))) {
+                                h.jin.hp = (h.jin.hp + n).min(LIFE);
+                            }
+                        }
+                    }
+                    audio::accept();
+                }
+                Event::Break(at, _) => {
+                    self.score += 100;
+                    self.contact(at, false, true);
+                }
+                Event::Dent(at) => _ = self.contact(at, false, false),
+                Event::Key(_) => audio::accept(),
+                Event::Open(_) => audio::play(35, 31, 0.3, None),
+                Event::Music(song) => self.song = Some(song),
+                Event::Silence => self.song = None,
+                Event::Clear => self.state = State::Clear,
+                Event::Save => {
+                    self.saved = 150;
+                    for h in self.heroes.iter_mut().filter(|h| h.jin.hp > 0) {
+                        h.jin.hp = LIFE;
+                    }
+                    self.remember();
+                    let way = self.place.as_ref().map(|p| Way {
+                        room: Some(p.id.clone()),
+                        chamber: None,
+                        pos: None,
+                        facing: Vec2::Y,
+                    });
+                    self.start = self.progress(way.as_ref());
+                }
             }
         }
     }
-    if PILLARS.iter().any(|c| (pos - *c).abs().max_element() <= 1. + radius) {
-        return false;
-    }
-    OBJECTS.iter().enumerate().all(|(i, (_, center))| {
-        let d = (pos - *center).abs();
-        pass[i] || if i == DOOR { d.x > 2. + radius || d.y > 0.76 + radius } else { d.max_element() > 1.2 + radius }
-    })
-}
 
-fn slide(body: &mut Body, delta: Vec2, pass: [bool; 3]) {
-    for movement in [Vec2::X * delta.x, Vec2::Y * delta.y] {
-        if allowed(body.pos + movement, pass, 0.34) {
-            body.pos += movement;
+    // The limb of a hero meets a foe or an object.
+    fn hero_blow(&mut self, h: usize, who: &Brawler) {
+        let hero = &mut self.heroes[h];
+        if hero.jin.halt > 0 {
+            return;
+        }
+        let Some(blow) = hero.jin.blow(who) else { return };
+        let Some(place) = &mut self.place else { return };
+        if let Some(clip) = who.clips.get(&blow.clip)
+            && hero.jin.ground
+        {
+            hero.jin.follow(pace(clip, hero.jin.frame, false), place);
+        }
+        let jin = &hero.jin;
+        if jin.frame + 3 == u32::from(blow.first) {
+            audio::play(35, if blow.foot { 31 } else { 30 }, 0.23, None);
+        }
+        if !blow.beam.is_empty() {
+            return;
+        }
+        let first = u32::from(blow.first);
+        let live = first.saturating_sub(1)..=u32::from(blow.last).clamp(first + 2, first + 24);
+        if jin.contacted || blow.damage == 0 || !live.contains(&jin.frame) {
+            return;
+        }
+        let reach = if blow.foot { 1.58 } else { 1.35 };
+        let low = blow.kind & 0x800 != 0;
+        let height = match blow.foot {
+            _ if low => 0.45,
+            true => 1.12,
+            false => 1.36,
+        };
+        let (pos, dir) = (jin.pos, jin.facing);
+        let from = pos + Vec3::Y * height;
+        let tip = from + Vec3::new(dir.x, 0., dir.y) * reach;
+        let mut point = None;
+        let mut felled = vec![];
+        for (i, e) in self.foes.iter_mut().enumerate() {
+            let d = e.body.flat() - pos.xz();
+            let (along, across) = (d.dot(dir), d.perp_dot(dir).abs());
+            let lying = matches!(e.body.action, Action::Down) && e.body.ground;
+            if e.body.hp == 0
+                || e.body.action == Action::Rise
+                || lying && !low
+                || !(0.1..reach + 0.15).contains(&along)
+                || across > if blow.foot { 0.78 } else { 0.58 }
+                || !(-1.2..1.9).contains(&(e.body.pos.y - pos.y))
+            {
+                continue;
+            }
+            // A boss is not thrown about by every blow.
+            let strong = e.boss && e.striking();
+            if strong {
+                e.body.hp = e.body.hp.saturating_sub(blow.damage);
+            } else {
+                e.body.take(blow, 100, dir);
+            }
+            if e.body.hp == 0 {
+                if strong {
+                    e.body.take(blow, 0, dir);
+                }
+                felled.push(i);
+            }
+            if e.body.fallen() && hero.locked == Some(e.index) && !e.boss {
+                hero.locked = None;
+            }
+            hero.hits = hero.hits.saturating_add(1);
+            hero.devil.landed();
+            hero.combo_time = 66;
+            point = Some((e.body.pos + Vec3::new(-dir.x * 0.3, height, -dir.y * 0.3), i));
+        }
+        let down = !jin.ground || low;
+        if point.is_none() {
+            // A fist in the air can come down on a lid.
+            let tip = if jin.ground { tip } else { tip - Vec3::Y * 1.2 };
+            if place.strike(from, tip, down, blow.damage, &mut self.globals).is_some() {
+                hero.jin.contacted = true;
+            }
+            return;
+        }
+        hero.jin.contacted = true;
+        for i in felled {
+            self.beaten(i);
+        }
+        if let Some((at, _)) = point {
+            let still = self.contact(at, false, blow.foot);
+            self.heroes[h].jin.halt = still;
+            for e in self.foes.iter_mut().filter(|e| e.body.frame == 0 && e.body.halt == 0) {
+                e.body.halt = still;
+            }
         }
     }
-}
-
-fn separate(a: &mut Body, b: &mut Body, pass: [bool; 3]) {
-    if a.fallen() || b.fallen() || (a.height() - b.height()).abs() > 1.6 {
-        return;
-    }
-    let axis = (b.pos - a.pos).normalize_or(a.facing);
-    let gap = b.pos.distance(a.pos);
-    if gap < 0.93 {
-        let push = axis * (0.93 - gap);
-        let start = b.pos;
-        slide(b, push * 0.5, pass);
-        slide(a, (b.pos - start) - push, pass);
-        slide(b, axis * (0.93 - b.pos.distance(a.pos)).max(0.), pass);
-    }
-}
-
-fn turn(from: Vec2, to: Vec2, step: f32) -> Vec2 {
-    let angle = from.perp_dot(to).atan2(from.dot(to));
-    if angle.abs() <= step { to } else { Vec2::from_angle(step.copysign(angle)).rotate(from).normalize() }
 }
 
 impl Session {
+    pub(super) fn choose_entry(&mut self, assets: &Assets, delta: isize) {
+        let all = Entry::all(assets.stages.len());
+        let at = all.iter().position(|e| *e == self.entry).unwrap_or(0);
+        self.entry = all[crate::cycle(at, delta, all.len())];
+    }
+
+    /// Start what the menu shows. False: the pak lacks something.
+    pub(super) fn enter_within(&mut self, assets: &Assets, crew: [Crew; 4]) -> bool {
+        let Some(data) = Run::read(assets) else { return false };
+        let from = match self.entry {
+            Entry::Saved => Progress::load().filter(|p| p.stage < assets.stages.len()),
+            Entry::Stage(n) => Some(Run::stage_start(n)),
+            _ => None,
+        };
+        self.within = Run::group(crew, data);
+        self.within.begin(from.unwrap_or_else(|| Run::stage_start(0)))
+    }
+
     pub(super) fn within_tick(&mut self, input: &Input) {
+        // The models of the next room are still on their way.
+        if self.loading {
+            return;
+        }
         // A partner with a pad of their own may pause too.
         let run = &mut self.within;
         let pressed = |key| {
@@ -918,404 +928,53 @@ impl Session {
         };
         let (start, back) = (pressed(Key::Start), pressed(Key::Back));
         if back && run.state != State::Play {
-            self.go(if self.within.room.group { Page::Party } else { Page::Menu });
+            self.go(if self.within.heroes.len() > 1 { Page::Party } else { Page::Menu });
             return;
         }
         if input.blurred || back || start {
             run.state = match run.state {
                 State::Play => State::Paused,
                 State::Paused if start && !input.blurred => State::Play,
-                State::Defeat | State::Clear if start => {
+                State::Defeat if start => {
+                    let from = run.start.clone();
                     *run = run.again();
+                    run.begin(from);
+                    State::Play
+                }
+                State::Clear if start => {
+                    if run.stage + 1 >= run.data.stages.len() {
+                        self.go(Page::Menu);
+                        return;
+                    }
+                    *run = run.next_stage();
+                    run.start.store();
                     State::Play
                 }
                 s => s,
             };
             sdk::duck(run.state == State::Paused);
         } else if run.state == State::Play {
+            let saved = run.saved;
             run.play(input.pads);
+            if run.saved > saved {
+                run.start.store();
+            }
         }
+    }
+}
+
+const SAVE: &str = "within";
+impl Progress {
+    fn store(&self) {
+        if let Ok(bytes) = postcard::to_allocvec(self) {
+            sdk::save(SAVE, &bytes);
+        }
+    }
+    /// Where the player saved last.
+    pub fn load() -> Option<Self> {
+        postcard::from_bytes(&sdk::saved(SAVE)?).ok()
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    const UP: u16 = button::UP;
-
-    fn advance(run: &mut Run, pad: u16, frames: usize) {
-        for _ in 0..frames {
-            if run.state == State::Play {
-                run.play([pad, 0, 0, 0]);
-            }
-        }
-    }
-
-    #[test]
-    fn door_opens_on_impact_and_the_corridor_leads_to_clear() {
-        let mut run = Run::default();
-        advance(&mut run, UP, 60);
-        assert_eq!(run.heroes[0].jin.pos.y, 16.);
-        assert_eq!(run.heroes[0].camera, -Vec2::X);
-        advance(&mut run, button::LEFT, 60);
-        assert_eq!(run.heroes[0].camera, Vec2::Y);
-        advance(&mut run, UP, 80);
-        assert!((29.2..29.5).contains(&run.heroes[0].jin.pos.y), "{:?}", run.heroes[0].jin.pos);
-        assert_eq!(run.room.door_height(), 0.);
-        advance(&mut run, UP | PUNCH, 9);
-        assert_eq!(run.room.lift, None);
-        advance(&mut run, UP, 1);
-        assert_eq!(run.room.lift, Some(0));
-        advance(&mut run, UP, 12);
-        assert!((0.9..1.4).contains(&run.room.door_height()));
-        assert!(!run.room.pass[DOOR]);
-        advance(&mut run, UP, 8);
-        assert!(run.room.pass[DOOR]);
-        assert!(!run.room.hidden(DOOR_NAME));
-        assert_eq!(run.room.score, 0);
-        advance(&mut run, UP, 120);
-        assert!(run.heroes[0].jin.pos.y >= 40.4, "{:?}", run.heroes[0].jin.pos);
-        assert_eq!(run.room.remaining(), 2);
-        advance(&mut run, button::RIGHT, 60);
-        advance(&mut run, button::TAG | UP, 85);
-        assert!(run.heroes[0].locked.is_some(), "{:?}", run.heroes[0].jin.pos);
-        for _ in 0..32 {
-            advance(&mut run, button::TAG | KICK | UP, 1);
-            advance(&mut run, button::TAG | UP, 20);
-            if run.room.remaining() == 0 {
-                break;
-            }
-        }
-        assert_eq!(
-            run.room.remaining(),
-            0,
-            "{:?} {:?} {:?}",
-            run.state,
-            run.heroes[0].jin.pos,
-            run.room.soldiers.iter().map(|e| (e.pos, e.hp)).collect::<Vec<_>>()
-        );
-        // Reorient on the open stretch after the lock releases.
-        let forward = [UP, button::RIGHT, button::DOWN, button::LEFT];
-        let i = forward
-            .into_iter()
-            .min_by(|a, b| {
-                let x = |&k: &u16| {
-                    let mut v = Hero { camera: run.heroes[0].camera, ..Hero::new(0, Crew::Player) };
-                    v.direction(&run.room, k, None).x
-                };
-                x(a).total_cmp(&x(b))
-            })
-            .unwrap();
-        advance(&mut run, 0, 1);
-        advance(&mut run, i, 450);
-        assert_eq!(run.state, State::Clear, "{:?}", run.heroes[0].jin.pos);
-        assert!(run.heroes[0].jin.hp > 0 && run.room.score >= 1000);
-    }
-
-    #[test]
-    fn strikes_buffer_during_startup_and_stop_at_recovery() {
-        let mut run = Run::default();
-        advance(&mut run, 1, 1);
-        advance(&mut run, 0, 3);
-        advance(&mut run, 4, 1);
-        assert_eq!(run.heroes[0].jin.motion(true).0, "amjz_p");
-        advance(&mut run, 0, 12);
-        assert_eq!(run.heroes[0].jin.motion(true), ("amjz_pk", 0, false));
-        advance(&mut run, 0, 52);
-        assert_eq!(run.heroes[0].jin.action, Action::Stand);
-        advance(&mut run, 4, 1);
-        assert_eq!(run.heroes[0].jin.motion(true).0, "amjz_k");
-    }
-
-    #[test]
-    fn punch_has_one_contact_and_misses_a_guard_beside_jin() {
-        let mut r = Run::default();
-        r.room.soldiers[0].pos = r.heroes[0].jin.pos - Vec2::X * 1.4;
-        r.room.soldiers[1].pos = r.heroes[0].jin.pos + Vec2::Y * 1.1;
-        advance(&mut r, PUNCH, 9);
-        assert_eq!(r.room.soldiers[0].hp, GUARD_LIFE);
-        advance(&mut r, 0, 12);
-        assert_eq!(r.room.soldiers[0].hp, GUARD_LIFE - 10);
-        assert_eq!(r.room.soldiers[1].hp, GUARD_LIFE);
-        assert_eq!(r.heroes[0].hits, 1);
-        assert_eq!(r.room.soldiers[0].motion(false).0, "Tco_y_kao100");
-    }
-
-    #[test]
-    fn lock_walk_switch_and_release() {
-        let mut r = Run::default();
-        r.heroes[0].jin.pos = Vec2::new(97., 41.);
-        r.room.lift = Some(36);
-        r.room.pass[DOOR] = true;
-        advance(&mut r, button::SHOULDERS[2] | button::LEFT, 6);
-        assert_eq!(r.heroes[0].locked, Some(0));
-        assert_eq!(r.heroes[0].jin.motion(true).0, "naco_wkleft_4");
-        assert!(r.heroes[0].jin.pos.y > 41. && r.heroes[0].jin.facing.x < -0.9);
-        advance(&mut r, button::TAG | button::SHOULDERS[1], 2);
-        assert_eq!(r.heroes[0].locked, Some(1));
-        advance(&mut r, button::TAG | button::SHOULDERS[3], 2);
-        assert_eq!(r.heroes[0].locked, Some(0));
-        advance(&mut r, 0, 1);
-        assert_eq!(r.heroes[0].locked, None);
-    }
-
-    #[test]
-    fn pillars_and_both_bends_are_solid_for_actors_and_cameras() {
-        let none = [true; 3];
-        for c in PILLARS {
-            assert!(floor(c) && !allowed(c, none, 0.34));
-            for side in [Vec2::X, -Vec2::X, Vec2::Y, -Vec2::Y] {
-                let mut body = Body::new(c + side * 3., side, LIFE);
-                if !allowed(body.pos, none, 0.34) {
-                    continue;
-                }
-                for _ in 0..80 {
-                    slide(&mut body, -side * 0.1, none);
-                }
-                assert!((1.33..1.5).contains(&(body.pos - c).dot(side)), "{c} {side} {}", body.pos);
-            }
-        }
-        // The outer corners of the bends lie behind the wall.
-        assert!(!allowed(Vec2::new(83., 43.), none, 0.34) && !allowed(Vec2::new(113., 43.), none, 0.34));
-        assert!(allowed(Vec2::new(84., 38.), none, 0.34) && allowed(Vec2::new(85.2, 40.8), none, 0.34));
-        // The camera stays on this side of a pillar.
-        let mut run = Run::default();
-        run.heroes[0].jin.pos = Vec2::new(117., 19.);
-        run.heroes[0].camera = -Vec2::Y;
-        for boom in [BOOM, WIDE_BOOM] {
-            assert!(run.heroes[0].eye(&run.room, boom).y < 19.9);
-        }
-        // Any lane of the last stretch reaches the end.
-        for z in [40.4, 42., 43.6] {
-            let mut body = Body::new(Vec2::new(92., z), -Vec2::X, LIFE);
-            for _ in 0..80 {
-                slide(&mut body, -Vec2::X * 0.1, none);
-            }
-            assert!(body.pos.x < END, "{}", body.pos);
-        }
-    }
-
-    #[test]
-    fn heavy_hit_knocks_down_then_plays_the_get_up_once() {
-        let mut r = Run::default();
-        r.heroes[0].jin.hit(Strike::Mid, -Vec2::X);
-        advance(&mut r, UP, 48);
-        assert_eq!(r.heroes[0].jin.motion(true).0, "dwfkao00");
-        assert!(r.heroes[0].jin.pos.x < 118.);
-        advance(&mut r, UP, 4);
-        assert_eq!(r.heroes[0].jin.motion(true).0, "naco_Uaohs");
-        advance(&mut r, UP, 48);
-        assert_eq!(r.heroes[0].jin.motion(true).0, "naco_run00");
-    }
-
-    #[test]
-    fn jump_guard_damage_and_defeat() {
-        let mut run = Run::default();
-        advance(&mut run, 8, 25);
-        assert!(run.heroes[0].jin.height() > 2.4);
-        advance(&mut run, 4, 1);
-        assert_eq!(run.heroes[0].jin.motion(true).0, "amjz_jumpkick");
-        advance(&mut run, 0, 23);
-        assert_eq!(run.heroes[0].jin.motion(true).0, "naco_chaku");
-        advance(&mut run, 0, 10);
-        assert_eq!(run.heroes[0].jin.height(), 0.);
-        run.heroes[0].jin.pos = Vec2::new(92., 42.);
-        run.heroes[0].jin.facing = -Vec2::X;
-        run.heroes[0].camera = -Vec2::X;
-        advance(&mut run, 2, 150);
-        assert_eq!(run.heroes[0].jin.hp, LIFE);
-        advance(&mut run, 0, 1500);
-        assert_eq!(
-            run.state,
-            State::Defeat,
-            "{:?} {} {:?}",
-            run.heroes[0].jin.pos,
-            run.heroes[0].jin.hp,
-            run.room.soldiers.iter().map(|e| (e.pos, e.action)).collect::<Vec<_>>()
-        );
-        assert_eq!(run.heroes[0].jin.hp, 0);
-    }
-
-    #[test]
-    fn break_one_box_preserve_the_other_and_slide_along_walls() {
-        let mut run = Run::default();
-        run.heroes[0].jin.pos = Vec2::new(107., 17.);
-        advance(&mut run, 1, 14);
-        assert_eq!(run.room.pass, [true, false, false]);
-        assert!(allowed(OBJECTS[0].1, run.room.pass, 0.34));
-        assert!(!allowed(OBJECTS[1].1, run.room.pass, 0.34));
-        for _ in 0..80 {
-            slide(&mut run.heroes[0].jin, Vec2::new(-0.1, -0.05), run.room.pass);
-        }
-        assert!(run.heroes[0].jin.pos.x >= 104.34 && run.heroes[0].jin.pos.y < 14.);
-        assert!(allowed(run.heroes[0].eye(&run.room, BOOM), run.room.pass, 0.17));
-    }
-
-    #[test]
-    fn pause_freezes_and_back_returns_to_the_menu() {
-        let mut g = Session { page: Page::Within, cursor: 7, ..Session::default() };
-        let key = |k| Input { keys: vec![(0, k)], ..Default::default() };
-        g.within_tick(&Input { blurred: true, ..Default::default() });
-        g.within_tick(&Input::default());
-        assert_eq!(g.within.ticks, 0);
-        g.within_tick(&key(Key::Start));
-        g.within_tick(&Input::default());
-        assert_eq!(g.within.ticks, 1);
-        g.within_tick(&key(Key::Back));
-        g.within_tick(&key(Key::Back));
-        assert_eq!(g.page, Page::Menu);
-        assert_eq!(g.cursor, 7);
-    }
-
-    const OUT: [Crew; 4] = [Crew::Nobody; 4];
-
-    fn pair(second: Crew) -> Run {
-        Run::group([Crew::Player, second, OUT[2], OUT[3]])
-    }
-
-    #[test]
-    fn a_partner_helps_a_fallen_hero_up_and_all_must_fall() {
-        let mut run = pair(Crew::Player);
-        assert_eq!((run.heroes.len(), run.room.soldiers.len()), (2, 3));
-        run.heroes[1].jin.hit(Strike::Mid, Vec2::X);
-        run.heroes[1].jin.hp = 0;
-        advance(&mut run, 0, 60);
-        assert_eq!(run.state, State::Play);
-        // Too far away.
-        run.heroes[0].jin.pos = run.heroes[1].jin.pos - Vec2::X * 3.;
-        advance(&mut run, 0, 200);
-        assert_eq!((run.heroes[1].jin.hp, run.heroes[1].helped()), (0, 0.));
-        run.heroes[0].jin.pos = run.heroes[1].jin.pos - Vec2::X;
-        advance(&mut run, 0, 60);
-        assert!((0.4..0.6).contains(&run.heroes[1].helped()));
-        advance(&mut run, 0, 61);
-        assert_eq!(run.heroes[1].jin.hp, 40);
-        advance(&mut run, 0, 60);
-        assert_eq!(run.heroes[1].jin.action, Action::Stand);
-        for h in &mut run.heroes {
-            h.jin.hit(Strike::Mid, Vec2::X);
-            h.jin.hp = 0;
-        }
-        advance(&mut run, 0, 1);
-        assert_eq!(run.state, State::Defeat);
-        let next = run.again();
-        assert_eq!(
-            next.heroes.iter().map(|h| (h.seat, h.crew)).collect::<Vec<_>>(),
-            [(0, Crew::Player), (1, Crew::Player)]
-        );
-    }
-
-    #[test]
-    fn a_partners_blows_pass_through_and_both_are_guarded_against() {
-        let mut run = pair(Crew::Player);
-        run.heroes[1].jin.pos = run.heroes[0].jin.pos - Vec2::X;
-        run.play([PUNCH, 0, 0, 0]);
-        advance(&mut run, 0, 40);
-        assert_eq!(run.heroes[1].jin.hp, LIFE);
-        // Each guard goes for the hero next to him.
-        let mut run = Run::online([true, true, false, false], 0);
-        run.heroes[0].jin.pos = Vec2::new(106., 42.);
-        run.heroes[1].jin.pos = Vec2::new(90., 42.);
-        for (e, x) in run.room.soldiers.iter_mut().zip([104.8, 91.2, 92.]) {
-            e.pos = Vec2::new(x, 42.);
-        }
-        assert_eq!([0, 1].map(|i| run.prey(&run.room.soldiers[i])), [Some(0), Some(1)]);
-        advance(&mut run, 0, 200);
-        assert!(run.heroes.iter().all(|h| h.jin.hp < LIFE), "{:?}", [0, 1].map(|h| run.heroes[h].jin.hp));
-    }
-
-    // Walk the leader along the walkway through the eyes of the common camera.
-    fn guide(run: &Run) -> u16 {
-        let jin = &run.heroes[0].jin;
-        let way = [(112., 16.), (112., 29.4), (112., 41.), (84., 42.)];
-        let i = match jin.pos {
-            p if p.y < 20. && p.x > 112.8 => 0,
-            p if !run.room.pass[DOOR] && p.y < 30. => 1,
-            p if p.y < 40. && p.x > 109. => 2,
-            _ => 3,
-        };
-        let to = (Vec2::from(way[i]) - jin.pos).normalize_or_zero();
-        // A held stick keeps its direction. Release it for every second tick.
-        if run.ticks.is_multiple_of(2) {
-            return 0;
-        }
-        let door = if i == 1 && jin.pos.y > 28.9 && run.ticks % 40 < 2 { PUNCH } else { 0 };
-        let camera = run.heroes[run.lead].camera;
-        let (along, across) = (to.dot(camera), to.dot(camera.perp()));
-        let axis = |v: f32, plus, minus| {
-            if v > 0.4 {
-                plus
-            } else if v < -0.4 {
-                minus
-            } else {
-                0
-            }
-        };
-        door | axis(along, button::UP, button::DOWN) | axis(across, button::RIGHT, button::LEFT)
-    }
-
-    #[test]
-    fn computers_follow_fight_and_clear_the_floor_with_the_leader() {
-        for count in 2..=4 {
-            let crew = std::array::from_fn(|i| match i {
-                0 => Crew::Player,
-                i if i < count => Crew::Computer,
-                _ => Crew::Nobody,
-            });
-            let mut run = Run::group(crew);
-            assert_eq!(run.room.soldiers.len(), count + 1);
-            let mut farthest = 0_f32;
-            for _ in 0..12000 {
-                if run.state != State::Play {
-                    break;
-                }
-                let pad = guide(&run);
-                run.play([pad, 0, 0, 0]);
-                for h in &run.heroes {
-                    assert!(allowed(h.jin.pos, run.room.pass, 0.3), "{:?}", h.jin.pos);
-                    if h.jin.hp > 0 && run.lead == 0 {
-                        farthest = farthest.max(h.jin.pos.distance(run.heroes[0].jin.pos));
-                    }
-                }
-            }
-            let life: Vec<_> = run.heroes.iter().map(|h| h.jin.hp).collect();
-            let left: Vec<_> = run.room.soldiers.iter().map(|e| (e.hp, e.pos)).collect();
-            println!("{count}: {:?} after {} ticks, life {life:?}, apart {farthest}", run.state, run.ticks);
-            assert_eq!(run.state, State::Clear, "{:?} {left:?}", run.heroes[0].jin.pos);
-            assert!(farthest < 14.);
-        }
-    }
-
-    #[test]
-    fn stragglers_return_and_a_fallen_leader_hands_over_the_picture() {
-        let mut run = pair(Crew::Player);
-        run.room.pass[DOOR] = true;
-        run.heroes[0].jin.pos = Vec2::new(112., 24.);
-        advance(&mut run, 0, 70);
-        let gap = run.heroes[1].jin.pos.distance(run.heroes[0].jin.pos);
-        assert!((0.8..2.).contains(&gap), "{gap}");
-        assert_eq!(run.me().seat, 0);
-        run.heroes[0].jin.hp = 0;
-        run.heroes[0].jin.set(Action::Down);
-        advance(&mut run, 0, 1);
-        assert_eq!(run.me().seat, 1);
-        // Everybody has a camera of their own over the network.
-        let mut run = Run::online([true, false, true, false], 2);
-        assert_eq!((run.me().seat, run.heroes.len()), (2, 2));
-        run.heroes[0].jin.pos = Vec2::new(112., 24.);
-        advance(&mut run, 0, 200);
-        assert!(run.heroes[1].jin.pos.y < 18.);
-    }
-
-    #[test]
-    fn a_partner_can_pause_and_back_returns_to_the_seats() {
-        let mut g = Session { page: Page::Within, within: pair(Crew::Player), ..Session::default() };
-        let key = |seat, k| Input { keys: vec![(seat, k)], ..Default::default() };
-        g.within_tick(&key(2, Key::Start));
-        assert_eq!(g.within.state, State::Play);
-        g.within_tick(&key(1, Key::Start));
-        assert_eq!(g.within.state, State::Paused);
-        g.within_tick(&key(1, Key::Back));
-        assert_eq!(g.page, Page::Party);
-    }
-}
+pub mod tests;

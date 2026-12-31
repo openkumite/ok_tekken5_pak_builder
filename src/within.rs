@@ -2,7 +2,9 @@
 //! BDPK, EVB and GYM readers adapted from ok_tekken5_converter/src/devil.rs
 //! (MIT, portvex 2026). The installable builder targets WASI, so the rooms
 //! are converted one at a time without the CLI's Vorbis and Rayon dependencies.
-use anyhow::{Context, Result, ensure};
+use crate::book::{Blow, Clip};
+use anyhow::{Context, Result, bail, ensure};
+use ok_converter_common::psx::{Pcm, flac};
 use ok_pak_common::builder::Vfs;
 use ok_tekken5_converter::{
     archive::{Disc, u32_at},
@@ -12,10 +14,11 @@ use ok_tekken5_converter::{
     math::{V3, euler_zyx, quat},
     nud,
     skeleton::Bone,
+    sound,
     tim2::{self, Picture},
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The program's load address (less its place in the file), and the addresses of the archive's index and names.
 const BASE: usize = 0xff000;
@@ -75,7 +78,12 @@ const LEVELS: [(&str, &str, usize); 5] = [
     ("blu_B", "Blue Ruins B", 9),
 ];
 
+mod area;
+mod moves;
+
 struct Node {
+    // Its place in the file.
+    at: usize,
     name: String,
     kind: u32,
     parent: String,
@@ -98,7 +106,7 @@ fn nodes(d: &[u8]) -> Result<Vec<Node>> {
                 .map(|k| Ok((u32_at(d, o + 16 + 8 * k)?, u32_at(d, o + 20 + 8 * k)?)))
                 .collect::<Result<BTreeMap<_, _>>>()?;
             let parent = values.get(&0x32).map_or(Ok(String::new()), |p| text(d, o + *p as usize))?;
-            Ok(Node { name: text(d, o + u32_at(d, o)? as usize)?, kind: u32_at(d, o + 4)?, parent, values })
+            Ok(Node { at: o, name: text(d, o + u32_at(d, o)? as usize)?, kind: u32_at(d, o + 4)?, parent, values })
         })
         .collect()
 }
@@ -112,6 +120,8 @@ fn models(node: &Node, have: &Files) -> Vec<String> {
         return Vec::from_iter(Some(format!("obj_{name}")).filter(|m| have.contains_key(m)));
     }
     let name = format!("obj_obj_{}", name.trim_start_matches("gim_"));
+    // the satellites of the fourth stage have a model with a name of its own
+    let name = name.replace("BossStage04_Sat_p00", "BossStage04_B");
     // the letter of a variant, which has its own model only sometimes
     let plain = name.trim_end_matches(['b', 'c']);
     // the key and seal doors p00 wear the model of p01
@@ -203,9 +213,49 @@ fn skeleton(d: &[u8]) -> Result<Vec<Bone>> {
     Ok(bones)
 }
 
+// How everybody is hit, falls, gets up and dies.
+const REACTIONS: [&str; 14] = [
+    "Tco_y_kao100",
+    "Tco_y_hara",
+    "Nco_y_hiza",
+    "Mco_y_nodo",
+    "Nco_y_haigoP",
+    "dwfkao00",
+    "naco_Uaohs",
+    "noco_ao",
+    "noco_utu",
+    "naco_aokam",
+    "naco_ut2std",
+    "Ico_FATALITY_y",
+    "ouch",
+    "naco_chaku",
+];
+// What only Jin does: jump, fall, hang on an edge and guard.
+const HERO: [&str; 13] = [
+    "naco_jump11",
+    "naco_jump22",
+    "naco_jmp2k",
+    "naco_rakka",
+    "naco_rakka2rp",
+    "naco_chaku2",
+    "naco_tsukami2st",
+    "naco_tsukami",
+    "naco_tsukami2ja",
+    "naco_tsukami2ed",
+    "naco_gurd",
+    "naco_gurd2st",
+    "naco_gurd2hm",
+];
+
 // Body tracks have the same numbering on Jin and the standard soldier.
 // Both use the common reaction and locomotion clips.
-fn actor(paks: &BTreeMap<&str, Files>, all: &Files, code: &str, actions: &[&str], out: &dyn Vfs) -> Result<()> {
+fn actor(
+    paks: &BTreeMap<&str, Files>,
+    all: &Files,
+    code: &str,
+    actions: &BTreeSet<String>,
+    out: &dyn Vfs,
+) -> Result<BTreeMap<String, Clip>> {
     let model = format!("obj_obj_{code}");
     let mut polys = nud::parse(all.get(&model).context("no character model")?)?;
     for p in &mut polys {
@@ -228,20 +278,83 @@ fn actor(paks: &BTreeMap<&str, Files>, all: &Files, code: &str, actions: &[&str]
     let (mesh, _) = g.mesh(code, &polys.iter().collect::<Vec<_>>(), &pics, false)?;
     let mesh = g.node(json!({"name": code, "mesh": mesh.context("empty model")?, "skin": skin}));
     g.roots.push(mesh);
-    for &name in
-        ["Tco_y_kao100", "Tco_y_hara", "naco_walk02", "dwfkao00", "naco_Uaohs", "noco_ao"].iter().chain(actions)
-    {
+    let mut clips = BTreeMap::new();
+    for name in actions {
         let data = all.get(&format!("gym_{name}")).with_context(|| format!("missing {name}"))?;
         let m = Motion::parse(data)?;
         ensure!(matches!(m.tracks.len(), 27 | 35), "bad body animation {name}");
-        let places = [
-            (first, m.track(0).into_iter().map(|v| v.map(|x| x * bones[0].size[1])).collect()),
-            (first + 2, m.track(1)),
-        ];
+        let root: Vec<[f32; 3]> = m.track(0).into_iter().map(|v| v.map(|x| x * bones[0].size[1])).collect();
+        clips.insert(name.clone(), path(&root, m.keys, m.fps));
+        let places = [(first, root), (first + 2, m.track(1))];
         let turns: Vec<_> = (3..25).filter(|&t| m.tracks[t].kind == 7).map(|t| (first + t + 1, m.turns(t))).collect();
         g.clip(name, m.keys, m.fps, &places, &turns, &[]);
     }
-    out.write(&format!("t5/within/{code}.glb"), &g.finish()?)
+    out.write(&format!("t5/within/{code}.glb"), &g.finish()?)?;
+    Ok(clips)
+}
+
+const HEAD: usize = 11;
+
+// Where a fighter looks while a beam leaves his eyes.
+fn gaze(all: &Files, code: &str, blow: &Blow) -> Result<Vec<[i16; 5]>> {
+    use glam::{Quat, Vec3};
+    let bones = skeleton(all.get(&format!("gym_init_obj_{code}")).context("no skeleton")?)?;
+    let m = Motion::parse(all.get(&format!("gym_{}", blow.clip)).with_context(|| format!("missing {}", blow.clip))?)?;
+    ensure!(matches!(m.tracks.len(), 27 | 35), "bad body animation {}", blow.clip);
+    // The bones over the head, from the hips on, with their turns and places in this motion.
+    let mut chain = vec![];
+    let mut next = Some(HEAD);
+    while let Some(i) = next {
+        let bone = bones.get(i).context("no head")?;
+        chain.push((i, bone));
+        next = bone.parent;
+        ensure!(chain.len() < 30, "the bones go round");
+    }
+    chain.reverse();
+    let still = |b: &Bone| Quat::from_array(quat(b.matrix()));
+    let ahead = chain.iter().fold(Quat::IDENTITY, |q, (_, b)| q * still(b)).inverse() * Vec3::Z;
+    let size = bones[0].size[1];
+    let tracks: Vec<_> = chain
+        .iter()
+        .map(|&(i, b)| {
+            let turns = (4..26).contains(&i).then_some(i - 1).filter(|&t| m.tracks[t].kind == 7).map(|t| m.turns(t));
+            let places = match i {
+                0 => Some(m.track(0).into_iter().map(|v| v.map(|x| x * size)).collect()),
+                2 => Some(m.track(1)),
+                _ => None,
+            };
+            (b, turns, places)
+        })
+        .collect();
+    let first = usize::from(blow.first);
+    let at = |tick: usize| {
+        let k = ((tick as f32 * m.fps / 60.) as usize).min(m.keys - 1);
+        let (mut turn, mut pos) = (Quat::IDENTITY, Vec3::ZERO);
+        for (b, turns, places) in &tracks {
+            pos += turn * Vec3::from(places.as_ref().map_or(b.t, |p: &Vec<V3>| p[k]));
+            turn *= turns.as_ref().map_or_else(|| still(b), |t| Quat::from_array(t[k]));
+        }
+        // The body itself goes its way by the clip.
+        let root = tracks[0].2.as_ref().map_or(Vec3::ZERO, |p| Vec3::from(p[k]));
+        let (pos, look) = (pos - root.with_y(0.), turn * ahead);
+        let degrees = [look.x.atan2(look.z), look.y.clamp(-1., 1.).asin()].map(|a| a.to_degrees().round() as i16);
+        let [x, y, z] = (pos * 0.1).round().to_array().map(|v| v as i16);
+        [x, y, z, degrees[0], degrees[1]]
+    };
+    Ok((first..first + blow.beam.len()).map(at).collect())
+}
+
+// The way of a body in millimetres, from its first key.
+fn path(root: &[[f32; 3]], keys: usize, fps: f32) -> Clip {
+    let ticks = (keys.saturating_sub(1) as f32 * 60. / fps).round();
+    let at = |tick: f32| {
+        let k = tick * fps / 60.;
+        let i = (k as usize).min(root.len().saturating_sub(1));
+        let (a, b) = (root[i], root[(i + 1).min(root.len() - 1)]);
+        [0, 2].map(|c| ((a[c] + (b[c] - a[c]) * (k - i as f32).clamp(0., 1.) - root[0][c]) * 0.1).round() as i16)
+    };
+    let way = if root.is_empty() { vec![] } else { (1..=ticks as usize / 6 + 1).map(|i| at((6 * i) as f32)).collect() };
+    Clip { ticks: ticks as u16, way }
 }
 
 /// The textures that are loaded with a pak: those of `common/base.pak`, the pak's own and those of its `_tex` pak.
@@ -256,12 +369,13 @@ fn pictures(paks: &BTreeMap<&str, Files>, pak: &str, files: &Files) -> Pictures 
         .collect()
 }
 
-fn room(paks: &BTreeMap<&str, Files>, base: &str, evb: &[u8], out: &dyn Vfs) -> Result<Value> {
+fn room(paks: &BTreeMap<&str, Files>, all: &Files, base: &str, evb: &[u8], out: &dyn Vfs) -> Result<Value> {
     let pak = format!("{base}.pak");
     let files = paks.get(pak.as_str()).context("missing area pak")?;
     let mut have = paks.get("common/base.pak").context("no base pak")?.clone();
     have.extend(files.iter().map(|(n, d)| (n.clone(), *d)));
     // Collision-only records can have the same name as a visual mesh.
+    let bare: Files = have.iter().filter(|(_, d)| d.starts_with(b"HD51")).map(|(n, d)| (n.clone(), *d)).collect();
     have.retain(|_, d| d.starts_with(b"NUDP"));
     let pics = pictures(paks, &pak, files);
     let mut g = Glb::default();
@@ -269,7 +383,13 @@ fn room(paks: &BTreeMap<&str, Files>, base: &str, evb: &[u8], out: &dyn Vfs) -> 
     let mut groups: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
     let mut fog = None;
     let mut entry = None;
-    for node in nodes(evb)? {
+    let nodes = nodes(evb)?;
+    let id = base.rsplit('/').next().context("missing room name")?;
+    let script = all.get(&format!("bhb_gm_{id}")).with_context(|| format!("no script for {id}"))?;
+    let area = area::read(evb, &nodes, &have, &bare, script)?;
+    let layout = format!("t5/within/{id}.room");
+    out.write(&layout, &postcard::to_allocvec(&area)?)?;
+    for node in nodes {
         let group = match node.kind {
             2 => "rooms",
             3 if !node.name.contains("_hit") => "things",
@@ -294,7 +414,20 @@ fn room(paks: &BTreeMap<&str, Files>, base: &str, evb: &[u8], out: &dyn Vfs) -> 
             groups.entry(group).or_default().push(at);
             continue;
         }
-        for model in models(&node, &have) {
+        let mut all = models(&node, &have);
+        // Every crystal of the fourth stage has a barrier around it.
+        let barrier = "obj_obj_blu_BossStage04_barrier";
+        if node.name.contains("BossStage04_Cry") && have.contains_key(barrier) {
+            all.push(barrier.into());
+        }
+        for model in all {
+            // The seat of a pendulum hangs level on its arm.
+            let part = match () {
+                () if model.contains("pendulum") && model.contains("_a01") => "_seat",
+                () if model == barrier => "_barrier",
+                () => "",
+            };
+            let name = format!("{}{part}", node.name);
             let mesh = if let Some(m) = meshes.get(&model) {
                 *m
             } else {
@@ -304,7 +437,7 @@ fn room(paks: &BTreeMap<&str, Files>, base: &str, evb: &[u8], out: &dyn Vfs) -> 
                 m
             };
             if let Some(mesh) = mesh {
-                let at = g.node(json!({"name":node.name,"mesh":mesh,"matrix":matrix}));
+                let at = g.node(json!({"name":name,"mesh":mesh,"matrix":matrix}));
                 groups.entry(group).or_default().push(at);
             }
         }
@@ -313,13 +446,38 @@ fn room(paks: &BTreeMap<&str, Files>, base: &str, evb: &[u8], out: &dyn Vfs) -> 
     ensure!(groups.contains_key("rooms"), "no room geometry");
     let enemies = groups.get("enemies").map_or(0, Vec::len);
     let top = groups.into_iter().map(|(name, children)| g.node(json!({"name":name,"children":children}))).collect();
-    let id = base.rsplit('/').next().context("missing room name")?;
     let file = format!("t5/within/{id}.glb");
     arena::write(g, top, out, &file)?;
-    Ok(json!({"file":file,"start":start,"facing":facing,"enemies":enemies,"fog":fog}))
+    Ok(json!({"file":file,"start":start,"facing":facing,"enemies":enemies,"fog":fog,"layout":layout}))
 }
 
-pub fn add(disc: &Disc, out: &dyn Vfs, checkpoint: impl Fn() -> Result<()>) -> Result<serde_json::Value> {
+// What the scripts of the rooms ask for.
+const SONGS: [&str; 5] = ["BGM_labo01", "BGM_site01", "BGM_monu", "BGM_robo", "BGM_ogre02"];
+// What crates hold. Several of each can lie around at once.
+const ITEMS: [&str; 5] = ["gold_S", "gold_M", "gold_L", "life_S", "life_M"];
+pub const COPIES: usize = 4;
+
+fn items(paks: &BTreeMap<&str, Files>, all: &Files, out: &dyn Vfs) -> Result<()> {
+    let mut g = Glb::default();
+    let mut top = vec![];
+    for item in ITEMS {
+        let model = format!("obj_obj_item_{item}_p00_d00");
+        let polys = nud::parse(all.get(&model).with_context(|| format!("no {model}"))?)?;
+        let look = paks
+            .iter()
+            .filter(|(_, f)| f.contains_key(&model))
+            .map(|(name, files)| pictures(paks, name, files))
+            .find(|look| polys.iter().all(|p| look.contains_key(&p.texture)))
+            .with_context(|| format!("incomplete textures of {item}"))?;
+        for i in 0..COPIES {
+            let (mesh, _) = g.mesh(&format!("{item}_{i}"), &polys.iter().collect::<Vec<_>>(), &look, true)?;
+            top.push(g.node(json!({"name": format!("{item}_{i}"), "mesh": mesh.context("empty item")?})));
+        }
+    }
+    arena::write(g, top, out, "t5/within/items.glb")
+}
+
+pub fn add(disc: &Disc, out: &dyn Vfs, songs: bool, checkpoint: impl Fn() -> Result<()>) -> Result<serde_json::Value> {
     let program = lz::unpack(&disc.part(4)?)?;
     let data = disc.devil()?;
     let files = index(&program, &data)?;
@@ -327,6 +485,18 @@ pub fn add(disc: &Disc, out: &dyn Vfs, checkpoint: impl Fn() -> Result<()>) -> R
     for (name, bytes) in &files {
         if name.ends_with(".pak") && !bytes.is_empty() {
             paks.insert(name.as_str(), unpak(bytes).with_context(|| name.clone())?);
+        }
+    }
+    // Scripts name motions by the numbers of the records.
+    let mut motions = BTreeMap::new();
+    for (_, bytes) in files.iter().filter(|(n, b)| n.ends_with(".pak") && !b.is_empty()) {
+        for r in bytes.get(0x80..).unwrap_or(&[]).as_chunks::<0x80>().0.iter().take(u32_at(bytes, 4)? as usize) {
+            if r.starts_with(b"BD")
+                && let Ok(name) = text(r, 0x14)
+                && name.starts_with("gym_")
+            {
+                motions.entry(u32_at(r, 4)?).or_insert(name);
+            }
         }
     }
     let all: Files = paks.values().flatten().map(|(n, d)| (n.clone(), *d)).collect();
@@ -338,47 +508,50 @@ pub fn add(disc: &Disc, out: &dyn Vfs, checkpoint: impl Fn() -> Result<()>) -> R
             let base = format!("area/{code}/{code}_{n:03}");
             let layout = format!("{base}.evb");
             let evb = files.get(&layout).with_context(|| format!("missing {layout}"))?;
-            rooms.push(room(&paks, &base, evb, out).with_context(|| format!("converting {layout}"))?);
+            rooms.push(room(&paks, &all, &base, evb, out).with_context(|| format!("converting {layout}"))?);
         }
         stages.push(json!({"name":title,"rooms":rooms}));
     }
     checkpoint()?;
-    actor(
-        &paks,
-        &all,
-        "jin",
-        &[
-            "amjz_kamae",
-            "amjz_p",
-            "amjz_pp",
-            "amjz_ppp",
-            "amjz_pppp",
-            "amjz_pk",
-            "amjz_dashk",
-            "amjz_k",
-            "amjz_kk",
-            "amjz_kkk",
-            "amjz_kkkk",
-            "naco_chaku",
-            "naco_walkb",
-            "naco_run00",
-            "naco_run01",
-            "naco_wkleft_4",
-            "naco_wkright_4",
-            "naco_gurd2hm",
-            "naco_jump11",
-            "naco_gurd",
-            "amjz_jumpkick",
-            "amjz_jumppunch",
-        ],
-        out,
-    )?;
-    actor(&paks, &all, "tk_standard1", &["nken_kamae02", "ygbx_lp00", "nat1_midtukikick"], out)?;
+    items(&paks, &all, out)?;
+    let mut music = BTreeMap::new();
+    for song in SONGS.iter().filter(|_| songs) {
+        checkpoint()?;
+        let data = files.get(&format!("stream/{song}.nps")).with_context(|| format!("missing {song}"))?;
+        let sound::Song { channels, rate, from, .. } = sound::stream(data).with_context(|| song.to_string())?;
+        let [left, right] = channels.as_slice() else { bail!("{song} is not stereo") };
+        let samples = left.iter().zip(right).flat_map(|(&l, &r)| [l, r].map(|v| (v * 32768.) as i16)).collect();
+        let file = format!("t5/within/{song}.flac");
+        out.write(&file, &flac(&Pcm { rate, channels: 2, samples })?)?;
+        music.insert(*song, json!({"file": file, "loop_start": from.map(|f| f64::from(f) / f64::from(rate))}));
+    }
+    let mut fighters = moves::read(&all, &motions)?;
+    for (monster, soldier) in moves::SAME {
+        let mut copy = fighters.iter().find(|f| f.code == soldier).context("no soldier for a monster")?.clone();
+        copy.code = monster.into();
+        fighters.push(copy);
+    }
+    let mut actors = BTreeMap::new();
+    for f in &mut fighters {
+        checkpoint()?;
+        let own = f.common.iter().chain(f.blows.iter().map(|b| &b.clip)).filter(|c| !c.is_empty()).cloned();
+        let mut clips: BTreeSet<String> = own.chain(REACTIONS.map(str::to_string)).collect();
+        if matches!(f.code.as_str(), "jin" | "devil") {
+            clips.extend(HERO.map(str::to_string));
+        }
+        for b in f.blows.iter_mut().filter(|b| !b.beam.is_empty()) {
+            b.beam = gaze(&all, &f.code, b)?;
+        }
+        f.clips = actor(&paks, &all, &f.code, &clips, out).with_context(|| format!("converting {}", f.code))?;
+        actors.insert(f.code.clone(), format!("t5/within/{}.glb", f.code));
+    }
+    out.write("t5/within/moves.t5", &postcard::to_allocvec(&crate::book::Within { fighters })?)?;
     let pictures = tim2::scan(all.get("nut_base").context("missing laboratory HUD")?);
     let mut hud = Vec::new();
-    for slot in
-        [11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 45]
-    {
+    for slot in [
+        11, 12, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41,
+        42, 43, 45,
+    ] {
         let (_, picture) = pictures.get(slot).context("incomplete laboratory HUD")?;
         let file = format!("t5/within/hud_{slot:02}.png");
         out.write(&file, &tim2::png(picture)?)?;
@@ -386,9 +559,10 @@ pub fn add(disc: &Disc, out: &dyn Vfs, checkpoint: impl Fn() -> Result<()>) -> R
     }
     Ok(json!({
         "hud":hud,
-        "room": {"file":stages[0]["rooms"][0]["file"]},
         "stages": stages,
-        "jin": {"file": "t5/within/jin.glb"},
-        "soldier": {"file": "t5/within/tk_standard1.glb"}
+        "moves": "t5/within/moves.t5",
+        "actors": actors,
+        "items": "t5/within/items.glb",
+        "music": music
     }))
 }

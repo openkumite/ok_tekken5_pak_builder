@@ -127,7 +127,7 @@ impl Session {
                 s.item,
                 s.paused,
                 s.unavailable,
-                s.tour.as_ref().map(|t| t.stage),
+                s.entry,
             )
         };
         let before = state(self);

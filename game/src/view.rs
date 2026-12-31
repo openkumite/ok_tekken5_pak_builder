@@ -35,6 +35,8 @@ mod scenery;
 mod shade;
 #[path = "sway.rs"]
 mod sway;
+#[path = "vapor.rs"]
+mod vapor;
 use crate::{Catalog, Page, Session, fight::Action, glb};
 use crate::{
     book::Book,
@@ -54,6 +56,7 @@ pub use raid_view::{raid_lens, raid_shows};
 use scenery::State;
 pub use scenery::Wear;
 use std::sync::Arc;
+pub use vapor::Vapor;
 
 const PIRATES_COVE: &str = "arenas/06.glb";
 const POLAR_PARADISE: &str = "arenas/10.glb";
@@ -481,6 +484,11 @@ pub struct Part {
     // A crowd member got its first pose.
     posed: bool,
     rules: borrowed::Rules,
+    // How a stream carries it.
+    flow: Vec<[f32; 3]>,
+    veil: Option<borrowed::Veil>,
+    // The first vertex of its mesh in the file.
+    first: usize,
     // Where a still part is, and the batch that draws it.
     ball: Option<batch::Ball>,
     batch: Option<usize>,
@@ -528,10 +536,10 @@ struct Shared {
     scale: f32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum PoseId {
     Battle(u16),
-    Within(&'static str),
+    Within(std::rc::Rc<str>),
 }
 
 #[derive(Clone)]
@@ -587,6 +595,8 @@ pub struct Model {
     sight: Option<batch::Sight>,
     // How much more the picture shows on each side than the original.
     wide: f32,
+    // Moving parts with a sound: the name, the node, and where it is now.
+    beacons: Vec<(String, usize, Vec3)>,
 }
 impl Drop for Model {
     fn drop(&mut self) {
@@ -636,8 +646,13 @@ impl Poser {
         Ok(())
     }
 
-    fn within(&mut self, data: &ModelData, body: &crate::within::Body, hero: bool) -> Result<Vec<Mat4>> {
-        let (name, tick, looped) = body.motion(hero);
+    fn within(
+        &mut self,
+        data: &ModelData,
+        body: &crate::within::Body,
+        who: &crate::book::Brawler,
+    ) -> Result<Vec<Mat4>> {
+        let (name, tick, looped) = body.motion(who);
         let mut nodes = data.nodes.clone();
         Self::sample_clip(data, &mut nodes, name, tick, looped)?;
         // Jump11 carries the jump in its hip channel. Remove the gameplay
@@ -645,21 +660,25 @@ impl Poser {
         // it once to the placed skeleton, including on the landing tick.
         if name == "naco_jump11" {
             let root = data.joints[2];
-            nodes[root].t.y -= body.height() * 1000.;
+            nodes[root].t.y -= body.authored() * 1000.;
+        }
+        // These fall by themselves too.
+        if matches!(name, "naco_jump22" | "naco_rakka") {
+            nodes[data.joints[2]].t.y = 1000.;
         }
         let receiving = matches!(name, "Tco_y_kao100" | "Tco_y_hara" | "naco_gurd2hm");
         let bones = self.finish_pose(
             data,
             nodes,
-            PoseId::Within(name),
+            PoseId::Within(name.into()),
             body.frame.min(u16::MAX as u32) as u16,
             looped,
             receiving,
             false,
         );
-        let mut bones = self.place(data, bones, body.pos, body.facing)?;
+        let mut bones = self.place(data, bones, body.flat(), body.facing)?;
         for m in &mut bones {
-            m.w_axis.y += crate::within::FLOOR + body.height();
+            m.w_axis.y += body.pos.y;
         }
         Ok(bones)
     }
@@ -726,7 +745,13 @@ impl Poser {
     ) -> Vec<Mat4> {
         // Blend joint-local poses before skinning so a switch never shortens
         // a limb. During hit stop, repeated draws use the same source pose.
-        let history = self.blend.get_or_insert_with(|| Blend { frame, slot, cinematic, from: vec![], current: vec![] });
+        let history = self.blend.get_or_insert_with(|| Blend {
+            frame,
+            slot: slot.clone(),
+            cinematic,
+            from: vec![],
+            current: vec![],
+        });
         if cinematic || history.cinematic {
             // A hard cut has no transition from the previous camera pose.
             history.from.clear();
@@ -891,9 +916,10 @@ impl Model {
             maps = postcard::from_bytes(bytes.strip_prefix(b"T5CL").context("bad palette file")?)?;
         }
         let outfit = outfit.map(|v| (v.0, &maps[..]));
-        let mut this = Self::parse(read(file)?, file, slot != 0, outfit, props, doors)?;
+        let actor = !matches!(slot, 0 | ITEMS);
+        let mut this = Self::parse(read(file)?, file, actor, outfit, props, doors)?;
         // The soldiers of Tekken Force share motions of their own.
-        let bare = matches!(slot, 0 | 3) || file.starts_with("t4/force/");
+        let bare = matches!(slot, 0 | 3 | ITEMS) || file.starts_with("t4/force/");
         ensure!(bare || !this.data.clips.is_empty(), "Incomplete fighter {file}");
         this.send(slot as u32 * 4096)?;
         Ok(this)
@@ -929,6 +955,7 @@ impl Model {
             doors: vec![],
             sight: None,
             wide: 0.,
+            beacons: vec![],
         };
         let m = &mut this.data;
         let mut looks = vec![None; m.images.len()];
@@ -1077,14 +1104,16 @@ impl Model {
                 rules = rules.person();
             }
             let fog = if extras["fog"] == true { 16. } else { 0. };
-            let dynamic = m.nodes[node].name == crate::within::DOOR_NAME
+            let mover = file.starts_with("t5/within/") && crate::within::moves(&m.nodes[node].name);
+            let dynamic = mover
                 || rules.moves()
                 || plant
                 || actor
                 || skin.is_some()
                 || loose
                 || scroll != Vec2::ZERO
-                || (moves && !film);
+                || (moves && !film)
+                || foreign && spec["extras"]["mask"].is_object();
             // The SDK loader applies rest transforms to unskinned vertices.
             let local = if !actor && skin.is_some() {
                 Some(rest[node])
@@ -1137,6 +1166,7 @@ impl Model {
                     v.color = [v.color[0] / most, v.color[1] / most, v.color[2] / most, v.color[3] * rules.gain];
                 }
             }
+            let first = source.iter().min().copied().unwrap_or_default();
             let source = if dynamic { source } else { vec![] };
             // A crowd member stands where its bones are, not its mesh.
             let obstacle = if let Some(k) = skin.filter(|_| foreign) {
@@ -1164,17 +1194,30 @@ impl Model {
             } else {
                 None
             };
+            let veil = if foreign { borrowed::Veil::read(&spec["extras"]) } else { None };
+            let flow = if foreign { borrowed::flow(&spec["extras"]) } else { vec![] };
             let level = surface == Surface::Translucent
                 && rules.still()
                 && !loose
                 && !plant
                 && !film
                 && !moves
+                && !mover
                 && skin.is_none();
-            let sheet = if level { shade::level(&vertices, &indices, opacity[texture]) } else { vec![] };
+            // The parts of a stream take turns to cover the same floor.
+            let way = if flow.is_empty() { Some(Vec3::ZERO) } else { borrowed::drift(&flow, 0.) };
+            let mut sheet = if level {
+                shade::level(&vertices, &indices, opacity[texture] * veil.as_ref().map_or(1., |v| v.mean()))
+            } else {
+                vec![]
+            };
+            match way {
+                Some(way) => sheet.as_flattened_mut().iter_mut().for_each(|c| c.0 += way),
+                None => sheet.clear(),
+            }
             // Around everything that stays in its place. What turns to the
             // eye does so around its node.
-            let ball = if actor || skin.is_some() || plant || (moves && dynamic) || !rules.stays() {
+            let ball = if actor || mover || skin.is_some() || plant || (moves && dynamic) || !rules.stays() {
                 None
             } else if rules.still() {
                 batch::Ball::around(vertices.iter().map(|v| v.pos.into()))
@@ -1206,6 +1249,9 @@ impl Model {
                 away: false,
                 posed: false,
                 rules,
+                flow,
+                veil,
+                first,
                 ball,
                 batch: None,
                 owners,
@@ -1218,6 +1264,8 @@ impl Model {
         this.heaps = scenery::Heaps::new(props, this.parts.iter().map(|p| (p.state, centre(p))));
         m.indices.clear();
         m.prims.clear();
+        let beacons = m.nodes.iter().enumerate().filter(|(_, n)| foreign && n.name.starts_with("t4_sound_"));
+        this.beacons = beacons.map(|(i, n)| (n.name.clone(), i, Vec3::ZERO)).collect();
         Ok(this)
     }
 
@@ -1299,8 +1347,18 @@ impl Model {
         let bones = model::pose(m, Some(clip), t, false);
         self.poser.place(m, bones, pos, facing)
     }
-    fn within_pose(&mut self, body: &crate::within::Body, hero: bool) -> Result<Vec<Mat4>> {
-        self.poser.within(&self.data, body, hero)
+    fn within_pose(&mut self, body: &crate::within::Body, who: &crate::book::Brawler) -> Result<Vec<Mat4>> {
+        self.poser.within(&self.data, body, who)
+    }
+    // Put a loose part of a room where it is now.
+    fn put(&mut self, part: usize, turn: Quat, about: Vec3, shift: Vec3) -> Result<()> {
+        let part = &mut self.parts[part];
+        for (v, &i) in part.vertices.iter_mut().zip(&part.source) {
+            let rest = Vec3::from(self.data.vertices[i].pos);
+            v.pos = (about + turn * (rest - about) + shift).into();
+        }
+        ensure!(scene::mesh_move(part.id, &part.vertices), "Cannot move a part of {}", self.file);
+        Ok(())
     }
     fn battle(&mut self, book: &Book, common: &[u8], pose: BattlePose<'_>) -> Result<Vec<Mat4>> {
         self.poser.battle(&self.data, book, common, pose)
@@ -1404,6 +1462,9 @@ impl Model {
             }
         }
         let globals = model::rest_globals(&nodes);
+        for (_, node, at) in &mut self.beacons {
+            *at = globals[*node].w_axis.truncate();
+        }
         let foreign = borrowed::is(&self.file);
         let mut moved = vec![Vec3::ZERO; self.skins.len()];
         if let Some((mid, toward)) = plane.filter(|_| !foreign && self.file.ends_with(POLAR_PARADISE)) {
@@ -1423,6 +1484,10 @@ impl Model {
             p.moved = false;
             if !wear.shows(p.state) {
                 continue;
+            }
+            if !p.flow.is_empty() {
+                let Some(way) = borrowed::drift(&p.flow, seconds) else { continue };
+                p.rules.carry(way);
             }
             let opacity = if foreign { p.rules.opacity(s, p.obstacle, plane, self.wide) } else { 1. };
             if opacity <= 1. / 255. {
@@ -1450,7 +1515,12 @@ impl Model {
                     _ => Mat4::IDENTITY,
                 };
                 p.away = pose != Mat4::IDENTITY;
-                if !p.away && !sight.as_ref().zip(p.ball).is_none_or(|(sight, ball)| sight.sees(ball)) {
+                if !p.away
+                    && !sight
+                        .as_ref()
+                        .zip(p.ball)
+                        .is_none_or(|(sight, ball)| sight.sees(batch::Ball { at: ball.at + p.rules.way(), ..ball }))
+                {
                     continue;
                 }
                 let mut changed = true;
@@ -1516,6 +1586,12 @@ impl Model {
                         v.uv = p.layer.uv(m.vertices[i].uv, p.scroll * seconds);
                     }
                 }
+                if let Some(veil) = &p.veil {
+                    changed = true;
+                    for (v, &i) in p.vertices.iter_mut().zip(&p.source) {
+                        v.color[3] = m.vertices[i].color[3] * p.rules.gain * opacity * veil.shows(i - p.first, seconds);
+                    }
+                }
                 p.moved = changed;
             }
             match far(p, &globals, eye) {
@@ -1532,11 +1608,8 @@ impl Model {
 // See-through parts of a borrowed arena wait until all their distances are
 // known. The others keep the order of the file.
 fn far(p: &Part, globals: &[Mat4], eye: Vec3) -> Option<f32> {
-    if let Some(sort) = p.rules.sort {
-        Some(borrowed::far(sort, eye))
-    } else {
-        (p.rules.moves() && !p.rules.still()).then(|| globals[p.node].w_axis.truncate().distance(eye))
-    }
+    let turned = || (p.rules.moves() && !p.rules.still()).then(|| globals[p.node].w_axis.truncate().distance(eye));
+    p.rules.far(eye).or_else(turned)
 }
 
 // The triangles of a primitive with its colors as the loader makes them.
@@ -1620,6 +1693,13 @@ fn hero_slot(seat: usize) -> usize {
 fn guard_slot(i: usize) -> usize {
     if i < 2 { 2 + i } else { EXTRA + 1 + i }
 }
+// What broken crates leave in Devil Within.
+const ITEMS: usize = EXTRA + 1 + crate::within::CAST;
+// Jin's other form waits beside every hero, since it takes his place at once.
+fn devil_slot(seat: usize) -> usize {
+    ITEMS + 1 + seat
+}
+const SLOTS: usize = ITEMS + 1 + crate::fight::melee::SEATS;
 
 // The models of the current picture, or of the fight after the versus screen.
 fn cast<'a>(data: &'a Catalog, g: &Session) -> Vec<(usize, &'a str, Outfit<'a>)> {
@@ -1634,12 +1714,17 @@ fn cast<'a>(data: &'a Catalog, g: &Session) -> Vec<(usize, &'a str, Outfit<'a>)>
         return std::iter::once(stage).chain((0..m.seats.len()).map(|i| fighter(i + 1, picks[i]))).collect();
     }
     if g.page == Page::Within
-        && g.tour.is_none()
         && let Some(assets) = &data.within
+        && let Some(room) = g.within.room(assets)
     {
-        let heroes = g.within.heroes.iter().map(|h| (hero_slot(h.seat), assets.jin.file.as_str(), None));
-        let guards = (0..g.within.room.soldiers.len()).map(|i| (guard_slot(i), assets.soldier.file.as_str(), None));
-        return std::iter::once((0, assets.room.file.as_str(), None)).chain(heroes).chain(guards).collect();
+        let actor = |who: usize| assets.actors.get(&g.within.data.fighters[who].code).map_or("", String::as_str);
+        let heroes = g.within.heroes.iter().map(|h| (hero_slot(h.seat), actor(0), None));
+        let foes = g.within.cast.iter().enumerate().map(|(i, who)| (guard_slot(i), actor(*who), None));
+        let devil = g.within.data.devil();
+        let other = g.within.heroes.iter().filter_map(|h| Some((devil_slot(h.seat), actor(devil?), None)));
+        let heroes = heroes.chain(other);
+        let still = [(0, room.file.as_str(), None), (ITEMS, assets.items.as_str(), None)];
+        return still.into_iter().chain(heroes).chain(foes).collect();
     }
     let ranked = match g.page {
         Page::Versus(mode) => mode == crate::Mode::Arcade,
@@ -1665,15 +1750,30 @@ pub struct View {
     story: Option<std::rc::Rc<StoryBanks>>,
     // The arena and four actors. After the numbers of the effects, the
     // further actors of a group in Devil Within.
-    slots: [Option<Model>; 21],
+    slots: [Option<Model>; SLOTS],
     troop: raid_view::Troop,
     studio: mannequin::Studio,
     shade: shade::Shade,
     flashes: flashes::Flashes,
+    // The eye of the last picture and the way it looks.
+    lens: Option<(Vec3, Vec3)>,
 }
 impl View {
+    /// Where the last picture was taken from, if it shows this arena.
+    pub fn lens(&self, arena: &str) -> Option<(Vec3, Vec3)> {
+        self.lens.filter(|_| self.slots[0].as_ref().is_some_and(|m| m.file == arena))
+    }
+    /// Where a moving part of the arena was in it.
+    pub fn place(&self, name: &str) -> Option<Vec3> {
+        self.slots[0].as_ref()?.beacons.iter().find(|b| b.0 == name).map(|b| b.2)
+    }
     fn model(&mut self, slot: usize, file: &str) -> Result<&mut Model> {
         self.dressed(slot, file, None)
+    }
+    // The props in the floor that the landings broke.
+    fn floor(&mut self, data: &Catalog, f: &crate::fight::Fight) -> u32 {
+        let (Some(props), Some(stage)) = (data.combat.props.get(f.arena), data.stages.get(f.arena)) else { return 0 };
+        self.flashes.ground.holes(&stage.file, props, (f.round, f.ticks))
     }
     fn arena(&mut self, data: &Catalog, arena: usize) -> Result<&mut Model> {
         let file = &data.stages[arena].file;
@@ -1695,57 +1795,98 @@ impl View {
         entry.as_mut().context("Missing model")
     }
     fn laboratory(&mut self, assets: &crate::within::Assets, run: &crate::within::Run, s: &mut Scene) -> Result<()> {
-        use crate::within::FLOOR;
+        let (Some(place), Some(room)) = (&run.place, run.room(assets)) else { return Ok(()) };
+        let data = run.data.clone();
         let p = run.me().jin.pos;
         s.tick = run.ticks;
         (s.eye, s.target, s.fov) = run.lens();
-        s.clip = [0.06, 180.];
+        s.clip = [0.06, 400.];
         s.ambient = [0.62, 0.66, 0.71];
-        let room = self.model(0, &assets.room.file)?;
-        for part in &mut room.parts {
-            let name = &room.data.nodes[part.node].name;
-            if name == crate::within::DOOR_NAME {
-                // Frame, glass and logo are separate primitives on one node.
-                // Always offset the rest vertices, even on pause and retry.
-                for (v, &index) in part.vertices.iter_mut().zip(&part.source) {
-                    v.pos[1] = room.data.vertices[index].pos[1] + run.room.door_height();
-                }
-                ensure!(scene::mesh_move(part.id, &part.vertices), "Cannot slide laboratory door");
-            }
-            if !run.room.hidden(name) {
-                s.meshes.push(part.id);
-            }
+        if let Some([r, g, b, near, far]) = room.fog
+            && far > near
+        {
+            // The EVB distances and the scene fog coefficient use millimetres.
+            let slope = -255. / (far - near);
+            s.fog = Some(([r, g, b], [255. - near * slope, slope, 0.]));
+            s.background = Some([r, g, b].map(|v| (255. * v) as u8));
         }
-        if let Some(hit) = run.room.impact {
-            sparks(s, hit, false);
-        }
-        let mut points = [[p.x, FLOOR, p.y]; 2];
-        let mut widest = 0.;
-        for hero in &run.heroes {
-            let actor = self.model(hero_slot(hero.seat), &assets.jin.file)?;
-            let bones = actor.within_pose(&hero.jin, true)?;
-            actor.animate(s, &bones, &[], crate::within::TINTS[hero.seat])?;
-            // The shadow picture reaches from this player to a partner.
-            let gap = hero.jin.pos.distance(p);
-            if gap < 7. && gap > widest {
-                widest = gap;
-                points[1] = [hero.jin.pos.x, FLOOR, hero.jin.pos.y];
-            }
-        }
-        for (i, body) in run.room.soldiers.iter().enumerate() {
-            if body.hp == 0 && body.frame > 75 {
+        let model = self.model(0, &room.file)?;
+        for i in 0..model.parts.len() {
+            let name = model.data.nodes[model.parts[i].node].name.as_str();
+            let arm = name.contains("pendulum") && !name.ends_with("_seat");
+            let piece =
+                place.pieces.iter().find(|q| q.name == name.trim_end_matches("_seat").trim_end_matches("_barrier"));
+            if piece.is_some_and(|q| !q.shown()) {
                 continue;
             }
-            let actor = self.model(guard_slot(i), &assets.soldier.file)?;
-            let bones = actor.within_pose(body, false)?;
-            actor.animate(s, &bones, &[], None)?;
-            let gap = body.pos.distance(p);
-            if body.hp > 0 && gap < 7. && (gap > widest || run.heroes.len() == 1) {
-                widest = gap;
-                points[1] = [body.pos.x, FLOOR, body.pos.y];
+            // A barrier flickers while it comes and goes.
+            if name.ends_with("_barrier") {
+                let crystal = place.pieces.iter().position(|q| name.starts_with(&q.name));
+                let reactor = place.reactor.as_ref();
+                let up = reactor.zip(crystal).and_then(|(r, i)| Some(r.shields[r.crystal(i)?])).unwrap_or(0.);
+                if up <= 0. || up < 1. && (run.ticks % 6) as f32 >= up * 6. {
+                    continue;
+                }
+            }
+            if let Some(q) = piece.filter(|_| model.parts[i].dynamic && crate::within::moves(name)) {
+                let (turn, shift) = if arm { (q.turn, Vec3::ZERO) } else { (Quat::IDENTITY, q.shift) };
+                model.put(i, turn, q.at, shift)?;
+            }
+            s.meshes.push(model.parts[i].id);
+        }
+        // Some of every kind can lie around at once.
+        let items = self.model(ITEMS, &assets.items)?;
+        let mut used = std::collections::BTreeMap::new();
+        for l in &place.loot {
+            let n: &mut usize = used.entry(l.item.model()).or_default();
+            let name = format!("{}_{n}", l.item.model());
+            *n += 1;
+            let hop = (l.age as f32 / 20.).min(1.);
+            let at = l.pos + Vec3::Y * (1.6 * hop * (1. - hop));
+            for i in 0..items.parts.len() {
+                if items.data.nodes[items.parts[i].node].name == name {
+                    items.put(i, Quat::IDENTITY, Vec3::ZERO, at)?;
+                    s.meshes.push(items.parts[i].id);
+                }
             }
         }
-        s.shadow = Some(Shadow { toward: s.lights[0].toward, floor: FLOOR, alpha: 0.55, around: points });
+        if let Some(hit) = run.impact {
+            sparks(s, hit, false);
+        }
+        use glam::Vec3Swizzles;
+        let ground = |at: Vec3| place.floor(at.xz(), at.y - 8., at.y + 0.4).map_or(at.y, |f| f.0);
+        let floor = ground(p);
+        let mut points = [[p.x, floor, p.z]; 2];
+        let mut widest = 0.;
+        // The shadow picture reaches from this player to somebody on the same floor.
+        let mut reach = |at: Vec3| {
+            let gap = at.xz().distance(p.xz());
+            if gap < 7. && gap > widest && (ground(at) - floor).abs() < 0.3 {
+                widest = gap;
+                points[1] = [at.x, floor, at.z];
+            }
+        };
+        let files = |who: usize| assets.actors.get(&data.fighters[who].code).context("missing a fighter");
+        for hero in &run.heroes {
+            let form = data.form(hero);
+            let actor =
+                self.model(if form == 0 { hero_slot(hero.seat) } else { devil_slot(hero.seat) }, files(form)?)?;
+            let bones = actor.within_pose(&hero.jin, &data.fighters[form])?;
+            actor.animate(s, &bones, &[], crate::within::TINTS[hero.seat])?;
+            reach(hero.jin.pos);
+        }
+        for e in &run.foes {
+            if e.body.hp == 0 && e.body.frame > 75 {
+                continue;
+            }
+            let actor = self.model(guard_slot(e.slot), files(e.who)?)?;
+            let bones = actor.within_pose(&e.body, &data.fighters[e.who])?;
+            actor.animate(s, &bones, &[], None)?;
+            if e.body.hp > 0 {
+                reach(e.body.pos);
+            }
+        }
+        s.shadow = Some(Shadow { toward: s.lights[0].toward, floor, alpha: 0.55, around: points });
         Ok(())
     }
 
@@ -1760,7 +1901,9 @@ impl View {
         self.shade.draw(s, sheets, casters)
     }
 
-    fn show(&self, s: &Scene, aspect: f32) {
+    fn show(&mut self, s: &Scene, aspect: f32) {
+        let (eye, target) = (Vec3::from(s.eye), Vec3::from(s.target));
+        self.lens = Some((eye, (target - eye).normalize_or(Vec3::NEG_Z)));
         let mut s = s.clone();
         if let Some(stage) = &self.slots[0] {
             let sight = batch::Sight::new(&s, aspect);
@@ -1822,33 +1965,14 @@ impl View {
         s.lights[1] = Light { toward: [-0.4, 0.44, -0.8], color: [0.23, 0.29, 0.38] };
         if g.page == Page::Within {
             let assets = data.within.as_ref().context("missing Devil Within assets")?;
-            if let Some(tour) = &g.tour {
-                let room = tour.room(assets);
-                s.eye = tour.eye.into();
-                s.target = (tour.eye + tour.forward()).into();
-                s.fov = vertical(76.);
-                s.clip = [0.06, 400.];
-                s.ambient = [0.62, 0.66, 0.71];
-                if let Some([r, g, b, near, far]) = room.fog
-                    && far > near
-                {
-                    // The EVB distances and the scene fog coefficient use millimetres.
-                    let slope = -255. / (far - near);
-                    s.fog = Some(([r, g, b], [255. - near * slope, slope, 0.]));
-                    s.background = Some([r, g, b].map(|v| (255. * v) as u8));
+            // A smaller group than before leaves its models.
+            let used: Vec<_> = cast(data, g).iter().map(|c| c.0).collect();
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                if !used.contains(&i) {
+                    *slot = None;
                 }
-                let model = self.model(0, &room.file)?;
-                s.meshes.extend(model.parts.iter().map(|p| p.id));
-            } else {
-                // A smaller group than before leaves its models.
-                let used: Vec<_> = cast(data, g).iter().map(|c| c.0).collect();
-                for (i, slot) in self.slots.iter_mut().enumerate().skip(EXTRA) {
-                    if !used.contains(&i) {
-                        *slot = None;
-                    }
-                }
-                self.laboratory(assets, &g.within, &mut s)?;
             }
+            self.laboratory(assets, &g.within, &mut s)?;
             self.show(&s, aspect);
             return Ok(s);
         }
@@ -2100,11 +2224,11 @@ impl View {
             s.target = [mid.x, look, mid.y];
             if !preview {
                 let toward = (eye - mid).normalize_or(screen.perp());
-                let panels = self.flashes.ground.panels(f.ticks);
+                let floor = self.floor(data, f);
                 let stage = self.arena(data, g.arena)?;
                 stage.half = (f.players[0].pos - f.players[1].pos).length() * 0.5;
                 stage.wide = borrowed::wide(s.fov, aspect);
-                stage.stage(&mut s, Some((mid, toward)), Wear { panels, ..Wear::new(f) })?;
+                stage.stage(&mut s, Some((mid, toward)), Wear::new(f, floor))?;
             }
             let actors = if let Some((side, clip, t)) = cue
                 && let Some(bank) = data.arcade.scenes.get(f.players[side].fighter).and_then(|s| s.acting.as_ref())
@@ -2300,7 +2424,7 @@ impl View {
             flight::draw(&mut s, &flights);
             if playing || preview {
                 self.flashes.struck(&data.combat.flashes, f.impact, 0.);
-                self.flashes.draw(&data.combat.flashes, &mut s)?;
+                self.flashes.draw(&data.combat.flashes, data.vapor(g.arena), &mut s)?;
             }
         } else if g.page == Page::Rankings {
             let angle = g.time as f32 * 0.0028;
@@ -2348,20 +2472,28 @@ pub(crate) mod tests {
         let mut m = Melee::new(Rule::Teams, ids, [true; 4], data.combat.clone(), 22);
         m.f.difficulty = 4;
         m.f.set_seed(424);
-        for _ in 0..1181 {
-            m.tick(&kumite_sdk::Input::default());
-        }
         g.party.melee = Some(m);
-        // The lens backs into the shop window here and cuts what is before it.
-        for _ in 0..20 {
+        // At times the lens backs into a wall and cuts what is before it.
+        let mut cut = 0;
+        for t in 0..6000 {
             g.party.melee.as_mut().unwrap().tick(&kumite_sdk::Input::default());
+            if t % 5 != 0 {
+                continue;
+            }
             let s = view.draw(&data, &g, 16. / 9.)?;
-            assert!(s.clip[0] > 0.25, "the lens is not at the wall");
+            if s.clip[0] <= 0.25 {
+                continue;
+            }
+            cut += 1;
             let wide = |p: &&Part| p.ball.is_some_and(|b| b.radius > 60.) && p.rules.steady();
             let city: Vec<_> = view.slots[0].as_ref().unwrap().parts.iter().filter(wide).map(|p| p.id).collect();
             assert!(city.len() > 3, "{} wide parts", city.len());
             assert!(city.iter().all(|id| s.meshes.contains(id)), "a part of the city is gone");
+            if cut == 20 {
+                break;
+            }
         }
+        assert!(cut > 0, "the lens is never at a wall");
         Ok(())
     }
 
@@ -2377,60 +2509,63 @@ pub(crate) mod tests {
         Ok(Some(Catalog::load()?))
     }
 
+    // A run at the first place of a stage, or of a room.
+    fn campaign(data: &Catalog, crew: [crate::within::Crew; 4], stage: usize, room: &str) -> Result<Session> {
+        use crate::within::{Progress, Run};
+        let assets = data.within.as_ref().context("missing Devil Within")?;
+        let mut run = Run::group(crew, Run::read(assets).context("no fighters")?);
+        ensure!(run.begin(Progress { stage, room: room.into(), ..Default::default() }), "no room {room}");
+        Ok(Session { page: Page::Within, within: run, ..Default::default() })
+    }
+
     #[test]
-    fn all_campaign_rooms_load_without_the_laboratory_encounter() -> Result<()> {
-        use kumite_sdk::{Input, Key, button};
+    fn all_campaign_rooms_draw_with_their_people() -> Result<()> {
+        use crate::within::Crew;
         let Some(data) = disc_catalog()? else { return Ok(()) };
         let assets = data.within.as_ref().context("missing Devil Within")?;
-        let mut g = Session { cursor: 7, ..Default::default() };
+        let alone = [Crew::Player, Crew::Nobody, Crew::Nobody, Crew::Nobody];
         let mut view = View::default();
-        let key = |k| Input { keys: vec![(0, k)], ..Default::default() };
-        // Past the game for several players.
-        g.tick(&data, &key(Key::Right));
-        assert!(g.coop && g.tour.is_none());
-        g.tick(&data, &key(Key::Right));
-        g.tick(&data, &key(Key::Start));
-        assert_eq!(g.page, Page::Within);
         let mut count = 0;
         for (stage, level) in assets.stages.iter().enumerate() {
-            for (area, room) in level.rooms.iter().enumerate() {
-                let t = g.tour.as_ref().context("expected a free camera")?;
-                assert_eq!((t.stage, t.area), (stage, area));
-                assert_eq!(t.eye, Vec3::from(room.start) + Vec3::Y * 1.65);
+            for room in &level.rooms {
+                let mut g = campaign(&data, alone, stage, room.id())?;
+                while !view.prepare(&data, &g)? {}
+                for _ in 0..90 {
+                    g.within_tick(&Default::default());
+                }
                 let scene = view.draw(&data, &g, 4. / 3.)?;
-                assert!(scene.meshes.len() > 1 && scene.meshes.iter().all(|id| *id < 4096));
-                assert!(view.slots[1..].iter().all(Option::is_none));
-                let m = view.slots[0].as_ref().unwrap();
-                assert_eq!(m.file, room.file);
-                let markers =
-                    m.data.nodes.iter().filter(|n| n.parent.is_some_and(|p| m.data.nodes[p].name == "enemies")).count();
-                assert_eq!(markers, room.enemies, "{}", room.file);
-                assert_eq!(scene.fog.is_some(), room.fog.is_some());
-                assert!(scene.target.iter().all(|v| v.is_finite()));
-                g.tick(&data, &key(Key::Button(1)));
+                assert!(scene.meshes.len() > 1, "{}", room.file);
+                assert_eq!(view.slots[0].as_ref().map(|m| m.file.as_str()), Some(room.file.as_str()));
+                assert_eq!(scene.fog.is_some(), room.fog.is_some_and(|f| f[4] > f[3]));
+                assert!(scene.target.iter().chain(&scene.eye).all(|v| v.is_finite()));
+                let ids: std::collections::BTreeSet<_> = scene.meshes.iter().collect();
+                assert_eq!(ids.len(), scene.meshes.len(), "{}", room.file);
                 count += 1;
             }
         }
         assert_eq!(count, 37);
-        let first = &assets.stages[0].rooms[0];
-        let eye = Vec3::from(first.start) + Vec3::Y * 1.65;
-        assert_eq!(g.tour.as_ref().unwrap().eye, eye);
-        g.tick(&data, &Input { pads: [button::UP, 0, 0, 0], ..Default::default() });
-        let moved = g.tour.as_ref().unwrap().eye;
-        assert!(moved.x < eye.x && moved.y == eye.y);
-        g.tick(&data, &key(Key::Start));
-        assert_eq!(g.tour.as_ref().unwrap().eye, eye);
-        g.tick(&data, &key(Key::Button(0)));
-        let t = g.tour.as_ref().unwrap();
-        assert_eq!((t.stage, t.area), (4, 8));
-        assert_eq!(g.within.ticks, 0);
-        g.tick(&data, &key(Key::Back));
-        assert_eq!(g.page, Page::Menu);
-        g.tick(&data, &key(Key::Right));
-        assert!(g.tour.is_none());
-        g.tick(&data, &key(Key::Start));
-        assert_eq!(g.page, Page::Within);
-        assert!(view.draw(&data, &g, 4. / 3.)?.meshes.iter().any(|id| *id >= 4096));
+        Ok(())
+    }
+
+    #[test]
+    fn every_fighter_of_the_campaign_has_a_motion_for_all_he_does() -> Result<()> {
+        use crate::within::{Body, Run, tests::Action};
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        let assets = data.within.as_ref().context("missing Devil Within")?;
+        let all = Run::read(assets).context("no fighters")?;
+        for who in &all.fighters {
+            let mut view = View::default();
+            let model = view.model(1, &assets.actors[&who.code])?;
+            let strikes = (0..who.blows.len() as u8).map(Action::Strike);
+            for action in Action::ALL.into_iter().chain(strikes) {
+                for frame in [0, 20, 60] {
+                    let mut body = Body::new(Vec3::ZERO, Vec2::Y, 1, false);
+                    body.set(action);
+                    body.frame = frame;
+                    model.within_pose(&body, who).with_context(|| format!("{} {action:?} {frame}", who.code))?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -2474,46 +2609,36 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn laboratory_door_and_actor_clips_survive_the_pak_round_trip() -> Result<()> {
-        use crate::within::DOOR_NAME;
-        use kumite_sdk::{Input, button};
+    fn loose_parts_of_a_room_follow_their_pieces() -> Result<()> {
+        use crate::within::Crew;
         let Some(data) = disc_catalog()? else { return Ok(()) };
+        let alone = [Crew::Player, Crew::Nobody, Crew::Nobody, Crew::Nobody];
         let mut view = View::default();
-        let mut g = Session { page: Page::Within, ..Default::default() };
-        let mut step = |pad: u16, frames: usize| -> Result<f32> {
-            for _ in 0..frames {
-                g.within_tick(&Input { pads: [pad, 0, 0, 0], ..Default::default() });
+        // Egypt has platforms that move by themselves.
+        let mut g = campaign(&data, alone, 2, "egy_A_003")?;
+        let mut far = 0_f32;
+        for _ in 0..12 {
+            for _ in 0..50 {
+                g.within_tick(&Default::default());
             }
-            let scene = view.draw(&data, &g, 4. / 3.)?;
-            let room = view.slots[0].as_ref().unwrap();
-            let mut count = 0;
-            for part in &room.parts {
-                if room.data.nodes[part.node].name != DOOR_NAME {
+            view.draw(&data, &g, 4. / 3.)?;
+            let room = view.slots[0].as_ref().context("no room")?;
+            let place = g.within.place.as_ref().context("no place")?;
+            for part in room.parts.iter().filter(|p| p.dynamic) {
+                let name = &room.data.nodes[part.node].name;
+                let Some(piece) =
+                    place.pieces.iter().find(|p| p.name == *name && p.turn == Quat::IDENTITY && p.shown())
+                else {
                     continue;
-                }
-                assert!(scene.meshes.contains(&part.id));
-                assert!(!part.vertices.is_empty());
+                };
+                far = far.max(piece.shift.length());
                 for (v, &i) in part.vertices.iter().zip(&part.source) {
-                    let dy = v.pos[1] - room.data.vertices[i].pos[1];
-                    assert!((dy - g.within.room.door_height()).abs() < 0.00001);
+                    let moved = Vec3::from(v.pos) - Vec3::from(room.data.vertices[i].pos);
+                    assert!(moved.distance(piece.shift) < 0.001, "{name}");
                 }
-                count += 1;
             }
-            assert_eq!(count, 3);
-            Ok(g.within.room.door_height())
-        };
-        step(button::UP, 60)?;
-        step(button::LEFT, 60)?;
-        assert_eq!(step(button::UP, 60)?, 0.);
-        let middle = step(button::UP | 1, 23)?;
-        assert!((0.5..2.).contains(&middle));
-        assert_eq!(step(0, 0)?, middle);
-        assert_eq!(step(button::UP, 217)?, 4.6);
-        step(button::RIGHT, 60)?;
-        step(button::TAG | button::UP, 38)?;
-        step(button::TAG | button::UP, 65)?;
-        step(button::TAG | 1, 11)?;
-        assert!(g.within.me().locked.is_some());
+        }
+        assert!(far > 1., "nothing moved: {far}");
         Ok(())
     }
 
@@ -2521,9 +2646,10 @@ pub(crate) mod tests {
     fn blending_the_bones_first_moves_every_vertex_alike() -> Result<()> {
         let Some(data) = disc_catalog()? else { return Ok(()) };
         let mut view = View::default();
-        let actor = view.model(1, &data.within.as_ref().context("missing Devil Within")?.jin.file)?;
-        let run = crate::within::Run::default();
-        let bones = actor.within_pose(&run.heroes[0].jin, true)?;
+        let actor = view.model(1, &data.within.as_ref().context("missing Devil Within")?.actors["jin"])?;
+        let run = crate::within::Run::read(data.within.as_ref().context("no campaign")?).context("no fighters")?;
+        let jin = crate::within::Body::new(Vec3::ZERO, Vec2::Y, 1, false);
+        let bones = actor.within_pose(&jin, run.hero())?;
         let m = &actor.data;
         for p in &mut actor.parts {
             skin(&mut p.vertices, &p.source, m, &bones)?;
@@ -2543,28 +2669,29 @@ pub(crate) mod tests {
 
     #[test]
     fn a_full_group_enters_the_laboratory_and_leaves_no_models_behind() -> Result<()> {
-        use crate::within::{Crew, Run};
+        use crate::within::Crew;
         let Some(data) = disc_catalog()? else { return Ok(()) };
         let mut view = View::default();
         let crew = [Crew::Player, Crew::Computer, Crew::Computer, Crew::Computer];
-        let mut g = Session { page: Page::Within, within: Run::group(crew), ..Default::default() };
+        let mut g = campaign(&data, crew, 0, "lab_A_001")?;
         let mut loads = 0;
         while !view.prepare(&data, &g)? {
             loads += 1;
         }
-        // The room, four heroes and five guards.
-        assert_eq!(loads, 10);
+        // The room, what crates hold, four heroes in both forms and the guards.
+        let all = 10 + g.within.cast.len();
+        assert_eq!(loads, all);
         let scene = view.draw(&data, &g, 4. / 3.)?;
-        assert_eq!(view.slots.iter().flatten().count(), 10);
+        assert_eq!(view.slots.iter().flatten().count(), all);
         let ids: std::collections::BTreeSet<_> = scene.meshes.iter().collect();
         assert_eq!(ids.len(), scene.meshes.len());
-        for (slot, model) in view.slots.iter().enumerate().skip(1) {
-            let shown = model.iter().flat_map(|m| &m.parts).filter(|p| ids.contains(&p.id)).count();
-            assert_eq!(shown > 0, model.is_some(), "slot {slot}");
+        for seat in 0..4 {
+            let model = view.slots[hero_slot(seat)].as_ref().context("no hero")?;
+            assert!(model.parts.iter().any(|p| ids.contains(&p.id)), "seat {seat}");
         }
-        g.within = Run::default();
+        g = campaign(&data, [Crew::Player, Crew::Nobody, Crew::Nobody, Crew::Nobody], 0, "lab_A_006")?;
         view.draw(&data, &g, 4. / 3.)?;
-        assert_eq!(view.slots.iter().flatten().count(), 4);
+        assert_eq!(view.slots.iter().flatten().count(), 4 + g.within.cast.len());
         Ok(())
     }
 
@@ -2656,9 +2783,14 @@ pub(crate) mod tests {
             let count =
                 |wear: &Wear, state| stage.parts.iter().filter(|p| p.state == state && wear.shows(state)).count();
             for k in 0..props.len() as u8 {
-                // Some things of the second disc have one state only. They
-                // vanish in a cloud of pieces or get a crack.
-                let has = |state| arena < crate::ARENAS || stage.parts.iter().any(|p| p.state == state);
+                // Some things have one state only. They vanish, leave a cloud
+                // of pieces or get a crack.
+                let has = |state| stage.parts.iter().any(|p| p.state == state);
+                if arena < crate::ARENAS {
+                    let prop = &props[usize::from(k)];
+                    let named = [!prop.intact.is_empty(), !prop.broken.is_empty()];
+                    assert_eq!([has(State::Intact(k)), has(State::Broken(k))], named, "arena {arena}, prop {k}");
+                }
                 let both = [has(State::Intact(k)), has(State::Broken(k))];
                 let piece = |p: &Part| matches!(p.state, State::Piece(_, pieces) if pieces & (1 << k) != 0);
                 assert!(both[0] || both[1] || stage.parts.iter().any(piece), "arena {arena}, prop {k}");
@@ -2668,6 +2800,49 @@ pub(crate) mod tests {
                     assert_eq!(shown, [!broken && both[0], broken && both[1], false], "arena {arena}, prop {k}");
                 }
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn falls_break_the_floor_of_the_disc_and_the_picture_shows_it() -> Result<()> {
+        use crate::fight::{Fight, Mode};
+        let Some(data) = disc_catalog()? else { return Ok(()) };
+        for arena in [6, 7, 8, 9] {
+            let props = &data.combat.props[arena];
+            assert!(props.iter().any(|p| p.floor), "arena {arena}");
+            let mut open = 0;
+            for round in 0..12 {
+                let ids = [round, (round + 7) % 33];
+                let mut view = View::default();
+                let fight = Fight::new(Mode::Demo, ids, data.combat.clone(), arena);
+                let picks = ids.map(|id| crate::Pick { id, costume: 0 });
+                let mut g = Session { page: Page::Battle, arena, picks, game: Some(fight), ..Default::default() };
+                for t in 0..3000 {
+                    let f = g.game.as_mut().context("no fight")?;
+                    f.tick(&kumite_sdk::Input::default());
+                    let f = f.clone();
+                    // A landing shows from the next picture on.
+                    let shown = view.floor(&data, &f);
+                    let s = view.draw(&data, &g, 16. / 9.)?;
+                    open = shown;
+                    assert!(t > 0 || open == 0, "arena {arena} starts broken");
+                    let stage = view.slots[0].as_ref().context("no stage")?;
+                    let drawn = |state: State| stage.parts.iter().any(|p| p.state == state && s.meshes.contains(&p.id));
+                    for k in (0..props.len() as u8).filter(|k| props[usize::from(*k)].floor) {
+                        let hidden = if open & 1 << k == 0 { State::Broken(k) } else { State::Intact(k) };
+                        assert!(!drawn(hidden), "arena {arena}, prop {k}, tick {t}");
+                    }
+                    if open != 0 {
+                        println!("arena {arena}: {open:b} on tick {t} of {ids:?}");
+                        break;
+                    }
+                }
+                if open != 0 {
+                    break;
+                }
+            }
+            assert!(open != 0, "nothing breaks the floor of arena {arena}");
         }
         Ok(())
     }

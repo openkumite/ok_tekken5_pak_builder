@@ -133,6 +133,7 @@ fn play(book: &Book, start: &Tape, keys: &[Key], crouched: bool, distance: u16) 
     let mut way = 0;
     let mut fresh = 0;
     let mut pressed = false;
+    let mut last = 0;
     for (i, &key) in keys.iter().enumerate() {
         match key {
             Key::Neutral => {
@@ -159,7 +160,15 @@ fn play(book: &Book, start: &Tape, keys: &[Key], crouched: bool, distance: u16) 
                 let mut best: Option<Tape> = None;
                 let waits = if pressed { 5..=60 } else { 0..=0u8 };
                 let mut good = 0;
-                for wait in waits {
+                // Some strings want the direction of the press before again,
+                // which the list does not repeat.
+                let again = (way == 0 && last != 0).then_some(last);
+                for (way, wait) in
+                    [Some(way), again].into_iter().flatten().flat_map(|w| waits.clone().map(move |t| (w, t)))
+                {
+                    if best.as_ref().is_some_and(|b: &Tape| b.pads.last().is_some_and(|p| p.0 != way | buttons)) {
+                        break;
+                    }
                     let mut t = tape.clone();
                     if wait > 0 {
                         t.add(if crouched && !pressed { DOWN } else { 0 }, wait, 0);
@@ -183,6 +192,7 @@ fn play(book: &Book, start: &Tape, keys: &[Key], crouched: bool, distance: u16) 
                     tape.add(way | buttons, 4, fresh + 1);
                     tape
                 });
+                last = tape.pads.last().map_or(0, |p| p.0 & !15);
                 (way, fresh, pressed) = (0, 0, true);
             }
         }

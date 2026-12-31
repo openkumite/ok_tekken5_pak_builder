@@ -8,8 +8,9 @@ use crate::book::{
 };
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::Vfs;
+pub use ok_tekken5_converter::archive::u32_at;
 use ok_tekken5_converter::{
-    archive::{Disc, sections, u32_at},
+    archive::{Disc, sections},
     arena,
     character::FIGHTERS,
     helpers, lz,
@@ -23,7 +24,7 @@ const SIZES: [usize; 19] = [80, 4, 12, 12, 2, 24, 24, 4, 8, 0, 0, 76, 2, 8, 4, 2
 fn h(data: &[u8], at: usize) -> Result<u16> {
     Ok(u16::from_le_bytes(*data.get(at..).and_then(|v| v.first_chunk()).context("truncated halfword")?))
 }
-fn index(data: &[u8], at: usize) -> Result<usize> {
+pub fn index(data: &[u8], at: usize) -> Result<usize> {
     Ok(u32_at(data, at)? as usize)
 }
 fn file(disc: &Disc, id: u32) -> Result<Vec<u8>> {
@@ -200,12 +201,15 @@ impl<'a> List<'a> {
         Ok(self.offensive(next)?.then_some(to))
     }
     fn button_edge(&self, c: &[u8]) -> Result<bool> {
-        let code = u32_at(c, 0)?;
-        if code >> 20 != 0x200 || h(c, 2)? & 15 == 0 || h(c, 0)? > 0x3ff || h(c, 8)? >= 0x8000 {
+        Ok(u32_at(c, 0)? >> 20 == 0x200 && self.edge(c)?)
+    }
+    fn edge(&self, c: &[u8]) -> Result<bool> {
+        if h(c, 2)? & 15 == 0 || h(c, 0)? > 0x3ff || h(c, 8)? >= 0x8000 {
             return Ok(false);
         }
         let q = index(c, 4)?;
-        if q == 0 {
+        // Codes with the top bit set are commands and always pass.
+        if q == 0 || self.requirements(q)?.iter().all(|r| r.0 >= 0x8000 || *r == (141, self.1)) {
             return Ok(true);
         }
         match h(self.row(1, q)?, 0)? {
@@ -215,7 +219,8 @@ impl<'a> List<'a> {
             141 => Ok(!self.parries(self.row(11, index(c, 8)?)?)?.is_empty()),
             // The standing jump-punch edge has a second variant that also
             // requires condition 55. Only select the ordinary route here.
-            149 if h(c, 0)? & 0x380 != 0 => Ok(h(self.row(1, q + 1)?, 0)? == 321),
+            149 => Ok(self.requirements(q)?.as_slice() == [(149, 0)]
+                || h(c, 0)? & 0x380 != 0 && h(self.row(1, q + 1)?, 0)? == 321),
             _ => Ok(false),
         }
     }
@@ -265,28 +270,56 @@ impl<'a> List<'a> {
         }
         Ok(h(m, 8)? & 0xc000 == 0x4000 || self.preparation(m)?.is_some() || self.automatic(id, m)?.is_some())
     }
+    // The first entry that holds is taken. One with no condition keeps
+    // what is listed after it back as long as its window is open. Some clips
+    // lead to themselves for just that.
+    fn opens(&self, from: &[u8], c: &[u8], after: &mut u16) -> Result<u16> {
+        let (first, to) = (h(c, 16)?, h(c, 8)?);
+        if u32_at(c, 0)? == 0
+            && index(c, 4)? == 0
+            && to < 0x8000
+            && first <= after.saturating_add(1)
+            && (h(c, 20)? <= first || std::ptr::eq(self.row(11, usize::from(to))?.as_ptr(), from.as_ptr()))
+        {
+            *after = (*after).max(h(c, 18)?);
+        }
+        Ok(first.max(after.saturating_add(1).min(255)))
+    }
     fn links(&self, from: &[u8]) -> Result<Vec<Link>> {
         let mut links = vec![];
+        let mut after = 0;
         for c in self.cancels(from)? {
-            if !self.button_edge(c)? {
+            let open = self.opens(from, c, &mut after)?;
+            // 0x200 asks for all of the buttons and 0x100 for any.
+            let any = u32_at(c, 0)? >> 20 == 0x100;
+            if !(any && self.edge(c)?) && !self.button_edge(c)? {
                 continue;
             }
-            let buttons = h(c, 2)? & 15;
+            let all = h(c, 2)? & 15;
             let directions = h(c, 0)?;
             let to = h(c, 8)?;
             let m = self.row(11, usize::from(to))?;
             if !self.playable(to, m)? {
                 continue;
             }
-            let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
+            let (first, last, switch) = (if after == 0 { h(c, 16)? } else { open }, h(c, 18)?, h(c, 20)?);
             if first > last || last > 255 || switch > 255 {
                 continue;
             }
-            let link = Link { buttons, directions, first, last, switch, to };
-            if !links.iter().any(|l: &Link| {
-                l.buttons == buttons && l.directions == directions && l.first == first && l.last == last
-            }) {
-                links.push(link);
+            let single = [1, 2, 4, 8].into_iter().filter(|b| any && all & b != 0 && all != *b);
+            for buttons in std::iter::once(all).chain(single) {
+                let link = Link { buttons, directions, first, last, switch, to };
+                let same =
+                    |l: &Link| l.buttons == buttons && l.directions == directions && l.first == first && l.last == last;
+                if links.iter().any(same) {
+                    continue;
+                }
+                // Up starts a jump before the buttons arrive, so that an
+                // entry for it is not hidden by one for any direction.
+                let up = directions != 0 && directions & !0x380 == 0;
+                let hides = |l: &Link| up && l.buttons == buttons && l.directions == 0;
+                let place = links.iter().position(hides).unwrap_or(links.len());
+                links.insert(place, link);
             }
         }
         Ok(links)
@@ -667,13 +700,14 @@ impl<'a> List<'a> {
         Ok((self.resolve(h(end, 8)?)?, h(end, 20)?))
     }
     // The common poses on the floor have rules of their own, and the side
-    // walks belong to standing, except for Kuma on four legs and the slow
-    // steps of Feng's Hypnotist.
+    // walks belong to standing, except for Kuma on four legs, the slow steps
+    // of Feng's Hypnotist, Lei's drunken walk and the walk of Xiaoyu's Phoenix.
     fn ordinary(&self, id: u16) -> Result<bool> {
         let name = self.name(self.row(11, usize::from(id))?)?;
         Ok(id == h(self.0, 0x1c)?
             || name.contains("dwKAM")
-            || name.contains("WALK") && !name.contains("_4WALK") && !name.contains("WALKCp")
+            || name.contains("WALK")
+                && !["_4WALK", "WALKCp", "_suiWALK", "_SpWALK"].iter().any(|own| name.contains(own))
             || name == "Hw_sKAMR00_")
     }
     // An idle loop with commands of its own, e.g. Lei's animals.
@@ -818,51 +852,120 @@ impl<'a> List<'a> {
         }
         Ok(out)
     }
-    // Hwoarang's jumping left kick keeps its clock on contact. Conditions
-    // 40 and 41 both select the same landing, while a miss stays on the
-    // original motion. Require the pair before treating them alike.
-    fn contact_landing(&self, m: &[u8]) -> Result<Option<Link>> {
-        if h(m, 68)? == 0 || !self.name(m)?.starts_with("Hw_jplk00F") {
+    // Requirement 40 holds after a hit, 41 after a guarded blow and 103 after a
+    // counter hit, whose own moves come first in the list. 48 and 49
+    // always come as a pair, 71 is an opponent who stands, and codes with the
+    // top bit set are commands. A switch with another requirement is left out.
+    fn contact(&self, c: &[u8]) -> Result<u8> {
+        let (code, q) = (u32_at(c, 0)?, index(c, 4)?);
+        let button = code >> 20 == 0x200 && h(c, 2)? & 15 != 0 && h(c, 0)? <= 0x3ff;
+        if q == 0 || h(c, 8)? >= 0x8000 || !(code <= 0x3ff || button) {
+            return Ok(0);
+        }
+        let mut on = 0;
+        for (code, _) in self.requirements(q)? {
+            match code {
+                40 => on |= crate::book::HIT,
+                41 => on |= crate::book::GUARDED,
+                103 => on |= crate::book::COUNTER,
+                0 | 48 | 49 | 71 | 0x8000.. => {}
+                _ => return Ok(0),
+            }
+        }
+        Ok(on)
+    }
+    // Codes up to 0x3ff ask for a direction, those with a digit above bit 20
+    // for buttons that are held and above bit 24 for some that are not.
+    fn held(&self, c: &[u8]) -> Result<Option<(u8, u16)>> {
+        let (code, q) = (u32_at(c, 0)?, index(c, 4)?);
+        let open = q == 0 || self.requirements(q)?.iter().all(|r| r.0 >= 0x8000);
+        if code == 0 || code & !0xff0_03ff != 0 || h(c, 8)? >= 0x8000 || !open {
             return Ok(None);
         }
-        let mut conditions = BTreeMap::new();
+        Ok(match ((code >> 20) as u16 & 15, (code >> 24) as u16 & 15) {
+            (buttons, 0) => Some((crate::book::HELD, buttons)),
+            (0, buttons) => Some((crate::book::RELEASED, buttons)),
+            _ => None,
+        })
+    }
+    // Whether the clock goes on in the next clip instead of starting again.
+    // Only the first of these modes does so in a different animation.
+    fn keeps(&self, from: &[u8], c: &[u8]) -> Result<bool> {
+        let row = self.table(7)?.as_chunks::<4>().0.get(index(c, 12)?);
+        let mode = row.map_or(0, |p| u32::from_le_bytes(*p));
+        let same = h(from, 8)? == h(self.row(11, usize::from(h(c, 8)?))?, 8)?;
+        Ok(mode & 0x2_0600 == 0x400 && (mode & 15 == 1 || same))
+    }
+    // Where a blow leads once it has landed: to a recovery of its own, or to
+    // the part of the move that has the next command.
+    fn landings(&self, id: u16, m: &[u8]) -> Result<Vec<crate::book::Landing>> {
+        let mut out: Vec<crate::book::Landing> = vec![];
+        let active = h(m, 68)?;
+        let charge = self.charge(m)?.map(|l| l.to);
+        let mut after = 0;
         for c in self.cancels(m)? {
+            let open = self.opens(m, c, &mut after)?;
+            let held = self.held(c)?;
+            let (on, buttons) = match self.contact(c)? {
+                0 => held.unwrap_or_default(),
+                on => (on, h(c, 2)? & 15),
+            };
             let to = h(c, 8)?;
-            let q = index(c, 4)?;
-            if u32_at(c, 0)? != 0 || q == 0 || to >= 0x8000 || h(self.row(11, usize::from(to))?, 68)? != 0 {
+            let (first, last, switch) = (if after == 0 { h(c, 16)? } else { open }, h(c, 18)?, h(c, 20)?);
+            if on == 0 || to == id || first > last || last > 255 || switch > 255 {
                 continue;
             }
-            let test = h(self.row(1, q)?, 0)?;
-            if !matches!(test, 40 | 41) || h(self.row(1, q + 1)?, 0)? != 321 {
+            let target = self.row(11, usize::from(to))?;
+            if h(target, 68)? != 0 && !self.offensive(target)? {
                 continue;
             }
-            let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
-            let mask = conditions.entry((to, first, last, switch)).or_insert(0u8);
-            *mask |= 1 << (test - 40);
-            if *mask == 3 {
-                return Ok(Some(Link { buttons: 0, directions: 0, first, last, switch, to }));
+            if held.is_some() {
+                // A clip without a blow has to lead to one.
+                let goal = self.exit(to, target)?.0;
+                let leads = h(target, 68)? != 0 || !self.links(target)?.is_empty() || goal != 0;
+                // The demonstration of the Drop Kick shows that a clip
+                // without a blow is not cut short to its own ending, and
+                // that turned fighters do not crouch first.
+                let early = active == 0 && (self.exit(id, m)?.0 == to || goal == h(self.0, 0x20)?);
+                // Shared clips without one are the steps of `Footwork`.
+                let shared = h(target, 68)? == 0 && h(target, 8)? & 0x8000 != 0;
+                if early || shared || charge == Some(to) || !self.playable(to, target)? || !leads {
+                    continue;
+                }
+            } else if active == 0 || last < active {
+                continue;
+            }
+            let input = Link { buttons, directions: h(c, 0)?, first, last, switch, to };
+            let same = |l: &&mut crate::book::Landing| {
+                let i = l.input;
+                (l.on < crate::book::HELD) == (on < crate::book::HELD)
+                    && (on < crate::book::HELD || l.on == on)
+                    && (i.to, i.buttons, i.directions, i.first, i.last) == (to, buttons, input.directions, first, last)
+            };
+            match out.iter_mut().find(same) {
+                Some(l) => l.on |= on,
+                None => out.push(crate::book::Landing { on, keep: self.keeps(m, c)?, input }),
             }
         }
-        Ok(None)
+        Ok(out)
     }
     // Zero-input cancels can continue a single animation through several
     // hit records, or start another motion without a new button edge.
     fn automatic(&self, id: u16, m: &[u8]) -> Result<Option<Link>> {
         for c in self.cancels(m)? {
             let code = u32_at(c, 0)?;
-            if code != 0 || index(c, 4)? != 0 {
+            // Codes with the top bit set are commands and always pass.
+            if code != 0 || self.requirements(index(c, 4)?)?.iter().any(|r| r.0 < 0x8000) && index(c, 4)? != 0 {
                 continue;
             }
             let to = h(c, 8)?;
             let (first, last, switch) = (h(c, 16)?, h(c, 18)?, h(c, 20)?);
-            // A single unconditional switch tick also links parts of
-            // multi-hit moves. The block 7 parameter index varies by fighter.
-            // A clip without a blow has no contact to wait for.
-            let sure = last == switch && (first == last || h(m, 68)? == 0);
-            if !(sure || matches!(index(c, 12)?, 9 | 13 | 14 | 32 | 33)) {
+            // The window is open on the switch tick, and nothing else is
+            // asked for. The parameter index varies by fighter.
+            if last != switch && !matches!(index(c, 12)?, 9 | 13 | 14 | 32 | 33) {
                 continue;
             }
-            if to >= 0x8000 || to == id || switch == 0 || first > last || switch < h(m, 68)? || switch > 255 {
+            if to >= 0x8000 || to == id || switch == 0 || first > last || switch > 255 {
                 continue;
             }
             let target = self.row(11, usize::from(to))?;
@@ -871,7 +974,9 @@ impl<'a> List<'a> {
             let stance = h(target, 68)? == 0
                 && ((self.name(m)? == "Hw_kakerkE" && h(m, 8)? == h(target, 8)?)
                     || (self.name(m)? == "Hw_sr_midk" && self.name(target)? == "Hw_sr_midkE"));
-            if !stance && !self.offensive(target)? {
+            // After a miss Law keeps the second part of the Dragon Knuckle.
+            let more = h(m, 68)? != 0 && h(target, 68)? == 0 && first == last && !self.links(target)?.is_empty();
+            if !stance && !more && !self.offensive(target)? {
                 continue;
             }
             return Ok(Some(Link { buttons: 0, directions: 0, first, last, switch, to }));
@@ -1648,7 +1753,7 @@ impl Source<'_> {
                 let usual: Vec<_> = m.links.drain(..).filter(new).collect();
                 m.links = links.into_iter().chain(usual).collect();
             }
-            for link in m.links.iter().chain(&m.automatic).chain(&m.on_contact) {
+            for link in m.links.iter().chain(&m.automatic).chain(m.landings.iter().map(|l| &l.input)) {
                 todo.push_back((link.to, Some(at(link.switch.max(1)))));
             }
             let finish = at(m.end);
@@ -1800,10 +1905,10 @@ impl Source<'_> {
         for step in &mut steps {
             remap(&mut step.input);
         }
-        let mut on_contact = l.contact_landing(m)?;
-        if let Some(link) = &mut on_contact {
-            remap(link);
-        }
+        let mut landings = l.landings(id, m)?;
+        // The steps in a stance have their own rules.
+        landings.retain(|l| l.on < crate::book::HELD || !steps.iter().any(|s| s.input.to == l.input.to));
+        landings.iter_mut().for_each(|l| remap(&mut l.input));
         let mut automatic = l.automatic(id, m)?;
         if let Some(link) = &mut automatic {
             remap(link);
@@ -1819,7 +1924,12 @@ impl Source<'_> {
             if to == h(l.0, 0x20)? || l.neutral(to)? && l.posture(to)? {
                 (end, rest) = (switch.max(last + 1), to);
             } else if to != id && l.neutral(to)? && !l.ordinary(to)? {
-                let switch = switch.saturating_sub(1).max(last);
+                // Something held on the pad is looked at first.
+                let asks = landings.iter().any(|l| {
+                    let i = l.input;
+                    l.on >= crate::book::HELD && i.switch == switch && (i.first..=i.last).contains(&switch)
+                });
+                let switch = switch.saturating_sub(u16::from(!asks)).max(last);
                 automatic = Some(Link { buttons: 0, directions: 0, first: switch, last: switch, switch, to });
             }
         }
@@ -1874,7 +1984,7 @@ impl Source<'_> {
             damage: u8::try_from(index(hit, 4)?).unwrap_or(0),
             links,
             charge,
-            on_contact,
+            landings,
             steps,
             automatic,
             rest,
@@ -2607,7 +2717,8 @@ impl Source<'_> {
             todo.extend(strike.links.iter().map(|l| l.to));
             todo.extend(strike.steps.iter().map(|step| step.input.to));
             todo.extend(strike.parries.iter().map(|p| p.to));
-            for link in [strike.automatic, strike.charge, strike.on_contact].into_iter().flatten() {
+            todo.extend(strike.landings.iter().map(|l| l.input.to));
+            for link in [strike.automatic, strike.charge].into_iter().flatten() {
                 todo.push_back(link.to);
             }
             if strike.rest != 0 && !states.contains_key(&strike.rest) {
@@ -2902,7 +3013,8 @@ pub fn add(
         let wall = s.get(15).context("no collision section")?;
         arenas.push(if s.get(16) == Some(wall) { vec![] } else { walls(wall)? });
         let glb = files.read(&format!("t5/arenas/{i:02}.glb"))?;
-        props.push(crate::props::read(i as usize, &glb).with_context(|| format!("reading props of arena {i}"))?);
+        let places = s.get(6).context("no break scripts")?;
+        props.push(crate::props::read(places, wall, &glb).with_context(|| format!("reading props of arena {i}"))?);
     }
     if within.is_none() {
         for (n, book) in fighters.drain(..).enumerate() {

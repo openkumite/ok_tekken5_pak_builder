@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 17;
+pub const VERSION: u32 = 20;
 
 // Fighter samples and shared effects use separate banks on the disc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -115,14 +115,16 @@ pub struct Combat {
     pub flashes: Flashes,
 }
 
-// One breakable object by the wall. The scene holds both states at the
-// same place, so the IDs name the parts to draw before and after impact.
+// One breakable object by the wall or in the floor. The scene holds both
+// states at the same place, so the IDs name the parts to draw before and after
+// impact.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Prop {
     // Footprint in metres: nearest and farthest corner on X and Z.
     pub min: [f32; 2],
     pub max: [f32; 2],
-    pub height: f32,
+    // In the floor: a hard landing breaks it, and only in the picture.
+    pub floor: bool,
     pub intact: Vec<u16>,
     pub broken: Vec<u16>,
     // Fragments that fly off. They can also be a part of the intact object.
@@ -133,6 +135,113 @@ pub struct Prop {
     pub fresh: Vec<u16>,
     pub cracked: Vec<u16>,
     pub chips: Vec<u16>,
+}
+
+/// A room of Devil Within: what stands in it and the script that runs it. In
+/// metres, matrices by rows with the place in the last one.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Area {
+    pub solid: Vec<[[f32; 3]; 3]>,
+    // The chamber whose ground begins at a triangle. Things have no chamber.
+    pub chambers: Vec<(String, u32)>,
+    // Where hands find a hold: both ends and the way out of the wall.
+    pub ledges: Vec<[[f32; 3]; 3]>,
+    // Stops the enemies only.
+    pub fence: Vec<[[f32; 3]; 3]>,
+    pub things: Vec<Thing>,
+    pub zones: Vec<Zone>,
+    pub foes: Vec<Foe>,
+    pub points: Vec<Point>,
+    pub script: Vec<u8>,
+}
+// A door, a crate, a statue, a platform or an item.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Thing {
+    pub name: String,
+    pub at: [f32; 16],
+    // Its shape in its own space.
+    pub solid: Vec<[[f32; 3]; 3]>,
+    // The numbers of the layout by key. Reals are stored as their bits.
+    pub values: BTreeMap<u16, u32>,
+    // Where a door leads: the room, unless it is this one, and the point in it.
+    pub room: Option<String>,
+    pub point: Option<String>,
+}
+// The event of a zone is in a mode above 2 while the player is inside.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Zone {
+    pub name: String,
+    // From the room to a cube, or a cylinder, from -1 to 1.
+    pub into: [f32; 16],
+    pub round: bool,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Foe {
+    pub name: String,
+    pub group: String,
+    pub pos: [f32; 3],
+    pub facing: [f32; 2],
+    pub values: BTreeMap<u16, u32>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Point {
+    pub name: String,
+    pub chamber: String,
+    pub pos: [f32; 3],
+    pub facing: [f32; 2],
+}
+
+/// Who fights in Devil Within, with the numbers of the disc's move script.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Within {
+    pub fighters: Vec<Brawler>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Brawler {
+    pub code: String,
+    // Standing, walking, running and so on, in the order of the script.
+    pub common: Vec<String>,
+    // By number. Number 0 is none.
+    pub blows: Vec<Blow>,
+    // What the inputs start, or the tricks of an enemy.
+    pub starts: Vec<u8>,
+    pub tricks: Vec<Trick>,
+    pub clips: BTreeMap<String, Clip>,
+}
+/// How long a motion takes in ticks of 60 Hz, and the way of the body: to its
+/// left and forward in centimetres, every six ticks.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Clip {
+    pub ticks: u16,
+    pub way: Vec<[i16; 2]>,
+}
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Blow {
+    pub clip: String,
+    pub foot: bool,
+    pub kind: u32,
+    pub damage: u16,
+    pub joints: [u8; 2],
+    pub first: u16,
+    pub last: u16,
+    // From here another blow can follow, an input counts and the body is free.
+    pub cancel: u16,
+    pub buffer: u16,
+    pub end: u16,
+    // By input like the starts.
+    pub next: Vec<u8>,
+    // Of a beam from the eyes, for every tick from the first on: where they are,
+    // to the left, up and forward in centimetres, and how many degrees they look
+    // to the left and up.
+    pub beam: Vec<[i16; 5]>,
+}
+// An enemy's way to begin: from how far in metres, how often by level.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct Trick {
+    pub blow: u8,
+    pub near: f32,
+    pub far: f32,
+    pub weights: Vec<u8>,
 }
 
 // The soldiers of Tekken Force from the Tekken 4 disc. Their books join the
@@ -283,7 +392,7 @@ impl Command {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Link {
     pub buttons: u16,
     pub directions: u16,
@@ -292,6 +401,24 @@ pub struct Link {
     pub switch: u16,
     pub to: u16,
 }
+
+/// A switch to another move after a blow that hit or was guarded.
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub struct Landing {
+    // `HIT`, `GUARDED` and `COUNTER`, added up.
+    pub on: u8,
+    // The clock goes on instead of starting again.
+    pub keep: bool,
+    // It can ask for buttons too.
+    pub input: Link,
+}
+pub const HIT: u8 = 1;
+pub const GUARDED: u8 = 2;
+pub const COUNTER: u8 = 4;
+// The input is held, whether or not the blow has landed.
+pub const HELD: u8 = 8;
+// The buttons are not.
+pub const RELEASED: u8 = 16;
 
 // Direction-only stance changes. Some keep the current animation
 // clock while replacing the input table used by the next tick.
@@ -336,9 +463,8 @@ pub struct Strike {
     pub rest: u16,
     // The clip looks away from the opponent when it starts.
     pub away: bool,
-    // A receiving or guarded hit can change the landing without
-    // starting the approach a second time.
-    pub on_contact: Option<Link>,
+    // What follows once the blow has landed.
+    pub landings: Vec<Landing>,
     pub steps: Vec<StanceStep>,
     pub travel: Vec<[i16; 2]>,
     pub contacts: Vec<[i16; 3]>,

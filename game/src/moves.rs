@@ -194,10 +194,12 @@ pub struct Buffered {
     pub dir: u16,
     edge: u16,
     remaining: u8,
+    // The same buttons already have an effect.
+    pub spare: bool,
 }
 impl Buffered {
     pub fn new(pad: u16, press: u16, side: usize) -> Self {
-        Self { buttons: pad & 15, dir: direction(pad, side), edge: press & 15, remaining: 9 }
+        Self { buttons: pad & 15, dir: direction(pad, side), edge: press & 15, remaining: 9, spare: false }
     }
     pub fn age(mut self) -> Option<Self> {
         self.remaining -= 1;
@@ -208,7 +210,11 @@ impl Buffered {
         Self { remaining: 9, ..self }
     }
     pub fn follow(self, links: &[Link], frame: u16) -> Option<Link> {
-        find(links, self.buttons, self.dir, frame).or_else(|| find(links, self.edge, self.dir, frame))
+        let at = |t| find(links, self.buttons, self.dir, t).or_else(|| find(links, self.edge, self.dir, t));
+        // The switch happens on the tick after the window. A press on
+        // that same tick is still in time.
+        let late = || at(frame.checked_sub(1)?).filter(|l| l.last + 1 == frame && l.switch == l.last);
+        at(frame).or_else(late)
     }
 }
 impl crate::book::Parry {
@@ -294,6 +300,42 @@ pub fn hold(m: &crate::book::Strike, frame: u16, dir: u16, pending: &mut Option<
     }
 }
 
+/// Where the blow that landed on the last tick leads, or what is held on the pad.
+pub fn landing(
+    m: &crate::book::Strike,
+    frame: u16,
+    on: u8,
+    held: (u16, u16),
+    buffer: Option<Buffered>,
+) -> Option<(Link, bool)> {
+    let (buttons, dir) = held;
+    use crate::book::{HELD, RELEASED};
+    let on = on | HELD | RELEASED;
+    m.landings.iter().filter(|l| l.on & on != 0).find_map(|l| {
+        let i = l.input;
+        // The pad is read at the switch.
+        let first = if l.on < HELD { i.first } else { i.first.max(i.switch.min(i.last)) };
+        if !(first..=i.last).contains(&frame) {
+            return None;
+        }
+        let pressed = l.on < HELD && i.buttons != 0;
+        let down = if l.on == RELEASED { !buttons } else { buttons };
+        let holds = i.buttons & !down == 0 && (i.directions == 0 || i.directions & dir != 0);
+        let taken = if pressed { buffer.is_some_and(|b| b.follow(&[i], frame).is_some()) } else { holds };
+        taken.then_some((i, pressed))
+    })
+}
+
+// The clock of a clip counts poses. Parts of one motion can run at different
+// speeds, so another tick can show the same pose there.
+fn same_pose(from: &crate::book::Strike, to: &crate::book::Strike, frame: u16) -> u16 {
+    if from.poses == to.poses {
+        return frame;
+    }
+    let pose = from.poses.get(usize::from(frame)).copied().unwrap_or(frame);
+    if to.poses.is_empty() { pose } else { to.poses.partition_point(|&v| v < pose) as u16 }.max(1)
+}
+
 // An input may replace the next hit *before* its active frame, or lead
 // into a later hit on the same animation. Restart only on a fresh clip.
 pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>, dir: u16, gap: f32) -> Option<(u16, u16)> {
@@ -314,14 +356,19 @@ pub fn transition(b: &Book, id: u16, frame: u16, pending: Option<Link>, dir: u16
     if frame <= link.switch && frame < m.end {
         return None;
     }
+    // A clip that begins behind the window of its own switch keeps going.
+    if pending.is_none() && frame > link.last.max(link.switch) + 1 {
+        return None;
+    }
     let next = &b.strikes[&link.to];
+    let landing = m.landings.iter().find(|l| l.input == link);
+    if let Some(l) = landing {
+        return Some((link.to, if l.keep { same_pose(m, next, frame) } else { 0 }));
+    }
     // A different clip can contain the same approach before branching
     // into a follow-up. Replaying the approach doubles the travel and
     // drops buttons queued for the next attack. Ignore stationary starts.
-    if next.first == 0
-        && link.buttons == 0
-        && (m.motion == next.motion || m.on_contact.is_some_and(|c| c.to == link.to))
-    {
+    if next.first == 0 && link.buttons == 0 && m.motion == next.motion {
         return Some((link.to, frame));
     }
     let prefix = usize::from(frame);
@@ -378,6 +425,16 @@ pub fn status(b: &Book, c: &crate::book::Command) -> &'static str {
                     queued = None;
                 }
                 hold(m, frame, direction(pad, 0), &mut pending);
+                // The recordings expect their blows to land.
+                let on = if m.first > 0 && frame > m.first { crate::book::HIT } else { 0 };
+                if pending.is_none()
+                    && let Some((l, pressed)) = landing(m, frame - 1, on, (pad & 15, direction(pad, 0)), queued)
+                {
+                    pending = Some(l);
+                    if pressed {
+                        queued = None;
+                    }
+                }
                 if let Some((to, t)) =
                     transition(b, id, frame, pending, direction(pad, 0), f32::from(c.demo().distance) * 0.001)
                 {

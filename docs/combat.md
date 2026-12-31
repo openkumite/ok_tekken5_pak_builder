@@ -1,6 +1,6 @@
 # Local combat in version 0.10
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 17 uses pak data version 8. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 19 uses pak data version 9. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
@@ -38,6 +38,8 @@ Limb codes above 20 name a headbutt, the toes, a sword, a shoulder or the back. 
 A strike against a body on the floor measures the distance to its nearest part, with an estimated length for the trunk and the legs.
 
 The clip of the one who is held names the break: requirement 104 is the left punch, 105 the right punch and 106 both. Throws can lead to more throws. The table of a grab lists button edges and timed sequences with their window, and each part has its own pair of clips, damage events and escapes. The victim of a chained part is stored as one pose per clip where the disc holds it. Some grabs begin with a clip that carries the fighter in, such as King’s crouching run. That clip plays before the reach is tested.
+
+A cancel can also depend on what the blow did or on the pad at its switch. Requirement 40 is a hit, 41 a guard and 103 a counter hit. In the input code, bits 20 to 23 name buttons that must be held and bits 24 to 27 buttons that must be up. `0x200` before the buttons asks for exactly these, and `0x100` for any of them. The first entry that fits wins, so an entry without a condition closes the later ones while its window is open. A clip that takes over the clock of the one before ignores the windows that have already passed.
 
 A run has a table of its own: attacks, a tackle, and the ram or stomp at the end of a long run. The common table of the poses on the floor holds the kicks for a fighter who lies on the back or face down, with one list for each side the opponent can be on. A fighter who shows the back uses the entries with requirement 55.
 
@@ -295,7 +297,9 @@ Forty-five demonstrations begin with the opponent on the floor. The game takes t
 
 A wind-up without a blow follows an unconditional link even when its window covers several ticks. This gives Kuma's Hunting Hip Smash its blow. The Cyclone of Steve turns left or right with up or down alone, and the two are swapped on the right side of the screen. Its last part has an unknown condition, which the game takes as met because the recorded follow-ups pass through it.
 
-The practice test ran the first recording of every named command against Kazuya. The input checker reported 2,411 mapped button sequences, 418 throw inputs, 15 directional inputs and 127 partial sequences. In 2,713 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
+The practice test ran the first recording of every named command against Kazuya. In 2,489 of them every button press took effect. Another 418 are throw inputs and 15 directional inputs. In 49 a press came to nothing. Some of these are extra presses in the recording that have no move to start, and others need an input or condition that the game does not read yet, such as King’s two throws out of a kick. In 2,692 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
+
+The nine fighters of the Tekken Tag and Tekken 3 discs have 386 commands. In three of them a press comes to nothing: “10 Hit Combo 2” of Jun and Unknown and “Slash Upper Bow & Arrow Kick” of Michelle. The lists print these presses, but the cancels of the disc have no move for them.
 
 Run the checks on an existing local pak from the repository root.
 
@@ -335,7 +339,7 @@ Thirteen arenas hold an object for a cracked floor: number 150, or 1000 in arena
 - Event 0x803a: a blow of a limb to the floor. The high byte is the bone. The low byte gives the strength: 60, 40 or 20.
 - Every landing after a fall, with the strength 40. Event 0x807f changes that to 60, 40, 20 or none for the next landing.
 
-The [cracks](../game/src/cracks.rs) belong to the picture, as the effects do, so they do not touch the simulation or a network game. A landing is seen from the joints of the body. The size of the object for each strength, its turn, and the limit of eight cracks in a round are estimates. In Pirate’s Cove such a blow breaks the panel of the floor below it. The strength that needs, 40, is an estimate too. The treasure in the floor itself does not react. The guests from the other discs crack the floor by their landings only.
+The [cracks](../game/src/cracks.rs) belong to the picture, as the effects do, so they do not touch the simulation or a network game. A landing is seen from the joints of the body. The size of the object for each strength, its turn, and the limit of eight cracks in a round are estimates. Such a blow also breaks the prop of the floor below it, by the same scripts as the objects at the walls. The prop stays broken for the rest of the match. The strength that needs, 40, is an estimate too. The guests from the other discs crack the floor by their landings only.
 
 Camera position, distance and direction update on simulation ticks and travel with the replay sample. The level round opening starts about 9.85 m away with a 50° horizontal field of view at 4:3. The close fight camera settles at 4.2 m and 50° in the sampled USA Practice fights. It follows the midpoint and hip heights over successive simulation ticks. The camera eases around lateral attacks and pulls back on longer knockbacks. The opening and the first knockout frames use the same lens as free play. A jump uses hip height from common motion 0x813f. The target follows 10% of the remaining height change per tick and the pitch follows 5%. During a long sideways walk, the camera can settle about 25° away from square. The yaw limits and smoothing are estimates.
 
@@ -354,10 +358,10 @@ The songs of seven arenas have an ending on the disc: Building, Mall, Shinjuku, 
 These points are simplified:
 
 - A blow uses up the budget of an object by its strength on the disc. Here every hit into the wall counts as one whole step.
-- Layers that multiply the picture behind them become black or white sheets. The light pattern in the waves of Beach is missing.
-- Flowing water and sand in Beach and Jungle stand still.
-- Ambient sounds, floor mist and steam are missing.
+- Layers that multiply the picture behind them become black or white sheets. The PS2 masks some lights, such as the pattern in the waves of Beach, with the alpha of the frame. The engine cannot read that back, so the builder puts the mask into the vertices of the light.
 - Members of a large crowd take turns to move, each at 20 poses a second.
+
+The [vapor](../game/src/vapor.rs) module draws steam, fountains and floor mist from the numbers of the disc. They follow from the tick, so a replay shows the same. The [ambience](../game/src/ambience.rs) module plays the sea, the city, planes, helicopters and the cheers of a crowd. A crowd cheers when a hit takes 22 of 165 points, the share of a Tekken 4 life bar.
 
 ## Tekken Force
 
@@ -385,23 +389,20 @@ Repeated frames hold still during pause and hit stop. The renderer interpolates 
 
 ## Tekken Devil Within
 
-The [builder](../src/within.rs) reads the TK5DATA2 index from part 4 of TK5DATA3. It exports all 37 campaign rooms, Jin and the standard soldier as separate GLBs in `t5/within/`. The `within` manifest also lists the TIM2 images from `nut_base` used for the gauge, item count, hit counter and targeting ring.
+The [builder](../src/within.rs) reads the TK5DATA2 index from part 4 of TK5DATA3. It exports the 37 campaign rooms, Jin, the devil, the enemies and the bosses as separate GLBs in `t5/within/`, with the pictures of the gauges, life bars and items and, with the music part, the five songs. Each room has a second file, `.room`, with its floors and walls, objects, zones, enemy placements, points and event script. `moves.t5` holds the attack tables, motion lengths and travel of every fighter in the mode. The builder requires every room and checks for cancellation between them.
 
-Each entry in `within.stages` lists the stage name and its rooms in disc order. A room contains its GLB path, player start in metres, horizontal facing, fog parameters and enemy spawn count. The room GLB preserves the converter’s groups for scenery, objects, interactive props and enemy markers. Those markers carry the EVB names and placement matrices. Some objects have multiple states. The preview shows their initial models. The builder requires every campaign layout and checks for cancellation between rooms.
+The game logic is our own. The content that it runs comes from the disc:
 
-The [free camera](../game/src/within/tour.rs) reads the player entrance from a point outside the motion paths. The renderer loads one room at a time and applies its fog distances. Previewing a room leaves the combat simulation stopped. The disc-backed test visits every room, counts enemy markers, checks the transition between the last and first rooms and returns to Play. The 37 room files were also compared byte for byte with the standalone converter output on the USA disc.
+- The [room](../game/src/within/stage.rs) moves doors, lifts, blocks, falling floors, pendulums and lasers, and counts keys and switches. Whoever stands on something moves with it.
+- The [events](../game/src/within/vm.rs) of a room are short programs on the disc. They say which enemies appear, when a door opens and when a stage is over.
+- The [body](../game/src/within/body.rs) runs, jumps twice, hangs from edges and climbs up. Walls and floors come from the collision data of the room.
+- [Enemies](../game/src/within/foes.rs) choose between the attacks that the disc lists for them, by distance. Their waiting times and turns are estimates.
+- The [devil](../game/src/within/devil.rs) form has its own attacks and three beams. The gauge fills with hits.
+- The [energy core](../game/src/within/reactor.rs) of the fourth stage feeds on four crystals that circle around the room. The script decides what it does. Its flight between two places is an estimate.
 
-The [encounter](../game/src/within.rs) starts at (120, 8, 16) in metres. In the SLUS-21059 PCSX2 capture the first active pair had spawn positions (91, 8, 41) and (91, 8, 43). They advanced to about x = 94.7 before closing for the first exchange. The game uses the corresponding EVB records 360 and 361. Collision follows the straight floor strips and the two radii of the curved pipe. The chase camera checks the line to Jin and slides sideways along the corridor during lock-on.
+[Several players](../game/src/within/crew.rs) share one simulation. Each has their own camera, lock-on, attack buffer and turn order of guards. The network game sends pads through the same link as the fights and compares a hash of every body, camera and object. CPU partners fight, help others up, use the devil form and strike an open crystal. They follow the leader in a straight line around corners and do not solve puzzles.
 
-The first punch against the closed security door started a vertical lift in PCSX2. The game moves all three primitives on the door node from their original vertices on every draw. The passage opens once the bottom clears 2.05 m. The 36-tick stroke and easing are estimates from the capture. The blue crates still disappear on impact.
-
-The four pillars of the entrance and both quarter bends of the pipe are solid for actors and the camera. Their places come from a cut through the room mesh at body height.
-
-[Several players](../game/src/within/crew.rs) share one simulation. Each has their own camera, lock-on, attack buffer and turn order of guards. The network game sends pads through the same link as the fights and compares a hash of every body and camera. Hit stop freezes only the two bodies in contact there. With one player the simulation is the same as before.
-
-Jin transitions from `naco_run00` into the 3.8 m, 32-tick `naco_run01` cycle. Jumping plays the ascent and descent of `naco_jump11` through first floor contact, then `naco_chaku`. The [move table](../game/src/within/moves.rs) uses forward travel sampled from each attack, measured hand and foot extension for the basic strikes, and estimated windows for follow-ups. Attacks check reach and lateral separation, with a single contact per target. A short buffer accepts the next input during startup and hit stop. A heavy hit can knock an actor down and play a get-up motion if they survive.
-
-OpenKumite supplies digital directions and button states to the pak. Analog speed, independent right-stick camera control, the complete move list, special moves and the original event scripts are still missing. Timing, enemy tactics, damage, drops, scoring, map geometry and the camera remain approximate. Contact effects and sounds use the battle bank. This section has no dedicated music or speech. It ends on the upper walkway and has no campaign save.
+A save room keeps the stage, room, keys, gold and gauges. Enemy tactics, drops, scoring and the camera remain approximate, and analog speed and the independent right-stick camera are missing.
 
 ## Story Battle
 

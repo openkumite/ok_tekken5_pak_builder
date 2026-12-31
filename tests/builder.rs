@@ -44,7 +44,7 @@ fn build_with(
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
     let [disc, arenas, tag, third] = game.inputs else { panic!("expected four images") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 8, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("t5", 10, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "unlocks"]);
     assert_eq!((arenas.id, arenas.required, arenas.kind), ("t4", false, InputKind::Image));
@@ -94,9 +94,18 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
     assert!(pak.logic()? == Tekken5.logic(), "the pak was built with different game logic");
     let index: Value = serde_json::from_slice(&pak.read("assets/manifest.json")?)?;
     assert_eq!(index["pack"], GAME.id);
-    for (key, name) in [("room", "lab_A_001"), ("jin", "jin"), ("soldier", "tk_standard1")] {
-        assert_eq!(index["within"][key]["file"], format!("t5/within/{name}.glb"));
+    let within = &index["within"];
+    let actors = within["actors"].as_object().unwrap();
+    assert_eq!(actors.len(), 18);
+    for (name, file) in actors {
+        assert_eq!(*file, format!("t5/within/{name}.glb"));
+        assert!(pak.size(&format!("assets/t5/within/{name}.glb")).is_some(), "{name}");
     }
+    for file in ["moves", "items"].map(|k| within[k].as_str().unwrap()) {
+        assert!(pak.size(&format!("assets/{file}")).is_some(), "{file}");
+    }
+    // Its songs belong to the part with the music.
+    assert_eq!(within["music"].as_object().unwrap().is_empty(), !music);
     let levels = index["within"]["stages"].as_array().unwrap();
     let expected = [("lab_A", 6, 179), ("lab_B", 6, 211), ("egy_A", 7, 260), ("blu_A", 9, 278), ("blu_B", 9, 296)];
     assert_eq!(levels.len(), expected.len());
@@ -106,6 +115,9 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
         assert_eq!(rooms.iter().map(|r| r["enemies"].as_u64().unwrap()).sum::<u64>(), enemies);
         for (index, room) in rooms.iter().enumerate() {
             assert_eq!(room["file"], format!("t5/within/{code}_{:03}.glb", index + 1));
+            let layout = format!("t5/within/{code}_{:03}.room", index + 1);
+            assert_eq!(room["layout"], layout);
+            assert!(pak.size(&format!("assets/{layout}")).is_some());
             assert_eq!(room["start"].as_array().unwrap().len(), 3);
             assert_eq!(room["facing"].as_array().unwrap().len(), 2);
         }
@@ -186,7 +198,7 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
     if let Some(locked) = locked {
         assert_eq!(index["locked"], locked);
     }
-    assert_eq!(index["combat"]["version"], 17);
+    assert_eq!(index["combat"]["version"], 20);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
@@ -259,8 +271,10 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
             assert_eq!(pak.read_part(path, 0, 2)?, 100u16.to_le_bytes());
             continue;
         }
-        if matches!(path.as_str(), "assets/t5/combat.t5" | "assets/t4/force.t5") {
-            assert!(pak.size(path).is_some());
+        if matches!(path.as_str(), "assets/t5/combat.t5" | "assets/t4/force.t5" | "assets/t5/within/moves.t5")
+            || path.ends_with(".room")
+        {
+            assert!(pak.size(path).is_some_and(|n| n > 0));
             continue;
         }
         if path.ends_with(".json") {
@@ -353,9 +367,6 @@ fn render_in_openkumite() -> Result<()> {
         ("exit_game", "18", "16"),
         ("within_entry", "834", "32,0,32,0,32,0,32,0,32,0,32,0,32,256"),
         ("within_last_stage", "990", "32,0,32,0,32,0,32,0,32,0,32,0,32,64,0,256,0"),
-        ("within_side_room", "1110", "32,0,32,0,32,0,32,0,32,0,32,0,32,128,0,256,0,1,0"),
-        ("within_door", "1103", lab),
-        ("within_bend", "1347", lab),
         ("within_guards", "1425", lab),
         ("within_attack", "1512", lab),
         ("gallery", "440", "16,0,16,0,16,256,0,256"),

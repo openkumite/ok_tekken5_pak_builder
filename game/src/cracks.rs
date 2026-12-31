@@ -2,6 +2,7 @@
 //! original program lays down where a body or a fist hits the floor hard. The
 //! hits come from what is on the screen, so the fight knows nothing of them.
 use super::*;
+use crate::book::Prop;
 
 const MESH: u32 = IMPACT + 3 * 1024;
 // So many cracks stay, and an object has up to two layers.
@@ -13,9 +14,6 @@ const USUAL: u8 = 40;
 // The strength that lays the object down in full size. How the size depends
 // on the strength is an estimate.
 const FULL: f32 = 60.;
-// The panels of Pirate's Cove lie around the middle one: the first is to the
-// left and the others follow around it. This is half of their width.
-const PANEL: f32 = 2.;
 
 /// Whether a part of an arena is the object of its cracks. That is number 150
 /// except in two of them.
@@ -49,6 +47,8 @@ pub(super) struct Ground {
     file: String,
     shapes: Vec<Shape>,
     cracks: Vec<Crack>,
+    // The props of the floor that broke, with the round and the tick.
+    holes: Vec<(u8, u16, u32)>,
     // Whether a body is in the air, and how hard it will land.
     falls: [bool; SEATS],
     landing: [Option<u8>; SEATS],
@@ -108,6 +108,7 @@ impl Ground {
             self.shapes = load(file)?;
             self.file = file.into();
             self.cracks.clear();
+            self.holes.clear();
             for (k, s) in self.shapes.iter().enumerate() {
                 ensure!(
                     scene::material(MESH + k as u32, s.size, Filter::Smooth, &s.picture),
@@ -174,13 +175,25 @@ impl Ground {
         self.cracks.push(new);
     }
 
-    /// The panels of the floor of Pirate's Cove with a hole at this tick.
-    pub fn panels(&self, ticks: u32) -> u8 {
-        if !self.file.ends_with(PIRATES_COVE) {
+    /// What the hard landings broke in the floor of this arena until now, a
+    /// bit for each prop. It stays that way for the rest of the match.
+    pub fn holes(&mut self, file: &str, props: &[Prop], (round, ticks): (u16, u32)) -> u32 {
+        if self.file != file {
             return 0;
         }
-        let holes = self.cracks.iter().filter(|c| c.tick <= ticks && c.strength >= USUAL);
-        holes.filter_map(|c| panel(c.at)).fold(0, |all, k| all | 1 << k)
+        // Another match begins, or the same round again.
+        let again = ticks < self.tick && ticks < 60;
+        self.holes.retain(|h| h.1 < round || h.1 == round && !again);
+        for c in self.cracks.iter().filter(|c| !again && c.strength >= USUAL) {
+            for (k, p) in props.iter().enumerate().take(32).filter(|(_, p)| p.floor) {
+                let inside = c.at.cmpge(p.min.into()).all() && c.at.cmple(p.max.into()).all();
+                if inside && !self.holes.iter().any(|h| usize::from(h.0) == k) {
+                    self.holes.push((k as u8, round, c.tick));
+                }
+            }
+        }
+        let open = self.holes.iter().filter(|h| h.1 < round || h.2 <= ticks);
+        open.fold(0, |all, h| all | 1 << h.0)
     }
 
     pub fn draw(&mut self) -> Result<Vec<u32>> {
@@ -213,11 +226,6 @@ impl Ground {
         }
         Ok(shown)
     }
-}
-
-fn panel(at: Vec2) -> Option<u8> {
-    let [x, z] = at.to_array().map(|v| (v / (2. * PANEL)).round() as i32);
-    [(-1, 0), (0, -1), (1, 0), (0, 1)].iter().position(|&p| p == (x, z)).map(|k| k as u8)
 }
 
 #[cfg(test)]
@@ -313,13 +321,34 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_breaks_below_the_blow() {
-        let mut g = Ground { file: PIRATES_COVE.into(), tick: 90, ..Default::default() };
+    fn a_panel_breaks_below_the_blow_and_stays_broken() -> Result<()> {
+        let panel = |min, max, floor| Prop { min, max, floor, ..Default::default() };
+        let props = [
+            panel([-9., -9.], [9., 9.], false),
+            panel([-6., -2.], [-2., 2.], true),
+            panel([2., -2.], [6., 2.], true),
+            panel([-2., 2.], [2., 6.], true),
+        ];
+        let mut g = Ground { file: "a".into(), tick: 90, ..Default::default() };
         g.hit(Vec3::new(1.9, 0., 0.5), 60);
         g.hit(Vec3::new(4.5, 0., 0.5), 20);
-        assert_eq!(g.panels(90), 0);
+        assert_eq!(g.holes("a", &props, (1, 90)), 0);
         g.hit(Vec3::new(-2.4, 0., 0.5), 40);
         g.hit(Vec3::new(0.5, 0., 5.), 60);
-        assert_eq!((g.panels(89), g.panels(90)), (0, 0b1001));
+        assert_eq!((g.holes("a", &props, (1, 89)), g.holes("a", &props, (1, 90))), (0, 0b1010));
+        // Of another arena, before it is loaded.
+        assert_eq!(g.holes("b", &props, (1, 90)), 0);
+        // The next round begins with new cracks and the old holes.
+        assert_eq!(g.holes("a", &props, (2, 0)), 0b1010);
+        g.shapes.clear();
+        g.cracks.clear();
+        g.tick = 0;
+        g.hit(Vec3::new(3., 0., 0.), 60);
+        assert_eq!(g.holes("a", &props, (2, 5)), 0b1110);
+        // Another match.
+        g.cracks.clear();
+        g.tick = 300;
+        assert_eq!(g.holes("a", &props, (1, 0)), 0);
+        Ok(())
     }
 }

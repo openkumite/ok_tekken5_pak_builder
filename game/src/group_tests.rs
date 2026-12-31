@@ -285,7 +285,7 @@ pub fn wire(port: u16, lost: u32) {
 
 enum Match {
     Melee(Box<Melee>),
-    Within(Run),
+    Within(Box<Run>),
 }
 impl Match {
     fn hash(&self) -> u32 {
@@ -338,7 +338,7 @@ fn computer(
         }
         let m = m.get_or_insert_with(|| {
             if kind == Kind::Within {
-                return Match::Within(Run::online(net.setup.human, net.seat));
+                return Match::Within(Box::new(crate::within::tests::online(net.setup.human, net.seat)));
             }
             let mut m = Melee::new(Rule::All, [0; 4], net.setup.human.map(|h| !h), example(), 0);
             m.online = true;

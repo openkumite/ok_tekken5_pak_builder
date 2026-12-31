@@ -31,7 +31,9 @@ pub fn wanted(path: &str) -> Option<String> {
         return Some(path.into());
     }
     let path = path.strip_prefix("assets/")?;
-    let arena = ["t4/stage_", "stages/stage_", "t4/music/stage_"].iter().any(|p| path.starts_with(p));
+    let arena = ["t4/stage_", "stages/stage_", "t4/music/stage_", "t4/sound/stage_", "t4/effects/effects."]
+        .iter()
+        .any(|p| path.starts_with(p));
     // Tekken Force has stages, soldiers, pictures and songs of its own.
     let force = [
         "t4/force/",
@@ -93,6 +95,8 @@ fn level(stage: &Value, from: &dyn Vfs, to: &dyn Vfs) -> Result<Level> {
         scenery.crowd(200 + id, people, &stage["crowd_light"], from)?;
     }
     let props = scenery.props.clone();
+    let sounds = sounds(stage, &scenery, from, to)?;
+    let vapor = vapor(scene, &scenery, from, to)?;
     let file = format!("t4/arenas/{id:02}.glb");
     to.write(&file, &scenery.finish()?)?;
     let mut entry = json!({"name": stage["name"], "file": file, "game": "Tekken 4", "air": air(scene)});
@@ -104,7 +108,114 @@ fn level(stage: &Value, from: &dyn Vfs, to: &dyn Vfs) -> Result<Level> {
         }
     }
     entry["loop_start"] = stage["loop_start"].clone();
+    if !sounds.is_empty() {
+        entry["sounds"] = sounds.into();
+    }
+    if let Some(vapor) = vapor {
+        entry["vapor"] = vapor;
+    }
     Ok(Level { entry, ring: ground.walls, solid: ground.solid, props })
+}
+
+// The sea, the city, the crowd and the like, placed in this arena.
+fn sounds(stage: &Value, scenery: &Scenery, from: &dyn Vfs, to: &dyn Vfs) -> Result<Vec<Value>> {
+    let mut out = vec![];
+    for sound in stage["sounds"].as_array().into_iter().flatten() {
+        let mut role = sound["role"].clone();
+        match role["kind"].as_str() {
+            Some("point") => role["position"] = json!((vec3(&role["position"]) - Vec3::Y * scenery.lift).to_array()),
+            Some("follow_object") => {
+                // One of the helicopters is only in the list of the sounds.
+                let k = index(&role["object"])?;
+                let Some(name) = scenery.beacons.values().find(|b| **b == k).map(|k| beacon(*k)) else { continue };
+                role["node"] = name.into();
+            }
+            // The program measures from the eye in millimetres to the line in
+            // metres. Moved into this arena, the line keeps that scale.
+            _ if role["shoreline"].is_object() => {
+                let place = scenery.place();
+                for end in ["p1", "p2"] {
+                    let p = place.transform_vector3(vec3(&role["shoreline"][end])) + place.w_axis.truncate() * 1000.;
+                    role["shoreline"][end] = json!(p.to_array());
+                }
+            }
+            _ => {}
+        }
+        let file = sound["file"].as_str().context("a sound without a file")?;
+        to.write(file, &from.read(file)?)?;
+        out.push(json!({"file": file, "loop_start": sound["loop_start_s"], "volume": sound["volume"], "role": role}));
+    }
+    Ok(out)
+}
+
+// The steam, the fountains and the mist on the floor.
+fn vapor(scene: &Value, scenery: &Scenery, from: &dyn Vfs, to: &dyn Vfs) -> Result<Option<Value>> {
+    let vents = scene["ps2_emitters"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut mist = scene["ps2_mist"].clone();
+    if vents.is_empty() && mist.is_null() {
+        return Ok(None);
+    }
+    let effects: Value = serde_json::from_slice(&from.read("t4/effects/effects.json")?)?;
+    let picture = effects["picture"].as_str().context("effects without a picture")?;
+    let sheet = crate::plates::Picture::read(&from.read(picture)?)?;
+    let columns = index(&effects["columns"])?.max(1);
+    let side = sheet.w / columns;
+    // One still picture of the sheet. That of added light has half its alpha.
+    let cut = |slot: &Value, added: bool| -> Result<String> {
+        let n = index(&effects["slots"][index(slot)?]["cell"])?;
+        ensure!((n / columns + 1) * side <= sheet.h, "a cut picture of an effect");
+        let rows = sheet.px.chunks(sheet.w).skip(n / columns * side).take(side);
+        let mut px: Vec<_> = rows.flat_map(|r| r[n % columns * side..][..side].to_vec()).collect();
+        if added {
+            px.iter_mut().for_each(|p| p[3] /= 2);
+        }
+        let file = format!("t4/effects/{n:03}.png");
+        to.write(&file, &crate::plates::Picture { w: side, h: side, px }.write()?)?;
+        Ok(file)
+    };
+    let place = scenery.place();
+    let mut out = vec![];
+    for vent in vents {
+        // A record that starts another, which starts the puffs.
+        let kind = |k: &Value| -> Result<&Value> { Ok(&effects["kinds"][index(k)?]) };
+        let first = kind(&vent["kind"])?;
+        let burst = kind(&first["next"])?;
+        let puff = kind(&burst["next"])?;
+        let flags = index(&puff["flags"])?;
+        let moves = |r: &Value| matches!(r["type"].as_u64(), Some(6 | 7));
+        if first["type"] != 5 || burst["type"] != 5 || !moves(puff) || flags & 3 != 2 {
+            continue;
+        }
+        let added = puff["blend"] == 1;
+        let layer = json!({
+            "kind": puff["type"], "file": cut(&puff["slot"], added)?, "grid": [1, 1], "frames": 1, "added": added,
+            "color": puff["rgba"].as_array().and_then(|c| c.get(..3)), "spread": puff["scale"],
+            "alpha": [puff["alpha"], puff["alpha_to"]], "size": [puff["size"], puff["size_to"]],
+            "lens": puff["depth"], "depth": puff["z"], "count": puff["count"], "life": puff["life"],
+            "faces": false, "round": flags & 4 != 0, "room": puff["spread"], "weight": puff["gravity"],
+            "speed": puff["speed"], "scatter": puff["speed_var"], "aim": [puff["tilt"], puff["turn"]],
+            "fan": puff["cone"], "longer": puff["life_var"], "uneven": puff["size_var"], "turn": [0, 0, 0, 0],
+            "path": [],
+        });
+        let r = vec3(&vent["r"]);
+        let toward = Quat::from_euler(glam::EulerRot::YXZ, r.y, r.x, r.z) * Vec3::Z;
+        let toward = place.transform_vector3(toward);
+        ensure!(toward.y.abs() < 0.05, "a vent that points up or down");
+        out.push(json!({
+            "at": place.transform_point3(vec3(&vent["p"])).to_array(), "toward": [toward.x, toward.z],
+            "rest": [first["life"], first["life_var"]], "gap": index(&burst["life"])? + 1, "count": burst["bounds"],
+            "layer": layer,
+        }));
+    }
+    if mist.is_object() {
+        mist["file"] = cut(&mist["slot"], false)?.into();
+        mist["place"] = json!(place.to_cols_array());
+    }
+    Ok(Some(json!({"vents": out, "mist": mist})))
+}
+
+fn beacon(k: usize) -> String {
+    format!("t4_sound_{k}")
 }
 
 pub(crate) fn vec3(v: &Value) -> Vec3 {
@@ -141,6 +252,8 @@ struct Mesh {
     uv: Vec<Vec2>,
     color: Vec<[f32; 4]>,
     tris: Vec<[u32; 3]>,
+    // Where a mask covers each vertex, and how strongly. Empty without one.
+    veil: Vec<Vec3>,
 }
 impl Mesh {
     // Still parts of one material become one draw call.
@@ -154,6 +267,7 @@ impl Mesh {
                     self.normal.push(from.normal[i]);
                     self.uv.push(from.uv[i]);
                     self.color.push(from.color[i]);
+                    self.veil.extend(from.veil.get(i));
                     self.pos.len() as u32 - 1
                 })
             });
@@ -170,6 +284,52 @@ impl Mesh {
             let n = (p[1] - p[0]).cross(p[2] - p[0]).normalize_or_zero();
             n == Vec3::ZERO || n.y.abs() > 0.8
         })
+    }
+    // Cut the triangles along the lines of a grid on the mask, so that the
+    // vertices can carry it.
+    fn cut(self, lines: f32) -> Mesh {
+        let mut mesh = self;
+        for axis in 0..2 {
+            let mut out = Mesh::default();
+            for t in &mesh.tris {
+                let at = t.map(|i| mesh.veil[i as usize][axis] * lines);
+                let (lo, hi) = (at[0].min(at[1]).min(at[2]), at[0].max(at[1]).max(at[2]));
+                let start = (lo + 0.001).floor() as i32;
+                for band in start..((hi - 0.001).ceil() as i32).max(start + 1) {
+                    // Corners of the piece as shares of the triangle's.
+                    let mut piece = vec![Vec3::X, Vec3::Y, Vec3::Z];
+                    if hi - lo > 0.01 {
+                        for (line, side) in [(band as f32, 1.), (band as f32 + 1., -1.)] {
+                            let gap = |p: Vec3| (p.dot(Vec3::from(at)) - line) * side;
+                            let ends = piece.iter().zip(piece.iter().cycle().skip(1));
+                            let cut = |(&a, &b): (&Vec3, &Vec3)| {
+                                let (from, to) = (gap(a), gap(b));
+                                let cross = (from * to < 0.).then(|| a.lerp(b, from / (from - to)));
+                                (from >= 0.).then_some(a).into_iter().chain(cross)
+                            };
+                            piece = ends.flat_map(cut).collect();
+                        }
+                    }
+                    let first = out.pos.len() as u32;
+                    for share in &piece {
+                        out.blend(&mesh, *t, *share);
+                    }
+                    out.tris.extend((2..piece.len() as u32).map(|k| [first, first + k - 1, first + k]));
+                }
+            }
+            mesh = out;
+        }
+        mesh
+    }
+    fn blend(&mut self, from: &Mesh, t: [u32; 3], share: Vec3) {
+        let [a, b, c] = t.map(|i| i as usize);
+        let three = |v: &[Vec3]| v[a] * share.x + v[b] * share.y + v[c] * share.z;
+        self.pos.push(three(&from.pos));
+        self.normal.push(three(&from.normal).normalize_or(Vec3::Y));
+        self.uv.push(from.uv[a] * share.x + from.uv[b] * share.y + from.uv[c] * share.z);
+        let color = |k: usize| from.color[a][k] * share.x + from.color[b][k] * share.y + from.color[c][k] * share.z;
+        self.color.push([0, 1, 2, 3].map(color));
+        self.veil.push(three(&from.veil));
     }
     // The sliding water of two arenas has 512 triangles in each square
     // metre, only to bend reflections. Four squares a side look the same.
@@ -196,6 +356,57 @@ impl Mesh {
         }
         out
     }
+}
+
+// The PS2 writes some pictures only to the alpha of the frame. A light on the
+// same triangles then shows as strongly as that. Here the vertices of the
+// light carry it.
+struct Veil {
+    order: u64,
+    image: usize,
+    scroll: Vec2,
+    // The place on the picture and the strength, by the corner.
+    corners: [([i32; 3], Vec3); 3],
+}
+
+struct Picture {
+    size: [usize; 2],
+    alpha: Vec<u8>,
+}
+impl Picture {
+    // Smooth, and repeated at the edges, like the game does it.
+    fn at(&self, uv: Vec2) -> f32 {
+        let p = uv * Vec2::new(self.size[0] as f32, self.size[1] as f32) - 0.5;
+        let (low, f) = (p.floor(), p - p.floor());
+        let texel = |dx: i32, dy: i32| {
+            let x = (low.x as i32 + dx).rem_euclid(self.size[0] as i32) as usize;
+            let y = (low.y as i32 + dy).rem_euclid(self.size[1] as i32) as usize;
+            f32::from(self.alpha[y * self.size[0] + x]) / 255.
+        };
+        let row = |dy| texel(0, dy) * (1. - f.x) + texel(1, dy) * f.x;
+        row(0) * (1. - f.y) + row(1) * f.y
+    }
+}
+
+type Corners = [[i32; 3]; 3];
+// Both passes have the very same corners, in any order.
+fn corners(p: [Vec3; 3]) -> (Corners, Corners) {
+    let own = p.map(|p| (p * 1000.).round().as_ivec3().to_array());
+    let mut key = own;
+    key.sort_unstable();
+    (key, own)
+}
+
+// How far a picture moves in a second.
+fn scroll(m: &Value, fx: &Value) -> Option<[f32; 2]> {
+    m["ps2_scroll"].is_array().then(|| {
+        if fx["flags"].as_u64().is_some_and(|f| f & 0x400 != 0) {
+            let tiles = |k: usize| m["ps2_uvscale"][k].as_f64().unwrap_or(1.) as f32;
+            [number(&fx["du"]) * tiles(0) * 60., number(&fx["dv"]) * tiles(1) * 60.]
+        } else {
+            [0, 1].map(|k| number(&m["ps2_scroll"][k]))
+        }
+    })
 }
 
 // Parts are drawn in this order.
@@ -230,7 +441,9 @@ pub(crate) struct Scenery<'a> {
     globals: Vec<Mat4>,
     parents: Vec<Option<usize>>,
     moving: BTreeSet<usize>,
-    flowing: BTreeMap<usize, Vec3>,
+    // Water and sand that slide along X: the time, how far, and the height
+    // of each key.
+    flowing: BTreeMap<usize, Vec<[f32; 3]>>,
     // Nodes of the source that move, by their number there.
     kept: BTreeMap<usize, usize>,
     lift: f32,
@@ -238,6 +451,10 @@ pub(crate) struct Scenery<'a> {
     props: Vec<Prop>,
     // The fight wanders through the whole scene instead of a ring.
     pub(crate) long: bool,
+    veils: BTreeMap<Corners, Vec<Veil>>,
+    pictures: BTreeMap<usize, Picture>,
+    // Moving objects that can carry a sound, by their node.
+    beacons: BTreeMap<usize, usize>,
 }
 
 fn matrix(node: &Value) -> Mat4 {
@@ -253,6 +470,11 @@ fn matrix(node: &Value) -> Mat4 {
 }
 
 impl<'a> Scenery<'a> {
+    // From the axes of the disc to those of this arena.
+    fn place(&self) -> Mat4 {
+        let node = self.source.list("nodes").iter().position(|n| n["name"] == "t4_place");
+        node.map_or(Mat4::from_translation(Vec3::Y * -self.lift), |i| self.globals[i])
+    }
     pub(crate) fn new(source: &'a Source<'a>, lift: f32) -> Result<Self> {
         let nodes = source.list("nodes");
         let mut parents = vec![None; nodes.len()];
@@ -269,14 +491,21 @@ impl<'a> Scenery<'a> {
             })
             .collect();
         let (mut moving, mut flowing) = (BTreeSet::new(), BTreeMap::new());
+        let objects =
+            source.list("animations").iter().filter(|c| c["name"].as_str().is_some_and(|n| n.ends_with("_motion")));
+        let objects = objects.filter_map(|c| c["channels"][0]["target"]["node"].as_u64());
+        let beacons = objects.enumerate().map(|(k, node)| (node as usize, k)).collect();
         for clip in source.list("animations") {
             let flow = clip["name"].as_str().is_some_and(|n| n.contains("_flow"));
             for c in clip["channels"].as_array().into_iter().flatten() {
                 let node = c["target"]["node"].as_u64().context("bad channel")? as usize;
                 if flow {
                     let sampler = &clip["samplers"][c["sampler"].as_u64().context("bad sampler")? as usize];
-                    let keys = source.floats(&sampler["output"])?;
-                    flowing.insert(node, Vec3::from_slice(keys.get(..3).context("empty clip")?));
+                    let (times, keys) = (source.floats(&sampler["input"])?, source.floats(&sampler["output"])?);
+                    let keys = times.iter().zip(keys.as_chunks::<3>().0);
+                    // Rounded to a tenth of a millimetre for a small file.
+                    let keys = keys.map(|(&t, v)| [t, v[0], v[1]].map(|v| (v * 1e4).round() / 1e4));
+                    flowing.insert(node, keys.collect());
                 } else {
                     moving.insert(node);
                 }
@@ -298,8 +527,12 @@ impl<'a> Scenery<'a> {
             hidden: BTreeSet::new(),
             props: vec![],
             long: false,
+            veils: BTreeMap::new(),
+            pictures: BTreeMap::new(),
+            beacons,
         };
         this.breakable();
+        this.masks()?;
         Ok(this)
     }
 
@@ -368,7 +601,7 @@ impl<'a> Scenery<'a> {
             let [first, second] = thrown.map(|t| t.into_iter().collect());
             let (chips, pieces) = if tough { (first, second) } else { (vec![], first) };
             let (min, max) = (min.into(), max.into());
-            self.props.push(Prop { min, max, height: 1., intact, broken, pieces, tough, fresh, cracked, chips });
+            self.props.push(Prop { min, max, floor: false, intact, broken, pieces, tough, fresh, cracked, chips });
         }
     }
 
@@ -397,18 +630,18 @@ impl<'a> Scenery<'a> {
         }
         let mut place = self.globals[i];
         let mut kept = None;
-        let flow = self.flowing.get(&i).copied();
-        if let Some(at) = flow {
-            place.w_axis = self.parents[i].map_or(Mat4::IDENTITY, |p| self.globals[p]) * at.extend(1.);
-            // The tiles outside the stream wait a kilometre below it.
-            if place.w_axis.y < -500. {
-                return Ok(());
-            }
+        let flow = self.flowing.get(&i).cloned();
+        if flow.is_some() {
+            place.w_axis = self.parents[i].map_or(Mat4::IDENTITY, |p| self.globals[p]).w_axis;
         } else if std::iter::successors(Some(i), |&k| self.parents[k]).any(|k| self.moving.contains(&k)) {
             kept = Some(self.keep(i)?);
             place = Mat4::IDENTITY;
         }
         let mut base = json!({});
+        let flows = flow.is_some();
+        if flows {
+            base["flow"] = json!(flow);
+        }
         if ex["ps2_billboard"] == true {
             let (scale, _, at) = place.to_scale_rotation_translation();
             kept = Some(self.out.node(json!({"name": "t4_glow", "translation": at.to_array()})));
@@ -422,72 +655,168 @@ impl<'a> Scenery<'a> {
         for prim in mesh["primitives"].as_array().context("empty mesh")? {
             let mat = &source.doc["materials"][prim["material"].as_u64().context("no material")? as usize];
             let m = &mat["extras"];
-            // Two passes build a mask in the frame's alpha, which the engine
-            // cannot read back.
-            if m["ps2_alpha_only"] == true || m["ps2_dst_alpha"] == true {
+            // The engine cannot read the frame's alpha back.
+            if m["ps2_alpha_only"] == true {
                 continue;
             }
-            let mut mesh = self.mesh(prim, place, mat)?;
-            if flow.is_some() {
-                mesh = mesh.thin();
-            }
-            if mesh.tris.is_empty() {
-                continue;
-            }
-            let solid = mat["alphaMode"] != "BLEND";
-            let level = mesh.level();
-            let fx = &ex["ps2_fx"];
-            let flags = fx["flags"].as_u64().unwrap_or_default();
-            let (near, far) = (number(&fx["near"]), number(&fx["far"]));
-            // A coarse copy for the distance. The full one is always there.
-            if solid && flags & 0x200 != 0 && near >= far {
-                continue;
-            }
-            let mut extras = base.clone();
-            // 0x20, 0x10 and 0x08 clear the view between the eye and the fighters.
-            if flags & 0x38 != 0 && !level {
-                extras["front"] = true.into();
-            }
-            let fades = flags & if solid { 0x100 } else { 0x300 };
-            if fades != 0 && !(solid && level) {
-                let turn = |v: Vec3| self.globals[i].transform_vector3(v).normalize_or_zero();
-                let root = self.parents[i].map_or(self.globals[i], |p| self.globals[p]);
-                let axis = root.transform_vector3(vec3(&fx["axis"])).normalize_or(turn(Vec3::Z));
-                let round = |v: f32| if solid { (v * 20.).round() / 20. } else { v };
-                extras["fade"] = json!({
-                    "angle": (fades & 0x100 != 0).then(|| [round(axis.x), round(axis.z), round(number(&fx["a"])), round(number(&fx["b"]))]),
-                    "distance": (fades & 0x200 != 0).then(|| {
-                        let at = root.transform_point3(vec3(&ex["centre"]));
-                        [at.x, at.y, at.z, near, far]
-                    }),
-                });
-            }
-            let z0 = m["ps2_z0"] == true;
-            // The PS2 draws these floors first and lets the others cover them.
-            if ex["ps2_underlay"] == true {
-                let down = if solid { 0.02 } else { 0.5 };
-                mesh.pos.iter_mut().for_each(|p| p.y -= down);
-            }
-            // Passes over a surface lie on it exactly. Without room between
-            // them the depth test shows bits of either.
-            if !solid {
-                let Mesh { pos, normal, .. } = &mut mesh;
-                pos.iter_mut().zip(&*normal).for_each(|(p, n)| *p += *n * 0.0015);
-            }
-            let layer = if solid {
-                Layer::Solid
-            } else if z0 {
-                Layer::Back(prim["extras"]["ps2_order"].as_u64().unwrap_or_default() as u32)
-            } else if level && kept.is_none() && (self.long || mesh.bounds().1.y < 0.3) {
-                Layer::Ground
+            let mesh = self.mesh(prim, place, mat)?;
+            let list = if m["ps2_dst_alpha"] == true {
+                self.veiled(&mesh, prim["extras"]["ps2_order"].as_u64().unwrap_or_default())?
             } else {
-                Layer::Air
+                vec![(mesh, Value::Null)]
             };
-            for look in self.looks(mat, fx)? {
-                self.put(layer, look, name.clone(), extras.clone(), kept, &mesh);
+            for (mut mesh, mask) in list {
+                if flows {
+                    mesh = mesh.thin();
+                }
+                if mesh.tris.is_empty() {
+                    continue;
+                }
+                let solid = mat["alphaMode"] != "BLEND";
+                let level = mesh.level();
+                let fx = &ex["ps2_fx"];
+                let flags = fx["flags"].as_u64().unwrap_or_default();
+                let (near, far) = (number(&fx["near"]), number(&fx["far"]));
+                // A coarse copy for the distance. The full one is always there.
+                if solid && flags & 0x200 != 0 && near >= far {
+                    continue;
+                }
+                let mut extras = base.clone();
+                if !mask.is_null() {
+                    extras["mask"] = mask;
+                }
+                // 0x20, 0x10 and 0x08 clear the view between the eye and the fighters.
+                if flags & 0x38 != 0 && !level {
+                    extras["front"] = true.into();
+                }
+                let fades = flags & if solid { 0x100 } else { 0x300 };
+                if fades != 0 && !(solid && level) {
+                    let turn = |v: Vec3| self.globals[i].transform_vector3(v).normalize_or_zero();
+                    let root = self.parents[i].map_or(self.globals[i], |p| self.globals[p]);
+                    let axis = root.transform_vector3(vec3(&fx["axis"])).normalize_or(turn(Vec3::Z));
+                    let round = |v: f32| if solid { (v * 20.).round() / 20. } else { v };
+                    extras["fade"] = json!({
+                        "angle": (fades & 0x100 != 0).then(|| [round(axis.x), round(axis.z), round(number(&fx["a"])), round(number(&fx["b"]))]),
+                        "distance": (fades & 0x200 != 0).then(|| {
+                            let at = root.transform_point3(vec3(&ex["centre"]));
+                            [at.x, at.y, at.z, near, far]
+                        }),
+                    });
+                }
+                let z0 = m["ps2_z0"] == true;
+                // The PS2 draws these floors first and lets the others cover them.
+                if ex["ps2_underlay"] == true {
+                    let down = if solid { 0.02 } else { 0.5 };
+                    mesh.pos.iter_mut().for_each(|p| p.y -= down);
+                }
+                // Passes over a surface lie on it exactly. Without room between
+                // them the depth test shows bits of either.
+                if !solid {
+                    let Mesh { pos, normal, .. } = &mut mesh;
+                    pos.iter_mut().zip(&*normal).for_each(|(p, n)| *p += *n * 0.0015);
+                }
+                let layer = if solid {
+                    Layer::Solid
+                } else if z0 {
+                    Layer::Back(prim["extras"]["ps2_order"].as_u64().unwrap_or_default() as u32)
+                } else if level && kept.is_none() && (self.long || mesh.bounds().1.y < 0.3) {
+                    Layer::Ground
+                } else {
+                    Layer::Air
+                };
+                for look in self.looks(mat, fx)? {
+                    self.put(layer, look, name.clone(), extras.clone(), kept, &mesh);
+                }
             }
         }
         Ok(())
+    }
+
+    // The passes that write only to the frame's alpha, by their triangles.
+    fn masks(&mut self) -> Result<()> {
+        for (i, node) in self.source.list("nodes").iter().enumerate() {
+            let Some(mesh) = node["mesh"].as_u64() else { continue };
+            for prim in self.source.doc["meshes"][mesh as usize]["primitives"].as_array().into_iter().flatten() {
+                let mat = &self.source.doc["materials"][index(&prim["material"])?];
+                if mat["extras"]["ps2_alpha_only"] != true {
+                    continue;
+                }
+                let mesh = self.mesh(prim, self.globals[i], mat)?;
+                let texture = index(&mat["pbrMetallicRoughness"]["baseColorTexture"]["index"])?;
+                let image = index(&self.source.doc["textures"][texture]["source"])?;
+                let size = self.source.size(image)?;
+                let scroll = scroll(&mat["extras"], &node["extras"]["ps2_fx"]).unwrap_or_default();
+                let scroll = Vec2::from(scroll.map(|v| if v.abs() < 1e-6 { 0. } else { v }));
+                for t in &mesh.tris {
+                    let (key, own) = corners(t.map(|i| mesh.pos[i as usize]));
+                    let place = |k: usize| {
+                        let i = t[k] as usize;
+                        let mut uv = mesh.uv[i];
+                        for axis in 0..2 {
+                            // The ends of a picture that stands still do not mix.
+                            if scroll[axis] == 0. && (0. ..=1.).contains(&uv[axis]) {
+                                let edge = 0.5 / size[axis] as f32;
+                                uv[axis] = uv[axis].clamp(edge, 1. - edge);
+                            }
+                        }
+                        (own[k], uv.extend(mesh.color[i][3]))
+                    };
+                    let order = prim["extras"]["ps2_order"].as_u64().unwrap_or_default();
+                    let veil = Veil { order, image, scroll, corners: [0, 1, 2].map(place) };
+                    self.veils.entry(key).or_default().push(veil);
+                }
+                if let std::collections::btree_map::Entry::Vacant(slot) = self.pictures.entry(image) {
+                    let p = crate::plates::Picture::read(self.source.png(image)?)?;
+                    slot.insert(Picture { size: [p.w, p.h], alpha: p.px.iter().map(|t| t[3]).collect() });
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // A light split by the masks below it. One that stands still goes into
+    // the vertices, and the game moves the others.
+    fn veiled(&self, mesh: &Mesh, order: u64) -> Result<Vec<(Mesh, Value)>> {
+        let mut parts: BTreeMap<(usize, [u32; 2]), Mesh> = BTreeMap::new();
+        for t in &mesh.tris {
+            let (key, own) = corners(t.map(|i| mesh.pos[i as usize]));
+            // The last one before it. The converter joins some lights to
+            // one, which then comes before most of its masks.
+            let veils = self.veils.get(&key).into_iter().flatten();
+            let Some(veil) = veils.min_by_key(|v| if v.order < order { order - v.order } else { v.order << 32 }) else {
+                continue;
+            };
+            let part = parts.entry((veil.image, veil.scroll.to_array().map(f32::to_bits))).or_default();
+            let first = part.pos.len() as u32;
+            for k in 0..3 {
+                let i = t[k] as usize;
+                let place = veil.corners.iter().find(|c| c.0 == own[k]).context("odd mask")?.1;
+                part.pos.push(mesh.pos[i]);
+                part.normal.push(mesh.normal[i]);
+                part.uv.push(mesh.uv[i]);
+                part.color.push(mesh.color[i]);
+                part.veil.push(place);
+            }
+            part.tris.push([first, first + 1, first + 2]);
+        }
+        let mut out = vec![];
+        for ((image, scroll), part) in parts {
+            let picture = self.pictures.get(&image).context("no mask")?;
+            let scroll = scroll.map(f32::from_bits);
+            let mut mesh = part.cut(16.);
+            let still = scroll == [0.; 2];
+            for (c, v) in mesh.color.iter_mut().zip(&mesh.veil) {
+                c[3] = if still { picture.at(v.truncate()) * v.z } else { 1. };
+            }
+            let mask = if still {
+                mesh.veil.clear();
+                Value::Null
+            } else {
+                json!({"size": picture.size, "alpha": picture.alpha, "scroll": scroll})
+            };
+            out.push((mesh, mask));
+        }
+        Ok(out)
     }
 
     // A copy of a moving node and all nodes above it.
@@ -498,7 +827,8 @@ impl<'a> Scenery<'a> {
         let mut node = self.source.list("nodes")[i].clone();
         let fields = node.as_object_mut().context("bad node")?;
         fields.retain(|k, _| matches!(k.as_str(), "matrix" | "translation" | "rotation" | "scale"));
-        fields.insert("name".into(), format!("t4_move_{i}").into());
+        let name = self.beacons.get(&i).map_or_else(|| format!("t4_move_{i}"), |k| beacon(*k));
+        fields.insert("name".into(), name.into());
         let k = if let Some(p) = self.parents[i] {
             let parent = self.keep(p)?;
             self.out.child(parent, node)
@@ -539,7 +869,7 @@ impl<'a> Scenery<'a> {
         }
         let tris = self.source.indices(&prim["indices"])?.as_chunks::<3>().0.to_vec();
         ensure!(tris.iter().flatten().all(|&i| (i as usize) < pos.len()), "bad triangle");
-        Ok(Mesh { pos, normal, uv, color, tris })
+        Ok(Mesh { pos, normal, uv, color, tris, veil: vec![] })
     }
 
     // The loader wants one material for each texture. Every distinct way to
@@ -549,12 +879,7 @@ impl<'a> Scenery<'a> {
         let texture = index(&mat["pbrMetallicRoughness"]["baseColorTexture"]["index"])?;
         let image = index(&self.source.doc["textures"][texture]["source"])?;
         let mut extras = json!({});
-        if m["ps2_scroll"].is_array() {
-            let mut scroll = [0, 1].map(|k| number(&m["ps2_scroll"][k]));
-            if fx["flags"].as_u64().is_some_and(|f| f & 0x400 != 0) {
-                let tiles = |k: usize| m["ps2_uvscale"][k].as_f64().unwrap_or(1.) as f32;
-                scroll = [number(&fx["du"]) * tiles(0) * 60., number(&fx["dv"]) * tiles(1) * 60.];
-            }
+        if let Some(scroll) = scroll(m, fx) {
             extras["scroll"] = json!(scroll);
         }
         if m["ps2_envmap"].is_array() {
@@ -586,6 +911,10 @@ impl<'a> Scenery<'a> {
         let mut out = vec![];
         for (mode, more) in kinds {
             let mut extras = extras.clone();
+            // Its own alpha does not count.
+            if m["ps2_dst_alpha"] == true {
+                extras["texel"] = "full".into();
+            }
             for (k, v) in more.as_object().into_iter().flatten() {
                 extras[k] = v.clone();
             }
@@ -714,6 +1043,10 @@ impl<'a> Scenery<'a> {
                 p.extras["sort"] = json!((lo + hi).extend((hi - lo).length()).map(|v| v * 0.5).to_array());
             }
             let m = &p.mesh;
+            if !m.veil.is_empty() {
+                let short = |v: f32| (v * 1e4).round() / 1e4;
+                p.extras["mask"]["at"] = m.veil.iter().map(|v| json!(v.to_array().map(short))).collect();
+            }
             let flat3 = |v: &[Vec3]| v.iter().flat_map(|v| v.to_array()).collect::<Vec<_>>();
             let attributes = json!({
                 "POSITION": self.out.floats(&flat3(&m.pos), 3)?,
@@ -883,11 +1216,46 @@ mod tests {
     use ok_converter_common::io::StdFs;
 
     #[test]
+    fn a_light_is_cut_along_its_mask() {
+        let mesh = Mesh {
+            pos: vec![Vec3::ZERO, Vec3::X * 8., Vec3::Z * 4.],
+            normal: vec![Vec3::Y; 3],
+            uv: vec![Vec2::ZERO, Vec2::X, Vec2::Y],
+            color: vec![[1.; 4]; 3],
+            tris: vec![[0, 1, 2]],
+            veil: vec![Vec3::new(0., 0.5, 1.), Vec3::new(1., 0.5, 1.), Vec3::new(0., 0.5, 1.)],
+        };
+        let area = |m: &Mesh| -> f32 {
+            let one = |t: &[u32; 3]| {
+                let p = t.map(|i| m.pos[i as usize]);
+                (p[1] - p[0]).cross(p[2] - p[0]).length() / 2.
+            };
+            m.tris.iter().map(one).sum()
+        };
+        let cut = mesh.clone().cut(4.);
+        assert!((area(&cut) - area(&mesh)).abs() < 1e-3 && cut.tris.len() == 7);
+        for (p, v) in cut.pos.iter().zip(&cut.veil) {
+            assert!((p.x / 8. - v.x).abs() < 1e-5 && v.y == 0.5);
+        }
+        for t in &cut.tris {
+            let at = t.map(|i| cut.veil[i as usize].x);
+            assert!(at[0].max(at[1]).max(at[2]) - at[0].min(at[1]).min(at[2]) < 0.2501);
+        }
+        // One place on the mask for all of it.
+        let flat = Mesh { veil: vec![Vec3::new(0.25, 0.5, 1.); 3], ..mesh };
+        assert_eq!(flat.cut(4.).tris.len(), 1);
+        let p = Picture { size: [2, 1], alpha: vec![0, 255] };
+        assert_eq!([0.25, 0.5, 0.75, 1., 1.75].map(|x| p.at(Vec2::new(x, 0.5))), [0., 0.5, 1., 0.5, 1.]);
+    }
+
+    #[test]
     fn only_the_arenas_of_the_second_disc_are_kept() {
         for path in [
             "assets/t4/stage_03.glb",
             "assets/stages/stage_200_p1.glb",
             "assets/t4/music/stage_03.flac",
+            "assets/t4/sound/stage_05_snd_232.flac",
+            "assets/t4/effects/effects.json",
             "assets/pictures/t4/select_03_0.png",
             "assets/t4/force/stage_12.json",
             "assets/t4/ui/force_04.png",

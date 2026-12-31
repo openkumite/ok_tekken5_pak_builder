@@ -229,6 +229,7 @@ impl Fight {
             .iter()
             .enumerate()
             .take(32)
+            .filter(|(_, p)| !p.floor)
             .map(|(k, p)| (k, distance(p, point), (Vec2::from(p.min) + Vec2::from(p.max)) * 0.5))
             .filter(|&(_, d, _)| d <= REACH)
             // Several props can touch the same spot of the wall.

@@ -973,7 +973,7 @@ fn disc_roster_and_commands() -> Result<()> {
     let mut runs = 0;
     let mut setups = 0;
     let mut drills = 0;
-    let mut mapped = 0;
+    let (mut mapped, mut partial) = (0, 0);
     let mut total = 0;
     let mut connected = 0;
     let mut throw_inputs = 0;
@@ -1043,18 +1043,24 @@ fn disc_roster_and_commands() -> Result<()> {
             assert!(s.after.windows(2).all(|pair| pair[0] < pair[1]));
             assert!(s.after.iter().all(|id| b.strikes.contains_key(id)));
         }
-        for m in b.strikes.values() {
+        for (&id, m) in &b.strikes {
             for step in &m.steps {
                 let next = &b.strikes[&step.input.to];
                 assert!(step.input.first <= step.input.last && step.input.switch <= step.input.last);
                 assert!(!step.carry || m.motion == next.motion);
             }
-            let mut seen = std::collections::BTreeSet::new();
-            let mut next = m.automatic;
-            while let Some(l) = next {
-                assert!(seen.insert(l.to), "automatic loop at {i} {}", l.to);
-                next = b.strikes[&l.to].automatic;
-            }
+            // Left alone, every move comes to its end.
+            let (mut now, mut frame) = (id, 1);
+            let ends = (0..2000).any(|_| {
+                match moves::transition(b, now, frame, None, 0, 2.) {
+                    Some((to, t)) => (now, frame) = (to, t),
+                    None if frame >= b.strikes[&now].end => return true,
+                    None => {}
+                }
+                frame += 1;
+                false
+            });
+            assert!(ends, "move {id} of {i} never ends");
             for r in [m.hit, m.guard, m.counter, m.crouch_hit, m.crouch_guard, m.crouch_counter]
                 .into_iter()
                 .chain(m.grounded)
@@ -1085,13 +1091,16 @@ fn disc_roster_and_commands() -> Result<()> {
             assert!(m.first <= m.last && m.last < m.end);
             // Only the end of a kick from the floor is a shared clip.
             if m.first == 0 && m.automatic.is_none() && m.motion & 0x8000 != 0 {
-                let ends = |k: &crate::book::Strike| k.automatic.is_some_and(|l| std::ptr::eq(&b.strikes[&l.to], m));
+                let ends = |k: &crate::book::Strike| {
+                    let mut ways = k.automatic.into_iter().chain(k.landings.iter().map(|l| l.input));
+                    ways.any(|l| std::ptr::eq(&b.strikes[&l.to], m))
+                };
                 assert!(b.strikes.values().any(ends), "fighter {i} has a strike without a hit");
             }
             for p in &m.parries {
                 assert!(p.first <= p.last && b.strikes.contains_key(&p.to));
             }
-            for l in &m.links {
+            for l in m.links.iter().chain(m.landings.iter().map(|l| &l.input)) {
                 assert!(b.strikes.contains_key(&l.to));
             }
             for slot in [m.hit.motion, m.guard.motion, m.counter.motion, m.motion] {
@@ -1113,12 +1122,9 @@ fn disc_roster_and_commands() -> Result<()> {
                 assert!(!run.pads.is_empty());
                 runs += usize::from(i < FIGHTERS);
             }
-            match moves::status(b, c) {
-                "Button sequence mapped" => mapped += 1,
-                "Throw input" => throw_inputs += 1,
-                "Directional inputs only" => directional += 1,
-                _ => {}
-            }
+            let guess = moves::status(b, c);
+            throw_inputs += usize::from(guess == "Throw input");
+            directional += usize::from(guess == "Directional inputs only");
             let mut demo = Fight::new(Mode::Practice, [i, (i + 1) % 33], data.clone(), 0);
             demo.paused = true;
             demo.list = Some(row);
@@ -1137,10 +1143,14 @@ fn disc_roster_and_commands() -> Result<()> {
             assert!(demo.playback.is_none(), "replay stalled at fighter {i}, command {row}");
             assert!(demo.players.iter().all(|p| p.pos.is_finite()));
             connected += usize::from(hit);
+            // Throws have presses of their own while two bodies are paired.
+            let pressed = !matches!(guess, "Throw input" | "Directional inputs only");
+            mapped += usize::from(pressed && demo.players[0].missed == 0);
+            partial += usize::from(pressed && demo.players[0].missed != 0);
         }
     }
     eprintln!(
-        "{strikes} strikes, {intros} intros, {total} commands, {mapped} mapped, {throw_inputs} throw inputs, {directional} directional, {connected} with contact"
+        "{strikes} strikes, {intros} intros, {total} commands, {mapped} mapped, {partial} partial, {throw_inputs} throw inputs, {directional} directional, {connected} with contact"
     );
     let own: usize = data.fighters.iter().take(FIGHTERS).map(|b| b.commands.len()).sum();
     assert_eq!(own, 2971);
@@ -1175,9 +1185,9 @@ fn disc_roster_and_commands() -> Result<()> {
         assert!(command.notation.starts_with("During Mental Alertness (2)"));
     }
     assert_eq!(moves::status(jin, &jin.commands[55]), "Button sequence mapped");
-    assert!(mapped >= 2360);
+    assert!(mapped >= 2480);
     assert!(throw_inputs >= 303);
-    assert!(connected >= 2531);
+    assert!(connected >= 2680);
     assert!(strikes >= 3400);
     let b = &data.fighters[16];
     // Kazuya against Jin. The two Rising Uppercut and Hell Lancer
@@ -3585,15 +3595,8 @@ fn cornered(motion: u16, exits: Vec<crate::book::WallExit>, splat: crate::book::
     let data = Arc::get_mut(&mut f.data).unwrap();
     data.arenas[0].push(Wall { a: [0.8, -4.], b: [0.8, 4.], normal: [-1., 0.] });
     data.props = vec![vec![
-        Prop {
-            min: [0.9, -0.5],
-            max: [1.5, 0.5],
-            height: 1.,
-            intact: vec![450],
-            broken: vec![451],
-            ..Default::default()
-        },
-        Prop { min: [0.9, 2.], max: [1.5, 3.], height: 1., intact: vec![550], broken: vec![551], ..Default::default() },
+        Prop { min: [0.9, -0.5], max: [1.5, 0.5], intact: vec![450], broken: vec![451], ..Default::default() },
+        Prop { min: [0.9, 2.], max: [1.5, 3.], intact: vec![550], broken: vec![551], ..Default::default() },
     ]];
     let book = &mut data.fighters[0];
     let clip = |travel: i16, frames: usize| Receiver {
@@ -3787,10 +3790,15 @@ fn disc_wall_hits_work_for_every_fighter_and_arena() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
     let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
-    let count: Vec<_> = data.props.iter().map(Vec::len).collect();
-    println!("props {count:?}");
+    let count: Vec<_> = data.props.iter().map(|p| p.iter().filter(|p| !p.floor).count()).collect();
+    let floor: Vec<_> = data.props.iter().map(|p| p.iter().filter(|p| p.floor).count()).collect();
+    println!("props {count:?}, in the floor {floor:?}");
     assert_eq!(data.props.len(), data.arenas.len());
-    assert_eq!([0, 1, 2, 6, 8, 11, 13].map(|i| count[i]), [16, 7, 6, 12, 2, 14, 4]);
+    assert_eq!(count[..crate::ARENAS], [13, 7, 6, 0, 0, 0, 14, 0, 2, 5, 0, 14, 8, 4, 0, 0, 0, 0]);
+    // The panels of the Cove, the frogs of the garden, the floor of the
+    // Cathedral, and the lamps and the gratings of Acid Rain.
+    let want = [0, 0, 0, 0, 0, 0, 4, 3, 4, 12, 0, 0, 0, 0, 0, 0, 0, 0];
+    assert_eq!(floor[..crate::ARENAS], want);
     // The phone booths of Shinjuku and the pillars of the mall need two hits.
     if let [_, _, mall, _, street, _, _, parking, ..] = &data.props[crate::ARENAS..] {
         let tough = |props: &[crate::book::Prop]| props.iter().filter(|p| p.tough).count();
@@ -4364,5 +4372,105 @@ fn a_knockout_plays_the_end_of_the_song_in_borrowed_arenas() -> Result<()> {
         }
         assert_eq!(*songs.borrow(), want, "{}", stage.name);
     }
+    Ok(())
+}
+
+#[test]
+fn a_held_pad_or_a_landed_blow_leads_on() {
+    use crate::book::{COUNTER, GUARDED, HELD, HIT, Landing, Link, RELEASED, Strike};
+    let link = |buttons, directions, first, last, to| Link { buttons, directions, first, last, switch: last, to };
+    let way = |on, input| Landing { on, keep: false, input };
+    let m = Strike {
+        landings: vec![
+            way(HIT | COUNTER, link(2, 0, 10, 12, 1)),
+            way(COUNTER, link(0, 0, 10, 12, 2)),
+            way(GUARDED, link(0, 0, 10, 12, 3)),
+            way(HELD, link(0, 16, 5, 15, 4)),
+            way(RELEASED, link(2, 0, 20, 20, 5)),
+        ],
+        ..Default::default()
+    };
+    let to = |t, on, held, key| moves::landing(&m, t, on, held, key).map(|(l, pressed)| (l.to, pressed));
+    let right = Some(moves::Buffered::new(2, 2, 0));
+    assert_eq!(to(10, HIT, (2, 32), right), Some((1, true)));
+    assert_eq!(to(10, HIT, (2, 32), None), None);
+    assert_eq!(to(10, HIT | COUNTER, (0, 32), None), Some((2, false)));
+    assert_eq!(to(10, GUARDED, (0, 32), None), Some((3, false)));
+    // The pad is read at the switch, not when the window opens.
+    assert_eq!(to(14, 0, (0, 16), None), None);
+    assert_eq!(to(15, 0, (0, 16), None), Some((4, false)));
+    assert_eq!(to(15, 0, (0, 32), None), None);
+    assert_eq!(to(20, 0, (2, 32), None), None);
+    assert_eq!(to(20, 0, (1, 32), None), Some((5, false)));
+}
+#[test]
+fn a_press_on_the_switch_tick_is_in_time() {
+    use crate::book::Link;
+    let link = |last, switch| Link { buttons: 1, directions: 0, first: 1, last, switch, to: 7 };
+    let key = moves::Buffered::new(1, 1, 0);
+    for (l, frame, taken) in [(link(10, 10), 10, true), (link(10, 10), 11, true), (link(10, 10), 12, false)] {
+        assert_eq!(key.follow(&[l], frame).is_some(), taken);
+    }
+    // This one has switched long before.
+    assert!(key.follow(&[link(10, 5)], 11).is_none());
+}
+// The moves that a demonstration has to pass through.
+#[test]
+fn stances_and_branches_reach_their_own_moves() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    for (who, name, wanted) in [
+        // Lei keeps walking drunk, and Xiaoyu keeps her Phoenix.
+        (2, "Staggering Slide", vec![544]),
+        (2, "Tiger Sip", vec![426]),
+        (7, "Flower Garden", vec![600, 601]),
+        // Up picks the fans, and both kicks end them.
+        (7, "Ginger Snap", vec![514, 517]),
+        // Held back at the right moment.
+        (4, "Kamikaze Feint", vec![752]),
+        (30, "Skull Smasher Feint", vec![434]),
+        // Held on after the takeoff.
+        (1, "Somersault Fake", vec![474, 565]),
+        // The button is let go early.
+        (29, "Infinite Power", vec![364, 366]),
+    ] {
+        let row = data.fighters[who].commands.iter().position(|c| c.name.trim() == name);
+        let row = row.with_context(|| format!("no {name}"))?;
+        let mut demo = Fight::new(Mode::Practice, [who, (who + 1) % 33], data.clone(), 0);
+        demo.paused = true;
+        demo.list = Some(row);
+        demo.tick(&key(Key::Start));
+        let mut seen = vec![];
+        for _ in 0..600 {
+            demo.tick(&Input::default());
+            if let Action::Attack(id) = demo.players[0].action
+                && seen.last() != Some(&id)
+            {
+                seen.push(id);
+            }
+        }
+        assert!(wanted.iter().all(|id| seen.contains(id)), "{name}: {seen:?}");
+        assert_eq!(crate::fight::judge(&data, who, row), "Button sequence mapped", "{name}");
+    }
+    Ok(())
+}
+// Jun, Unknown and Michelle have presses in their lists that nothing on the
+// disc answers.
+#[test]
+fn commands_of_the_guests_play_to_the_end() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(std::io::BufReader::new(std::fs::File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    let mut lost = vec![];
+    for (who, book) in data.fighters.iter().enumerate().skip(33) {
+        for (row, c) in book.commands.iter().enumerate() {
+            if crate::fight::judge(&data, who, row) == "Partial input support" {
+                lost.push(c.name.as_str());
+            }
+        }
+    }
+    assert!(lost.iter().all(|n| ["10 Hit Combo 2", "Slash Upper Bow & Arrow Kick"].contains(n)), "{lost:?}");
+    assert!(lost.len() <= 3, "{lost:?}");
     Ok(())
 }
