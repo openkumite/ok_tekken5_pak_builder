@@ -2,16 +2,17 @@
 //! file holds those of its fighter: 16 records in section 14, which of them
 //! make up an effect in section 15 and their pictures in section 16. The
 //! disc's files 15 and 17 are the same for the effects all share.
-use crate::book::{Book, Flashes, Halo, Layer, Show, Strike};
+use crate::book::{Book, Flash, Flashes, Halo, Layer, Missile, Shard, Show, Strike};
 use crate::plates::Picture;
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::Vfs;
 use ok_tekken5_converter::{
     archive::{Disc, sections, u32_at},
     character::FIGHTERS,
-    tim2,
+    nud, tim2,
 };
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, btree_map::Entry};
 
 const RECORD: usize = 128;
@@ -200,11 +201,12 @@ impl<'a> Bank<'a> {
 }
 
 /// The numbers of the own effects in what the fighters of a book do.
-fn used(book: &Book) -> BTreeSet<u8> {
+fn used(book: &Book, scenes: &[Flash]) -> BTreeSet<u8> {
     let blows = book.strikes.values().flat_map(|s: &Strike| &s.flashes);
     let holds = book.throws.iter().flat_map(|t| t.flashes.iter().flatten());
     let mut out: BTreeSet<_> = blows
         .chain(holds)
+        .chain(scenes)
         .filter_map(|f| match f.show {
             Show::Own(n) => Some(n),
             _ => None,
@@ -241,7 +243,81 @@ fn own(chr: &[u8], n: usize, wanted: &BTreeSet<u8>, files: &dyn Vfs) -> Result<B
     Ok(out)
 }
 
-pub fn add(disc: &Disc, books: &[Book], files: &dyn Vfs) -> Result<Flashes> {
+// The effects of the entrances and victories of a fighter.
+fn scenes(scene: &Value) -> Result<Vec<Flash>> {
+    let mut out = vec![];
+    for clip in ["intro", "victory"].iter().filter_map(|k| scene[k].as_array()).flatten() {
+        for list in [&clip["flashes"], &clip["partner"]["flashes"]] {
+            if !list.is_null() {
+                out.extend(Vec::<Flash>::deserialize(list)?);
+            }
+        }
+    }
+    Ok(out)
+}
+
+// The flights of a model: u32 0x1c, nodes and frames from the start of the
+// motion. Each node has twelve floats on every tick, the last two unused.
+fn flight(d: &[u8], nodes: usize) -> Result<Vec<Vec<[i16; 10]>>> {
+    ensure!(u16_at(d, 0)? == 2 && usize::from(u16_at(d, 6)?) == nodes && nodes > 0, "unknown flight");
+    let rows = d.get(at(d, 8)? + 12..).context("truncated flight")?.as_chunks::<48>().0;
+    ensure!(!rows.is_empty() && rows.len().is_multiple_of(nodes), "uneven flight");
+    let node = |r: &[u8; 48]| -> [i16; 10] {
+        let value = |k: usize| f32::from_le_bytes([r[4 * k], r[4 * k + 1], r[4 * k + 2], r[4 * k + 3]]);
+        std::array::from_fn(|k| value(k) as i16)
+    };
+    Ok(rows.chunks(nodes).map(|tick| tick.iter().map(node).collect()).collect())
+}
+
+/// What flies off with the effects of a fighter. The rows that name them are
+/// in section 15 of the model, the tables in the files 6 and 7 of the costume:
+/// eight rows of four times (number, thing or -1, way, delay), and the
+/// pictures, models, materials, pairs of flight and model, and flights.
+fn things(disc: &Disc, id: u32, who: usize, effects: &[u8], wanted: &BTreeSet<u8>, files: &dyn Vfs) -> Result<Things> {
+    let mut out = Things::new();
+    let (Some(bank), Some(table)) = (disc.read(id + 6)?, disc.read(id + 7)?) else { return Ok(out) };
+    let parts = sections(&bank)?;
+    let part = |k: usize| parts.get(k).copied().with_context(|| format!("no part {k} of the things"));
+    let (pictures, models, pairs, flights) = (sections(part(0)?)?, sections(part(1)?)?, part(3)?, sections(part(4)?)?);
+    for &effect in wanted.iter().filter(|&&e| usize::from(e) < LAYERS) {
+        let row = u32_at(effects, 16 * usize::from(effect) + 4)? as i32;
+        let Ok(row) = usize::try_from(row) else { continue };
+        let mut list = vec![];
+        for k in 0..4 {
+            let entry = 64 * row + 16 * k;
+            let Ok(thing) = usize::try_from(u32_at(&table, entry + 4)? as i32) else { continue };
+            let (way, after) = (u32_at(&table, entry + 8)?, u32_at(&table, entry + 12)?);
+            ensure!(matches!(way, 1 | 2), "a thing flies in an unknown way");
+            let (path, model) = (at(pairs, 16 + 64 * thing + 8)?, at(pairs, 16 + 64 * thing + 12)?);
+            let mesh = nud::parse(models.get(model).context("no such model")?)?;
+            let nodes = mesh.iter().map(|p| p.object + 1).max().context("an empty model")?;
+            let file = format!("t5/flashes/{who:02}_thing_{model}.png");
+            // Its blend is that of the graphics chip: 0x48 adds.
+            let added = mesh.iter().any(|p| p.alpha & 0xff == 0x48);
+            let mut shards = vec![Shard::default(); nodes];
+            for p in &mesh {
+                for strip in &p.strips {
+                    for t in strip.windows(3).filter(|t| !t[2].no_draw) {
+                        shards[p.object].corners.extend(t.iter().map(|v| (v.pos, v.uv, v.color)));
+                    }
+                }
+            }
+            let data = pictures.get(model).context("no picture of the model")?;
+            let data = if added { halved(data)? } else { data.to_vec() };
+            let (_, picture) = tim2::scan(&data).into_iter().next().context("no picture of the model")?;
+            files.write(&file, &tim2::png(&picture)?)?;
+            let path = flight(flights.get(path).context("no such flight")?, nodes)?;
+            list.push(Missile { after: u8::try_from(after)?, back: way == 2, file, added, parts: shards, path });
+        }
+        if !list.is_empty() {
+            out.insert((u8::try_from(who)?, effect), list);
+        }
+    }
+    Ok(out)
+}
+type Things = BTreeMap<(u8, u8), Vec<Missile>>;
+
+pub fn add(disc: &Disc, books: &[Book], acts: &[Value], files: &dyn Vfs) -> Result<Flashes> {
     let file = |id: u32| disc.read(id)?.with_context(|| format!("missing file {id}"));
     let (records, pictures) = (file(15)?, file(17)?);
     let bank = Bank::read(&pictures)?;
@@ -253,8 +329,15 @@ pub fn add(disc: &Disc, books: &[Book], files: &dyn Vfs) -> Result<Flashes> {
         out.shared.insert(n, layer.with_context(|| format!("empty effect {n}"))?);
     }
     for (n, ((name, costumes), book)) in FIGHTERS.iter().zip(books).enumerate() {
-        let chr = file(230 + 11 * costumes.start + 10)?;
-        let set = own(&chr, n, &used(book), files).with_context(|| format!("reading the effects of {name}"))?;
+        let id = 230 + 11 * costumes.start;
+        let chr = file(id + 10)?;
+        let wanted = used(book, &acts.get(n).map_or(Ok(vec![]), scenes)?);
+        let set = own(&chr, n, &wanted, files).with_context(|| format!("reading the effects of {name}"))?;
+        let effects = sections(&chr)?;
+        let effects = effects.get(15).context("no effects")?;
+        let more =
+            things(disc, id, n, effects, &wanted, files).with_context(|| format!("reading what {name} throws"))?;
+        out.things.extend(more);
         ensure!(set.contains_key(&0), "{name} has no effect");
         out.own.push(set);
     }
@@ -430,11 +513,12 @@ mod tests {
         let books: Vec<_> = FIGHTERS
             .iter()
             .map(|_| {
-                let flashes = [3, 7].map(|n| crate::book::Flash { at: 1, joint: 10, show: Show::Own(n) }).to_vec();
+                let flashes =
+                    [3, 7].map(|n| crate::book::Flash { at: 1, joint: 10, turn: 0, show: Show::Own(n) }).to_vec();
                 Book { strikes: [(1, Strike { flashes, ..Default::default() })].into(), ..Default::default() }
             })
             .collect();
-        let all = add(&disc, &books, &files)?;
+        let all = add(&disc, &books, &[], &files)?;
         assert_eq!((all.own.len(), all.shared.len()), (FIGHTERS.len(), SHARED.len()));
         for layer in all.own.iter().flat_map(|o| o.values().flatten()).chain(all.shared.values()) {
             let sheet = Picture::read(&files.read(&layer.file)?)?;

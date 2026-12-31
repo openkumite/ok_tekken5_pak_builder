@@ -2260,10 +2260,15 @@ fn move_cues_are_present_and_whiffs_play_once_at_the_active_frame() -> Result<()
         for &(_, cue) in book.strikes.values().flat_map(|m| &m.cues).chain(clips.flat_map(|clip| &clip.cues)) {
             let (bank, slot) = match cue {
                 book::Cue::Voice(slot) => (voices, slot),
+                book::Cue::Beam => (voices, book::BEAM),
                 book::Cue::Effect(slot) => (35, slot),
             };
             let path = format!("assets/t5/effects/{bank:02}_{slot:02}.flac");
             assert!(pak.size(&path).is_some(), "{path}");
+        }
+        // Whatever flies like the laser sounds like it, and nothing else does.
+        for m in book.strikes.values() {
+            assert_eq!(m.cues.iter().any(|c| c.1 == book::Cue::Beam), m.flight == book::LASER, "{id}");
         }
     }
     let calls = Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -2350,6 +2355,14 @@ fn guard_retains_the_move_contact_sound_on_either_side() -> Result<()> {
 }
 
 #[test]
+fn the_hurt_cry_with_a_voice_for_the_weight_of_the_blow() {
+    let cries = [3, 2];
+    assert_eq!([18, 19, 20, 25].map(|damage| audio::cry(Some(&cries), damage).0), [20, 21, 40, 41]);
+    // Mokujin and the guests.
+    assert_eq!([Some(&[0; 2]), None].map(|c| audio::cry(c, 30).0), [1, 1]);
+}
+
+#[test]
 fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
     let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
     let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
@@ -2367,11 +2380,11 @@ fn practice_strikes_use_disc_swing_and_contact_sounds() -> Result<()> {
     for (ids, pad, damage, clips) in [
         ([10, 16], 1, 7, &["35_30", "35_06", "35_30"][..]),
         ([10, 16], 2, 9, &["35_30", "35_07", "35_30"]),
-        ([10, 16], 4, 19, &["10_00", "35_31", "35_16", "35_30", "16_08"]),
+        ([10, 16], 4, 19, &["10_00", "35_31", "35_16", "35_30", "16_21"]),
         ([10, 16], 8, 17, &["10_02", "35_31", "35_16", "35_30"]),
-        ([16, 8], 4, 18, &["16_00", "35_31", "35_16", "35_30", "08_10"]),
+        ([16, 8], 4, 18, &["16_00", "35_31", "35_16", "35_30", "08_23"]),
         ([8, 16], 8, 16, &["35_31", "35_16", "35_30"]),
-        ([29, 8], 8, 25, &["29_00", "35_31", "35_17", "35_30", "35_11", "08_10"]),
+        ([29, 8], 8, 25, &["29_00", "35_31", "35_17", "35_30", "35_11", "08_41"]),
     ] {
         let mut f = Fight::new(Mode::Practice, ids, data.clone(), 5);
         f.players[0].pos.y = -0.635;
@@ -2394,6 +2407,7 @@ fn arcade_catalog() -> Catalog {
     let mut data = menu_catalog(false);
     data.combat = Arc::new(Combat {
         flashes: Default::default(),
+        cries: vec![],
         fighters: (0..33).map(|_| Arc::get_mut(&mut example()).unwrap().fighters.pop().unwrap()).collect(),
         arenas: vec![vec![]; 18],
         solid: vec![],

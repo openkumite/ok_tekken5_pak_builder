@@ -309,7 +309,10 @@ impl View {
         stage.sight = None;
         stage.wide = borrowed::wide(s.fov, aspect);
         stage.stage(s, Some((mid, toward)), Wear::new(&m.f, floor))?;
-        let costume = data.model(group_picks(g)[i]);
+        let pick = group_picks(g)[i];
+        let costume = data.model(pick);
+        let who = data.flair(p.fighter, costume);
+        self.flashes.begin(data, &[who], m.f.arena, m.f.ticks, m.seats[0].player.pos)?;
         let fighter = self.dressed(i + 1, &costume.file, None)?;
         let slot = clip.map_or(book.intro, |c| c.slot);
         let pose = BattlePose { receiving: false, slot, frame: t, looped: false, victim: None, acting: &acting };
@@ -318,11 +321,16 @@ impl View {
             // The camera of the disc follows the recorded way instead.
             bones = fighter.place(bones, p.pos, facing)?;
         }
+        let joints = flashes::joints(&fighter.data, &bones);
+        let doing = clip.map(|c| Doing::acts(c, t, 0, [who; 2]));
+        let toward = if acting.shot.is_some() { Vec2::Y } else { facing };
         let root = bones[0].transform_point3(Vec3::ZERO);
         let sample = Sample { tick: s.tick, slot, frame: t, cinematic: acting.shot.is_some() };
         fighter.poser.gaze.apply(&fighter.data, &mut bones, None, sample, Playback::Live);
         fighter.drape(costume, &mut bones, sample, Playback::Live)?;
         fighter.animate(s, &bones, &[], None)?;
+        self.flashes.watch(&data.combat.flashes, i, doing, &joints, toward);
+        self.flashes.draw(&data.combat.flashes, data.vapor(m.f.arena), s)?;
         Ok([[root.x, 0., root.z]; 2])
     }
 }

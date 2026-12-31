@@ -87,12 +87,16 @@ pub struct Clip {
     pub voice: Vec<(u16, usize)>,
     #[serde(default)]
     pub cues: Vec<(u16, book::Cue)>,
+    #[serde(default)]
+    pub flashes: Vec<book::Flash>,
 }
 #[derive(Clone, Deserialize)]
 pub struct Partner {
     pub slot: u16,
     pub file: String,
     pub tracks: [Option<u16>; 4],
+    #[serde(default)]
+    pub flashes: Vec<book::Flash>,
 }
 #[derive(Deserialize, Default)]
 pub struct Scenes {

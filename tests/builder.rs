@@ -44,7 +44,7 @@ fn build_with(
 fn describes_the_disc_and_embeds_the_game() {
     let [game] = Tekken5.games() else { panic!("expected a single game") };
     let [disc, arenas, tag, third] = game.inputs else { panic!("expected four images") };
-    assert_eq!((game.id, game.data, game.version), ("t5", 11, env!("CARGO_PKG_VERSION")));
+    assert_eq!((game.id, game.data, game.version), ("t5", 12, env!("CARGO_PKG_VERSION")));
     assert_eq!((disc.id, disc.required, disc.kind), ("t5", true, InputKind::Image));
     assert_eq!(disc.optional.iter().map(|o| o.id).collect::<Vec<_>>(), ["music", "unlocks"]);
     assert_eq!((arenas.id, arenas.required, arenas.kind), ("t4", false, InputKind::Image));
@@ -161,6 +161,10 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
         assert_eq!(clip["voice"][0], serde_json::json!([at, 0]));
     }
     assert_eq!(scenes[8]["intro"][0]["cues"].as_array().unwrap().len(), 3);
+    // Jack-5 fires from both hands in his first entrance.
+    let shots = scenes[21]["intro"][0]["flashes"].as_array().unwrap();
+    assert_eq!(shots.len(), 6);
+    assert_eq!(shots[0], serde_json::json!({"at":102,"joint":9,"turn":-10924,"show":{"Own":6}}));
     let paired: Vec<_> = scenes
         .iter()
         .enumerate()
@@ -198,7 +202,7 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
     if let Some(locked) = locked {
         assert_eq!(index["locked"], locked);
     }
-    assert_eq!(index["combat"]["version"], 21);
+    assert_eq!(index["combat"]["version"], 22);
     assert_eq!(index["combat"]["file"], "t5/combat.t5");
     assert_eq!(index["format"], ok_tekken5_converter::pack::FORMAT);
     assert_eq!(index["source"]["disc"], "SLUS-21059");
@@ -213,7 +217,8 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
         ("fighters", 80 + guests[0] + guests[1]),
         ("items", 693),
         ("pictures", 123),
-        ("effects", 519),
+        // 201 of them are the cries of the hurt, one is the laser of Devil Jin.
+        ("effects", 721),
         ("music", if music { 42 } else { 0 }),
     ] {
         assert_eq!(index[key].as_array().unwrap().len(), count, "{key}");
@@ -262,6 +267,10 @@ fn verify(path: &Path, music: bool, arenas: bool, locked: Option<bool>) -> Resul
     collect(&index, &mut paths);
     // The pictures of the hit effects are in the combat data instead.
     let combat: book::Combat = postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?;
+    let cases = [6, 7].map(|effect| &combat.flashes.things[&(21, effect)][0]);
+    assert!(cases.iter().all(|c| c.path.len() == 32 && c.parts.len() == 1 && !c.added && !c.back));
+    assert_eq!(cases.map(|c| c.path[3][0][0]), [-268, 233]);
+    paths.extend(combat.flashes.things.values().flatten().map(|t| format!("assets/{}", t.file)));
     let flashes = &combat.flashes;
     let layers = flashes.own.iter().chain([&flashes.alex]).flat_map(|own| own.values().flatten());
     let aura = flashes.aura.iter().flat_map(|a| a.1.iter().map(|h| &h.layer));

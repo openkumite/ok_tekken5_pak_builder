@@ -515,6 +515,7 @@ impl Guest {
     fn cue(&mut self, cue: Cue) {
         match cue {
             Cue::Voice(slot) => self.call(self.data.who, (usize::from(slot), VOICE)),
+            Cue::Beam => self.call(self.data.who, (crate::book::BEAM.into(), VOICE)),
             Cue::Effect(slot) => self.call(35, (usize::from(slot), EFFECT)),
         }
     }
@@ -763,7 +764,7 @@ impl Guest {
             f.players[0].hp = life(self.health);
             let taken = (h.attack.damage * i32::from(LIFE) / 10000).clamp(0, 255) as u8;
             if taken >= 18 {
-                self.call(self.data.who, cry(self.data.who, taken));
+                self.call(self.data.who, cry(None, taken));
             }
         }
         let lies = matches!(p.action, Action::Ground(_) | Action::Down);

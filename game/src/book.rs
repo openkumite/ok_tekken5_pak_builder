@@ -4,20 +4,28 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 21;
+pub const VERSION: u32 = 22;
 
 // Fighter samples and shared effects use separate banks on the disc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Cue {
+    // A number of the fighter's own list, not of a sample in the bank.
     Voice(u8),
     Effect(u8),
+    // Devil Jin's laser. Its sample is in the bank of his voice.
+    Beam,
 }
+/// The slot behind the voices that the laser is written to.
+pub const BEAM: u8 = 13;
+pub const CRIES: [u8; 2] = [20, 40];
 // An effect that a move shows at a joint of a fighter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Flash {
     pub at: u16,
     // A joint of the file's skeleton.
     pub joint: u8,
+    // Which way it goes, from where the fighter looks: 65536 is a whole turn.
+    pub turn: i16,
     pub show: Show,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -44,6 +52,29 @@ pub struct Flashes {
     pub alex: BTreeMap<u8, Vec<Layer>>,
     // What always burns around the wolf of one fighter.
     pub aura: Option<(u8, Vec<Halo>)>,
+    // What flies off with an effect of a fighter, like the cartridge cases of Jack-5.
+    pub things: BTreeMap<(u8, u8), Vec<Missile>>,
+}
+
+/// A small model with a recorded flight.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct Missile {
+    // Ticks after the effect.
+    pub after: u8,
+    // It flies the way of the effect, or against it.
+    pub back: bool,
+    pub file: String,
+    // Whether its light is added to what is behind it.
+    pub added: bool,
+    pub parts: Vec<Shard>,
+    // For each tick and part: the place in millimetres, the turn about X, Y
+    // and Z in 65536ths, the size and the alpha in thousandths.
+    pub path: Vec<Vec<[i16; 10]>>,
+}
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+pub struct Shard {
+    // Triangles: the place, on the picture and the color, of which 128 is one.
+    pub corners: Vec<([f32; 3], [f32; 2], [u8; 4])>,
 }
 /// The joint of an effect on the floor.
 pub const GROUND: u8 = 0xff;
@@ -113,6 +144,9 @@ pub struct Combat {
     pub props: Vec<Vec<Prop>>,
     pub common: Vec<u8>,
     pub flashes: Flashes,
+    // How many cries each fighter of this disc has for light and heavy hits.
+    // Their samples begin at the slots of `CRIES`.
+    pub cries: Vec<[u8; 2]>,
 }
 
 // One breakable object by the wall or in the floor. The scene holds both

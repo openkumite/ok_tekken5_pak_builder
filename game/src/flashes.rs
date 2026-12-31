@@ -5,7 +5,7 @@
 //! so that games over a network and replays need no more than their ticks.
 use super::*;
 use crate::ALEX;
-use crate::book::{Flash, Flashes as Effects, GROUND, Halo, Layer, Show};
+use crate::book::{Flash, Flashes as Effects, GROUND, Halo, Layer, Missile, Show};
 use crate::fight::Impact;
 use crate::view::vapor::Vapor;
 use std::collections::BTreeMap;
@@ -14,6 +14,8 @@ const SHEET: u32 = IMPACT + 1024;
 // Layers of a fighter, and the place of the shared ones after all of them.
 const OWN: u32 = 16;
 const SHARED: u32 = SHEET + 64 * OWN;
+// Four things for each effect of a fighter fly off, after the shared ones.
+const THINGS: u32 = SHARED + 256;
 // What a strong hit adds to the spray of every hit.
 const STRONG: [u8; 3] = [2, 60, 61];
 const SEATS: usize = 6;
@@ -51,6 +53,11 @@ impl<'a> Doing<'a> {
     pub fn held(throw: &'a crate::book::Throw, hand: usize, frame: u16, side: usize, who: [usize; 2]) -> Self {
         Self { key: (2, hand as u32), frame, list: &throw.flashes[side], who }
     }
+    /// In an entrance or a victory. `role` 1 is the one who lost.
+    pub fn acts(clip: &'a crate::arcade::Clip, frame: u16, role: usize, who: [usize; 2]) -> Self {
+        let list = if role == 0 { &clip.flashes[..] } else { clip.partner.as_ref().map_or(&[][..], |p| &p.flashes) };
+        Self { key: (3, u32::from(clip.slot)), frame, list, who }
+    }
 }
 
 /// A layer of an effect in the air.
@@ -72,6 +79,8 @@ impl Live {
 #[derive(Default)]
 pub(super) struct Flashes {
     live: Vec<Live>,
+    // Things that fly off, whose ticks can still be to come.
+    thrown: Vec<Live>,
     seen: [Option<((u8, u32), i32)>; SEATS],
     hit: Option<(u8, Vec2)>,
     // Whether it was Alex who struck last, and not Roger Jr.
@@ -123,12 +132,13 @@ impl Flashes {
         let passed = ticks.wrapping_sub(self.tick);
         if passed > 60 {
             self.live.clear();
+            self.thrown.clear();
             self.seen = Default::default();
             self.hit = None;
         } else if passed < 8 && origin.distance(self.origin) > 3. {
             // The endless arenas move the fighters back to the middle.
             let by = origin - self.origin;
-            for f in &mut self.live {
+            for f in self.live.iter_mut().chain(&mut self.thrown) {
                 f.at += Vec3::new(by.x, 0., by.y);
             }
             self.ground.shift(by);
@@ -145,32 +155,33 @@ impl Flashes {
         for (who, set) in own {
             for (&effect, list) in set {
                 for (k, layer) in list.iter().enumerate() {
-                    wanted.insert(sheet((Some(who), effect, k), layer), layer);
+                    wanted.insert(sheet((Some(who), effect, k), layer), &layer.file);
+                }
+            }
+            for (&(_, effect), list) in all.things.range((who, 0)..=(who, u8::MAX)) {
+                for (k, thing) in list.iter().enumerate() {
+                    wanted.insert(piece(who, effect, k), &thing.file);
                 }
             }
         }
         if let Some((who, halos)) = &all.aura
             && fighters.contains(&usize::from(*who))
         {
-            wanted.extend(halos.iter().map(|h| (plate(*who, &h.layer), &h.layer)));
+            wanted.extend(halos.iter().map(|h| (plate(*who, &h.layer), &h.layer.file)));
         }
         for (&effect, layer) in &all.shared {
-            wanted.insert(sheet((None, effect, 0), layer), layer);
+            wanted.insert(sheet((None, effect, 0), layer), &layer.file);
         }
         for id in self.sheets.iter().filter(|id| !wanted.contains_key(id)) {
             scene::material(*id, [1, 1], Filter::Sharp, &[0; 4]);
         }
         self.sheets.retain(|id| wanted.contains_key(id));
-        for (id, layer) in wanted {
+        for (id, file) in wanted {
             if self.sheets.contains(&id) {
                 continue;
             }
-            let image = image::load_from_memory_with_format(&read(&layer.file)?, image::ImageFormat::Png)?.into_rgba8();
-            ensure!(
-                scene::material(id, [image.width(), image.height()], Filter::Smooth, &image),
-                "Cannot load {}",
-                layer.file
-            );
+            let image = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
+            ensure!(scene::material(id, [image.width(), image.height()], Filter::Smooth, &image), "Cannot load {file}");
             self.sheets.insert(id);
         }
         Ok(())
@@ -180,6 +191,11 @@ impl Flashes {
         for k in 0..layers(all, from).len() {
             self.count = self.count.wrapping_add(1);
             self.live.push(Live { from: (from.0, from.1, k), tick, at, toward, seed: self.count });
+        }
+        let things = from.0.and_then(|who| all.things.get(&(who, from.1)));
+        for (k, thing) in things.into_iter().flatten().enumerate() {
+            let tick = tick.wrapping_add(thing.after.into());
+            self.thrown.push(Live { from: (from.0, from.1, k), tick, at, toward, seed: 0 });
         }
     }
 
@@ -223,6 +239,9 @@ impl Flashes {
                 }
             };
             if from.0.is_some() || matches!(f.show, Show::Shared(_)) {
+                // Angles go from Z to X, those of the plane from X to Z.
+                let turn = -f32::from(f.turn) * std::f32::consts::TAU / 65536.;
+                let toward = toward.rotate(Vec2::from_angle(turn));
                 self.show(all, from, self.tick.wrapping_sub(d.frame.saturating_sub(f.at).into()), at, toward);
             }
         }
@@ -278,6 +297,19 @@ impl Flashes {
             }
             true
         });
+        self.thrown.retain(|f| {
+            let (Some(who), effect, k) = f.from else { return false };
+            let Some(thing) = all.things.get(&(who, effect)).and_then(|t| t.get(k)) else { return false };
+            let age = tick.wrapping_sub(f.tick) as i32;
+            if age >= thing.path.len() as i32 {
+                return false;
+            }
+            if let Ok(age) = usize::try_from(age) {
+                let out = lists.entry(piece(who, effect, k)).or_insert((thing.added, vec![]));
+                pieces(&mut out.1, thing, f, age, eye);
+            }
+            true
+        });
         if let Some((who, halos)) = &all.aura {
             for &(n, at) in &self.halos {
                 let Some(Halo { layer, every, random, .. }) = halos.get(n) else { continue };
@@ -297,8 +329,11 @@ impl Flashes {
             if vertices.is_empty() || !self.sheets.contains(&id) {
                 continue;
             }
-            let indices: Vec<_> =
-                (0..vertices.len() as u32 / 4).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| 4 * q + k)).collect();
+            let indices: Vec<_> = if id >= THINGS {
+                (0..vertices.len() as u32).collect()
+            } else {
+                (0..vertices.len() as u32 / 4).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| 4 * q + k)).collect()
+            };
             let surface = if added { Surface::Additive } else { Surface::Translucent };
             ensure!(scene::mesh(id, id, surface, false, &vertices, &indices), "Cannot draw an effect");
             meshes.push(id);
@@ -310,6 +345,49 @@ impl Flashes {
         self.meshes = meshes;
         Ok(())
     }
+}
+
+fn piece(who: u8, effect: u8, k: usize) -> u32 {
+    THINGS + 4 * (u32::from(who) * OWN + u32::from(effect).min(OWN - 1)) + (k as u32).min(3)
+}
+
+// The triangles of a thing at this age, the far ones first.
+fn pieces(out: &mut Vec<Vertex>, thing: &Missile, f: &Live, age: usize, eye: Vec3) {
+    let Some(step) = thing.path.get(age) else { return };
+    let toward = if thing.back { -f.toward } else { f.toward };
+    let base = Mat4::from_translation(f.at) * Mat4::from_rotation_y(toward.x.atan2(toward.y));
+    let mut all = vec![];
+    for (part, p) in thing.parts.iter().zip(step) {
+        let [x, y, z, a, b, c, w, h, d, alpha] = p.map(f32::from);
+        if alpha <= 0. {
+            continue;
+        }
+        let [a, b, c] = [a, b, c].map(|v| v * std::f32::consts::TAU / 65536.);
+        let place = base
+            * Mat4::from_translation(Vec3::new(x, y, z) * MM)
+            * Mat4::from_euler(glam::EulerRot::ZYX, c, b, a)
+            * Mat4::from_scale(Vec3::new(w, h, d) * MM * MM);
+        // The sheets of added light have half their alpha.
+        let alpha = alpha * MM / 128. * if thing.added { 2. } else { 1. };
+        for t in part.corners.as_chunks::<3>().0 {
+            let t = t.map(|(at, uv, color)| {
+                let [r, g, b, a] = color.map(f32::from);
+                let light = a * alpha;
+                let more = if thing.added { light.max(1.) } else { 1. } / 128.;
+                Vertex {
+                    pos: place.transform_point3(at.into()).into(),
+                    uv,
+                    color: [r * more, g * more, b * more, light.min(1.)],
+                    material: [1.; 4],
+                    ..Default::default()
+                }
+            });
+            let middle = t.iter().map(|v| Vec3::from(v.pos)).sum::<Vec3>() / 3.;
+            all.push((middle.distance_squared(eye), t));
+        }
+    }
+    all.sort_by(|a, b| b.0.total_cmp(&a.0));
+    out.extend(all.into_iter().flat_map(|t| t.1));
 }
 
 pub(super) struct Particle {
@@ -527,7 +605,10 @@ mod tests {
     fn a_move_shows_each_of_its_effects_once() {
         let mut all = Effects { own: vec![Default::default(); 2], ..Default::default() };
         all.own[1].insert(0, vec![fire()]);
-        let list = [Flash { at: 5, joint: 10, show: Show::Own(0) }, Flash { at: 7, joint: 14, show: Show::Theirs(0) }];
+        let list = [
+            Flash { at: 5, joint: 10, turn: 0, show: Show::Own(0) },
+            Flash { at: 7, joint: 14, turn: 0, show: Show::Theirs(0) },
+        ];
         let mut f = Flashes::default();
         let mut step = |frame: u16, key: u32| {
             f.tick = f.tick.wrapping_add(1);
@@ -585,10 +666,39 @@ mod tests {
     fn dust_rises_from_the_floor_below_the_body() {
         let mut all = Effects::default();
         all.shared.insert(9, fire());
-        let list = [Flash { at: 0, joint: GROUND, show: Show::Shared(9) }];
+        let list = [Flash { at: 0, joint: GROUND, turn: 0, show: Show::Shared(9) }];
         let mut f = Flashes::default();
         let doing = Doing { key: (1, 1), frame: 0, list: &list, who: [0, 1] };
         f.watch(&all, 0, Some(doing), &[Vec3::new(2., 1., 3.), Vec3::new(9., 0.25, 9.)], Vec2::X);
         assert_eq!(f.live[0].at, Vec3::new(2., 0.25, 3.));
+    }
+    #[test]
+    fn a_cartridge_case_leaves_the_hand_to_the_side_and_is_gone_at_the_end() {
+        use crate::book::Shard;
+        let mut all = Effects::default();
+        let corners = [[0.; 3], [1000., 0., 0.], [0., 1000., 0.]].map(|at| (at, [0.; 2], [128; 4])).to_vec();
+        let step = |x, z, alpha| vec![[x, 0, z, 0, 0, 0, 25, 25, 25, alpha]];
+        let path = vec![step(0, 0, 1000), step(-300, 0, 500), step(0, 1000, 500)];
+        let thing = Missile { after: 1, parts: vec![Shard { corners }], path, ..Default::default() };
+        all.things.insert((21, 6), vec![thing]);
+        let mut f = Flashes { tick: 50, ..Default::default() };
+        // A quarter turn from Z leads to X.
+        let list = [Flash { at: 4, joint: 0, turn: 16384, show: Show::Own(6) }];
+        let doing = Doing { key: (3, 1), frame: 4, list: &list, who: [21, 0] };
+        f.watch(&all, 0, Some(doing), &[Vec3::ONE], Vec2::Y);
+        assert_eq!((f.live.len(), f.thrown.len(), f.thrown[0].tick), (0, 1, 51));
+        let corner = |age| {
+            let mut out = vec![];
+            pieces(&mut out, &all.things[&(21, 6)][0], &f.thrown[0], age, Vec3::ZERO);
+            out.first().map(|v| (Vec3::from(v.pos), v.color[3]))
+        };
+        let near = |age, at: [f32; 3], alpha: f32| {
+            let (p, a) = corner(age).unwrap();
+            assert!(p.distance(at.into()) < 1e-4 && (a - alpha).abs() < 1e-5, "{p} {a}");
+        };
+        near(0, [1., 1., 1.], 1.);
+        near(1, [1., 1., 1.3], 0.5);
+        near(2, [2., 1., 1.], 0.5);
+        assert!(corner(3).is_none());
     }
 }

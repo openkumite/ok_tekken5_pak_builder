@@ -1,6 +1,6 @@
 # Local combat in version 0.11
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 21 uses pak data version 11. Raise both whenever `Book` changes: OpenKumite swaps only the logic of a pak whose data version is the same. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 22 uses pak data version 12. Raise both whenever `Book` changes: OpenKumite swaps only the logic of a pak whose data version is the same. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
@@ -166,6 +166,8 @@ In a PCSX2 VS recording of Kazuya and Christie, her first entrance used move 101
 
 Each move’s word at byte 44 points into COM table 12. The list ends at `0xffff`. Entries in bank 2 select fighter voices. Codes `0x601e` and `0x601f` select an extra sample on contact. The builder also reads timed `0x814e` events from table 8 and converts their animation times with the move’s playback clock. Sound triggers follow the displayed frame during hit stop and replay.
 
+The number of a voice is not the number of a sample. File 7 lists the samples of each fighter with the kinds of voice they serve: attacks, cries and the numbered codes. They differ for Devil Jin and Jack-5. The first sample of Devil Jin’s bank is his laser, which belongs to no kind. It plays with event `0x80a9`, on the first active tick of a beam and in one victory pose.
+
 | Standing move | Voice at startup | Whoosh on a miss | First active tick |
 | --- | --- | --- | --- |
 | Devil Jin left kick | 29 / 0 | 35 / 31 | 14 |
@@ -175,7 +177,7 @@ Each move’s word at byte 44 points into COM table 12. The list ends at `0xffff
 | Christie left kick | None | 35 / 31 | 18 |
 | Christie right kick | None | 35 / 31 | 12 |
 
-PCSX2 showed one sample on Christie’s missed jab and missed right kick at ticks 10 and 12. On a hit her right kick added 35 / 16 and 35 / 30. Her left kick used 35 / 31 for the extra layer. Blocking all four standing attacks from both Christie and Kazuya produced 35 / 18 with the move’s contact layer. A hit from Kazuya’s standing left kick played Christie’s receiving voice 10. The primary impact and hurt sound selection still rely on estimates outside the sampled moves. Sample interpolation, envelope, reverb, pitch variation and voice priority can also change the mix.
+PCSX2 showed one sample on Christie’s missed jab and missed right kick at ticks 10 and 12. On a hit her right kick added 35 / 16 and 35 / 30. Her left kick used 35 / 31 for the extra layer. Blocking all four standing attacks from both Christie and Kazuya produced 35 / 18 with the move’s contact layer. A hit from Kazuya’s standing left kick played Christie’s receiving voice 10, one of five that file 7 lists for hits under 20 damage. Heavier hits have a list of their own. The game takes both lists for all fighters from 18 damage on. The original draws lots for the cry and is silent half the time. The primary impact and hurt sound selection still rely on estimates outside the sampled moves. Sample interpolation, envelope, reverb, pitch variation and voice priority can also change the mix.
 
 ## PCSX2 comparison
 
@@ -274,6 +276,11 @@ A hit with 21 or more damage shows effect 0 of the attacker at the contact, with
 | `0x801f`, `0x8021` | A parry, a guard |
 | `0x8020` | Dust from the floor |
 | `0x802b` | The shared effect in the low byte, at the joint in the high byte |
+| `0x8033` | The way of the effects that follow on the same tick, as a turn from where the fighter looks. 65,536 is a whole one |
+
+The same events run in entrances and victory poses.
+
+The second number of a row in section 15 is not -1 for effects that throw a model: the cartridge cases of Jack-5, the rays of Steve’s strong hits and two of Jinpachi’s. Files 6 and 7 of a costume hold these. File 7 has eight rows of four times a number, a thing or -1, its way and its delay. File 6 has pictures, models, materials, pairs of flight and model, and flights. A flight gives every part twelve numbers per tick: place, turn about X, Y and Z, size and alpha in thousandths. The last two are unused. Jack-5’s cases fly for 32 ticks, in his entrance and with his gun punches.
 
 The effects belong to the picture, not to the simulation, so they cannot change a network game.
 

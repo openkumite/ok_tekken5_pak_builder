@@ -102,6 +102,8 @@ impl<'a> List<'a> {
                         cues.push((h(row, 0)? & 0x7fff, cue));
                     }
                 }
+                // Only the beams have this one, on their first active tick.
+                0x80a9 if m[64] == 0x75 => cues.push((h(row, 0)? & 0x3fff, Cue::Beam)),
                 _ => {}
             }
         }
@@ -113,6 +115,7 @@ impl<'a> List<'a> {
     fn flashes(&self, m: &[u8]) -> Result<Vec<Flash>> {
         let start = index(m, 48)?;
         let mut out = vec![];
+        let mut way = (0, 0);
         if start == u32::MAX as usize {
             return Ok(out);
         }
@@ -121,6 +124,13 @@ impl<'a> List<'a> {
             if when == 0 || code == 0 {
                 break;
             }
+            let at = when & 0x3fff;
+            // The way of what comes next on the same tick.
+            if code == 0x8033 {
+                way = (at, value as i16);
+                continue;
+            }
+            let turn = if way.0 == at { way.1 } else { 0 };
             let [low, high] = value.to_le_bytes();
             let (bone, shows) = match code {
                 0x8019 | 0x801a => (low, vec![Show::Own(0)]),
@@ -135,9 +145,8 @@ impl<'a> List<'a> {
                 0x807f => (GROUND, vec![Show::Landing(blow(low))]),
                 _ => continue,
             };
-            let at = when & 0x3fff;
             let joint = if matches!(code, 0x800d | 0x807f) { GROUND } else { joint(bone) };
-            out.extend(shows.into_iter().map(|show| Flash { at, joint, show }));
+            out.extend(shows.into_iter().map(|show| Flash { at, joint, turn, show }));
         }
         Ok(out)
     }
@@ -2528,8 +2537,7 @@ impl Source<'_> {
                 }
             }
             let cues = l.timed_sounds(m)?;
-            let mut clip =
-                json!({"slot":slot,"frames":frames,"voice":voice,"cues":cues,"text":subtitles,"tracks":tracks});
+            let mut clip = json!({"slot":slot,"frames":frames,"voice":voice,"cues":cues,"text":subtitles,"tracks":tracks,"flashes":l.flashes(m)?});
             if let Some(&other) = partners.get(name) {
                 let id = self.motion(other)?;
                 let bank = if id & 0x8000 != 0 { self.common } else { &self.own };
@@ -2539,7 +2547,7 @@ impl Source<'_> {
                 let mut payload = b"T5VP".to_vec();
                 payload.extend(postcard::to_allocvec(&body)?);
                 files.write(&file, &payload)?;
-                clip["partner"] = json!({"slot":h(other,8)?, "file":file, "tracks":l.scene_tracks(other)?});
+                clip["partner"] = json!({"slot":h(other,8)?, "file":file, "tracks":l.scene_tracks(other)?, "flashes":l.flashes(other)?});
             }
             target.push(clip);
         }
@@ -3034,7 +3042,7 @@ pub fn add(
         fighters.push(book);
         scenes.push(actor);
     }
-    let mut flashes = crate::flashes::add(disc, &fighters, files)?;
+    let mut flashes = crate::flashes::add(disc, &fighters, &scenes, files)?;
     let mut arenas = vec![];
     let mut props = vec![];
     for i in 0..arena::ARENAS {
@@ -3072,7 +3080,7 @@ pub fn add(
         let mut books = crate::guests::visitors(from, files, &common, like, &mut index, &mut flashes)?;
         fighters.append(&mut books);
     }
-    let combat = Combat { fighters, arenas, solid, props, common: bytes, flashes };
+    let combat = Combat { fighters, arenas, solid, props, common: bytes, flashes, cries: crate::effects::cries(disc)? };
     files.write("t5/combat.t5", &postcard::to_allocvec(&combat)?)?;
     arcade["scenes"] = serde_json::json!(scenes);
     index["arcade"] = arcade;

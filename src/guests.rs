@@ -973,7 +973,7 @@ impl Fighter<'_> {
                 22 => BONE[6] as u8,
                 _ => BONE.get(slot).map_or(BONE[HEAD], |&b| b) as u8,
             };
-            out.extend(list.iter().map(|&show| Flash { at: p.frame, joint, show }));
+            out.extend(list.iter().map(|&show| Flash { at: p.frame, joint, turn: 0, show }));
         }
         out
     }

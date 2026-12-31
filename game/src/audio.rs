@@ -183,6 +183,7 @@ fn cue(fighter: usize, side: usize, cue: book::Cue, at: u16, allow_voice: bool) 
             play(bank(fighter), usize::from(slot), VOICE, Some(1 + side as u8));
         }
         book::Cue::Voice(_) => {}
+        book::Cue::Beam => play(bank(fighter), book::BEAM.into(), VOICE, None),
         book::Cue::Effect(24) => {
             // Quiet steps under the entrance dialogue. The SPU2 varies
             // pitch between steps. Use a repeatable set for replays.
@@ -327,17 +328,17 @@ pub(super) fn blow(strike: Option<&book::Strike>, damage: u8, blocked: bool) -> 
     std::iter::once((effect, gain / 16384.)).chain(strike.and_then(layer)).chain(heavy)
 }
 
-fn groan(fighter: usize, side: usize, damage: u8) {
-    let (voice, gain) = cry(fighter, damage);
+fn groan(data: &book::Combat, fighter: usize, side: usize, damage: u8) {
+    let (voice, gain) = cry(data.cries.get(fighter), damage);
     play(bank(fighter), voice, gain, Some(1 + side as u8));
 }
-/// What somebody hurt this much says, from 18 on.
-pub(super) fn cry(fighter: usize, damage: u8) -> (usize, f32) {
-    // Receiving voices are separate from the attacker's COM
-    // list. Keep the old fallback outside the sampled banks.
-    match fighter {
-        8 => (10, 11832. / 16384.),
-        16 => (if damage > 20 { 9 } else { 8 }, 11832. / 16384.),
+/// What somebody hurt this much says, from 18 on. The disc draws lots among
+/// the cries for light or heavy hits. Every replay has to choose the same.
+/// The guests have one cry, and Mokujin has none on the disc.
+pub(super) fn cry(cries: Option<&[u8; 2]>, damage: u8) -> (usize, f32) {
+    let heavy = usize::from(damage >= 20);
+    match cries.map(|c| c[heavy]) {
+        Some(n) if n > 0 => (usize::from(book::CRIES[heavy] + damage % n), VOICE),
         _ => (1, 0.54),
     }
 }
@@ -395,7 +396,7 @@ pub fn melee(m: &mut Melee, input: &Input) -> Event {
         };
         impact(strike, damage);
         if damage >= 18 {
-            groan(speaker(m.seats[b.victim].player.fighter, b.victim), b.victim % 2, damage);
+            groan(&m.f.data, speaker(m.seats[b.victim].player.fighter, b.victim), b.victim % 2, damage);
         }
     }
     event
@@ -481,6 +482,7 @@ pub fn raid(data: &Catalog, r: &mut Raid, input: &Input) -> Event {
         impact(strike, damage);
         if damage >= 18 && speaks(r, b.victim) {
             groan(
+                &r.f.data,
                 if b.victim < 4 {
                     speaker(r.seats[b.victim].player.fighter, b.victim)
                 } else {
@@ -589,7 +591,7 @@ pub fn tick(f: &mut Fight, input: &Input) -> Event {
             };
             impact(strike, damage);
             if damage >= 18 && (f.preview().is_none() || side == 0) {
-                groan(speaker(p.fighter, side), side, damage);
+                groan(&f.data, speaker(p.fighter, side), side, damage);
             }
             let vibration = f.ranked.as_ref().map_or_else(
                 || f.mode == Mode::Practice || f.controls[side].vibration,

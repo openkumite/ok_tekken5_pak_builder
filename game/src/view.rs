@@ -2071,6 +2071,8 @@ impl View {
                 && f.entrance().is_none()
                 && !matches!(cut, Some(Cut::Victory(_)));
             // Stay on one lens from the round opening through the KO follow-through.
+            // Entrances and victories have effects of their own.
+            let vivid = !awaiting && (playing || preview || cue.is_some());
             let fighting = playing && f.pair.is_none() && matches!(cut, None | Some(Cut::Finish));
             let (_, target_y, eye_y) = f.camera();
             let mut d = ((distance + 1.77) / (aspect * 0.606)).max(4.47 + 0.10 * distance);
@@ -2374,9 +2376,10 @@ impl View {
                     let gap = f.players[0].pos.distance(f.players[1].pos);
                     flights.extend(Flight::from(p, book, head, facing, gap));
                 }
-                if (playing || preview) && !awaiting {
+                if vivid {
                     let who = [i, 1 - i].map(|i| who[i]);
                     let doing = match f.pair {
+                        _ if let Some((side, clip, t)) = cue => Some(Doing::acts(clip, t, usize::from(i != side), who)),
                         Some(pair) => {
                             let side = usize::from(i != pair.attacker);
                             let throw = &f.book(pair.attacker).throws[pair.hand];
@@ -2385,7 +2388,9 @@ impl View {
                         None => Doing::of(p, book, &f.data.fighters[p.origin()], who),
                     };
                     let joints = flashes::joints(&fighter.data, &bones);
-                    self.flashes.watch(&data.combat.flashes, i, doing, &joints, facing);
+                    // The shots of the disc have their own ground plan.
+                    let toward = if acting.shot.is_some() { Vec2::Y } else { facing };
+                    self.flashes.watch(&data.combat.flashes, i, doing, &joints, toward);
                 }
                 let tick = if awaiting { g.time } else { s.tick };
                 points[i] = if acting.shot.is_some() {
@@ -2431,6 +2436,8 @@ impl View {
             flight::draw(&mut s, &flights);
             if playing || preview {
                 self.flashes.struck(&data.combat.flashes, f.impact, 0.);
+            }
+            if vivid {
                 self.flashes.draw(&data.combat.flashes, data.vapor(g.arena), &mut s)?;
             }
         } else if g.page == Page::Rankings {
