@@ -806,12 +806,17 @@ impl Fighter<'_> {
             }
             .min(12000) as i16;
         }
+        // A blade, a tail or a thing that flies has no joints at its ends.
+        if more > 0 || flight != 0 || attack.is_none_or(|a| a.object_driven) {
+            baked.shafts.clear();
+        }
         let end = self.length(m)?.max(last + 1);
         let mut out = Strike {
             lean: baked.lean,
             body: baked.body,
             travel: baked.travel,
             contacts: baked.contacts,
+            shafts: baked.shafts,
             limbs,
             motion: m.motion,
             first,

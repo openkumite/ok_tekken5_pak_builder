@@ -1,6 +1,6 @@
 # Local combat in version 0.11
 
-The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 24 uses pak data version 14. Raise both whenever `Book` changes: OpenKumite swaps only the logic of a pak whose data version is the same. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
+The USA disc reader lives in [src/combat.rs](../src/combat.rs). It writes a [shared data structure](../game/src/book.rs) into `assets/t5/combat.t5` using Postcard. The converter manifest lists this file under `combat`. Combat format 25 uses pak data version 15. Raise both whenever `Book` changes: OpenKumite swaps only the logic of a pak whose data version is the same. Rebuild older paks from the USA disc. Replacing the WebAssembly alone would leave the new combat tables missing.
 
 ## What the builder reads
 
@@ -56,6 +56,12 @@ A receiver motion with bit 14 set and bit 15 clear comes from the attacker’s b
 In PCSX2 Practice, Hwoarang’s left punch and standing left kick against Feng used the same receiving motion (0x8292) with different impulses. The right punch and standing right kick used 0x82ac. The tests start at a 1.24 m gap and compare the hit tick, damage, motion and spacing. A high kick clears the overlapping ankle and neck along the fight axis. A low kick can push both fighters apart during the first sideways flinch (0x82bb).
 
 Hwoarang’s forward right kick connects on tick 18 from 1.24 m and tick 19 from 2 m. For high kicks with multiple active frames, the contact check uses the ankle’s lateral offset and an estimated combined radius of 44 cm for the head and foot. A mid punch can catch the leading elbow before reaching the torso, as Hwoarang’s rising right punch does against Feng at 2 m.
+
+The limbs of a strike come in two pairs. Most often the first pair is the tip alone and the second the tip with the joint behind it, such as 20, 0, 20 and 19 for a right foot and its shin. The builder stores both ends of such a shin or forearm as `shafts`, next to the tip in `contacts`. The game tests both against the same balls around the neck, elbows, hips, knees and ankles that keep the fighters apart. A high strike only looks for the head. The ankle and the knee add 14.4 cm of their own, the elbow and the fist 11.5 cm.
+
+Each demonstration of the command list stores the distance at which the fighters begin. A first strike that misses from there is a sign of a wrong reach.
+
+A body that falls out of the air counts as lying once it has reached the floor, for strikes with a reaction on the floor. A fall that began on the floor does not, or a stomp could repeat without end.
 
 ### Hwoarang against Feng in Practice
 
@@ -314,7 +320,7 @@ Forty-five demonstrations begin with the opponent on the floor. The game takes t
 
 A wind-up without a blow follows an unconditional link even when its window covers several ticks. This gives Kuma's Hunting Hip Smash its blow. The Cyclone of Steve turns left or right with up or down alone, and the two are swapped on the right side of the screen. Its last part has an unknown condition, which the game takes as met because the recorded follow-ups pass through it.
 
-The practice test ran the first recording of every named command against Kazuya. Of all 3,357 commands with the guests, every button press took effect in 2,832. Another 474 are throw inputs and 16 directional inputs. In 35 a press came to nothing. Some of these are extra presses in the recording that have no move to start, and others need an input or condition that the game does not read yet. In 3,063 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
+The practice test ran the first recording of every named command against Kazuya. Of all 3,357 commands with the guests, every button press took effect in 2,832. Another 474 are throw inputs and 16 directional inputs. In 35 a press came to nothing. Some of these are extra presses in the recording that have no move to start, and others need an input or condition that the game does not read yet. In 3,082 demonstrations the player dealt damage at least once. Hits by the dummy are excluded. A single hit can be part of an incomplete string. Stances and parries can succeed without damaging the opponent. These counts do not measure fidelity.
 
 The nine fighters of the Tekken Tag and Tekken 3 discs have 386 commands. In three of them a press comes to nothing: “10 Hit Combo 2” of Jun and Unknown and “Slash Upper Bow & Arrow Kick” of Michelle. The lists print these presses, but the cancels of the disc have no move for them.
 

@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const VERSION: u32 = 24;
+pub const VERSION: u32 = 25;
 
 // Fighter samples and shared effects use separate banks on the disc.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -506,6 +506,9 @@ pub struct Strike {
     pub steps: Vec<StanceStep>,
     pub travel: Vec<[i16; 2]>,
     pub contacts: Vec<[i16; 3]>,
+    // Both ends of a shin or forearm that strikes along its whole length, with
+    // as many entries as the contacts, or none.
+    pub shafts: Vec<[[i16; 3]; 2]>,
     pub hit: Reaction,
     pub guard: Reaction,
     pub counter: Reaction,

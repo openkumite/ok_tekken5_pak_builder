@@ -1408,6 +1408,7 @@ pub(crate) struct Baked {
     pub travel: Vec<[i16; 2]>,
     pub lean: Vec<[i16; 2]>,
     pub contacts: Vec<[i16; 3]>,
+    pub shafts: Vec<[[i16; 3]; 2]>,
     pub body: Vec<Body>,
 }
 
@@ -1493,6 +1494,15 @@ fn blade(bones: &[skeleton::Bone]) -> Vec<usize> {
     }
     vec![]
 }
+// The limbs of a strike come in two pairs: the tip alone, then most often the
+// tip and the joint behind it. Such a pair is the whole shin or forearm.
+fn shaft(limbs: [u8; 4]) -> Option<[usize; 2]> {
+    let pairs = [[limbs[2], limbs[3]], [limbs[0], limbs[1]]];
+    pairs.into_iter().filter(|[a, b]| *a != 0 && *b != 0 && a != b).find_map(|pair| {
+        let [a, b] = pair.map(|l| joints(l, &[]).0.first().copied());
+        Some([a?, b?])
+    })
+}
 // Preserve root travel. Bake the furthest striking joint for each
 // active frame relative to the hips, in the fighter's coordinates.
 pub(crate) fn bake(
@@ -1503,7 +1513,7 @@ pub(crate) fn bake(
     (first, last): (u16, u16),
     limbs: [u8; 4],
 ) -> Result<Baked> {
-    let mut out = Baked { travel: vec![[0, 0]], lean: vec![[0, 0]], contacts: vec![], body: vec![] };
+    let mut out = Baked { travel: vec![[0, 0]], lean: vec![[0, 0]], contacts: vec![], shafts: vec![], body: vec![] };
     let mut previous = None;
     let mut rig = bones[..21].to_vec();
     let blade: Vec<usize> = blade(bones)
@@ -1549,10 +1559,13 @@ pub(crate) fn bake(
         // The limb can be behind the hips. Its height still counts.
         let best = if best[2] == f32::MIN { [0.; 3] } else { [best[0], best[1], best[2].max(0.)] };
         let point = best.map(|x| x.round() as i16);
-        if first == 1 && t == 1 {
+        let ends = shaft(limbs).map(|pair| {
+            pair.map(|b| [world[b][12] - p[0], world[b][13], world[b][14] - p[2]].map(|v| v.round() as i16))
+        });
+        for _ in 0..if first == 1 && t == 1 { 2 } else { 1 } {
             out.contacts.push(point);
+            out.shafts.extend(ends);
         }
-        out.contacts.push(point);
     }
     Ok(out)
 }
@@ -1831,7 +1844,8 @@ impl Source<'_> {
             }
             if m.away {
                 m.travel.iter_mut().flatten().for_each(|v| *v = -*v);
-                m.contacts.iter_mut().for_each(|c| (c[0], c[2]) = (-c[0], -c[2]));
+                let ends = m.shafts.iter_mut().flatten();
+                m.contacts.iter_mut().chain(ends).for_each(|c| (c[0], c[2]) = (-c[0], -c[2]));
             }
         }
         Ok(())
@@ -1914,7 +1928,7 @@ impl Source<'_> {
             0x72 => crate::book::FIREBALL,
             _ => 0,
         };
-        let Baked { mut travel, lean, mut contacts, body: body_frames } =
+        let Baked { mut travel, lean, mut contacts, mut shafts, body: body_frames } =
             bake(&self.bones, self.scale, &frames, &poses, (first, last), m[64..68].try_into()?)?;
         // A leap has a speed of its own on top of the clip.
         let (speed, from, to) = l.speed(m)?;
@@ -1924,6 +1938,9 @@ impl Source<'_> {
             let sum = (speed * (n + 1) as f32).round() as i16;
             step[1] += sum - done;
             done = sum;
+        }
+        if flight != 0 {
+            shafts.clear();
         }
         // One of the beams is for an opponent on the floor.
         let height = if l.name(m)?.ends_with("beam_dw") { 250 } else { 1100 };
@@ -2059,6 +2076,7 @@ impl Source<'_> {
             grabs: vec![],
             travel,
             contacts,
+            shafts,
             hit: l.reaction(reaction, 52, 0)?,
             counter: l.reaction(reaction, 56, 16)?,
             guard: l.reaction(reaction, guard, 24)?,

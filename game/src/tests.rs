@@ -368,6 +368,17 @@ fn jumps_crouches_and_vertical_taps() {
         }
         assert_eq!(f.players[0].action, Action::Idle);
     }
+    // Tap twice, then hold: one walk around the opponent, without a jump.
+    for dir in [UP, DOWN] {
+        let mut f = close(Mode::Versus);
+        for (pad, ticks) in [(dir, 3), (0, 4), (dir, 4), (0, 2), (dir, 30)] {
+            for _ in 0..ticks {
+                f.tick(&pads(pad, 0));
+                assert!(!matches!(f.players[0].action, Action::Jump(_)) || f.players[0].frame < 4);
+            }
+        }
+        assert_eq!(f.players[0].action, Action::SideWalk(dir == UP));
+    }
     let mut f = close(Mode::Versus);
     for _ in 0..20 {
         f.tick(&pads(UP, DOWN | 4));
@@ -4578,5 +4589,34 @@ fn acid_storm_lands_all_six_kicks() -> Result<()> {
         }
     }
     assert_eq!(kicks, [373, 374, 375, 377, 379, 380]);
+    Ok(())
+}
+
+// The disc stores how far apart the fighters of a demonstration begin. The
+// first strikes of these land from there with an elbow, a fist near the
+// floor, the head ball and the shin. The last one catches a landed body.
+#[test]
+fn demonstrations_land_from_their_distance() -> Result<()> {
+    let Some(path) = std::env::var_os("OK_T5_PAK") else { return Ok(()) };
+    let mut pak = kumite_pak::Pak::open(BufReader::new(File::open(path)?))?;
+    let data: Arc<Combat> = Arc::new(postcard::from_bytes(&pak.read("assets/t5/combat.t5")?)?);
+    for (fighter, name, strike) in [
+        (26, "Heart Stopper", 354),
+        (8, "Mao Esquerda", 397),
+        (2, "Low Back Spin", 376),
+        (12, "Double Hammer", 390),
+        (8, "Wheel Kicks", 554),
+        (20, "Roundhouse to Triple Spin Kick", 435),
+    ] {
+        let row = data.fighters[fighter].commands.iter().position(|c| c.name.starts_with(name));
+        let row = row.unwrap_or_else(|| panic!("no {name}"));
+        let mut f = Fight::new(Mode::Practice, [fighter, fighter + 1], data.clone(), 0);
+        f.paused = true;
+        f.list = Some(row);
+        f.tick(&key(Key::Start));
+        let hit =
+            (0..200).any(|_| f.tick(&Input::default()) == Event::Hit && f.players[0].action == Action::Attack(strike));
+        assert!(hit, "{name} misses");
+    }
     Ok(())
 }

@@ -238,6 +238,7 @@ impl Soldier<'_> {
             body: baked.body,
             travel: baked.travel,
             contacts: baked.contacts,
+            shafts: baked.shafts,
             limbs,
             motion,
             first,

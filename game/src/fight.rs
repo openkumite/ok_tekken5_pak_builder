@@ -306,16 +306,32 @@ impl Player {
         match self.action {
             Action::Jump(HOP) => (9..=33).contains(&self.frame),
             Action::Jump(_) => (8..=36).contains(&self.frame),
-            Action::Stun(slot, _, true) => match slot {
-                0x8049 | 0x8096 | 0x8097 => (8..=30).contains(&self.frame),
-                0x81cc => self.frame <= 49,
-                0x8007 => self.frame <= 43,
-                0x8140 => self.frame <= 34,
-                0x82c5 | 0x82c6 | 0x82c7 | 0x82c8 | 0x82c9 | 0x8212 => self.frame <= 27,
-                _ => opponent.reactions.get(&slot).and_then(|r| r.lift).is_some_and(|end| self.frame <= end),
-            },
+            Action::Stun(slot, _, true) => {
+                let start = if matches!(slot, 0x8049 | 0x8096 | 0x8097) { 8 } else { 0 };
+                self.fall(opponent).is_some_and(|end| (start..=end).contains(&self.frame))
+            }
             _ => false,
         }
+    }
+    // The tick on which a falling body reaches the floor.
+    fn fall(&self, opponent: &Book) -> Option<u16> {
+        let Action::Stun(slot, _, true) = self.action else { return None };
+        match slot {
+            0x8049 | 0x8096 | 0x8097 => Some(30),
+            0x81cc => Some(49),
+            0x8007 => Some(43),
+            0x8140 => Some(34),
+            // The hips drop below 50 cm after these ticks of the clips.
+            0x82c5 | 0x82c6 | 0x82c7 | 0x82c9 => Some(32),
+            0x8212 => Some(30),
+            0x82c8 => Some(27),
+            _ => opponent.reactions.get(&slot).and_then(|r| r.lift),
+        }
+    }
+    // The body has reached the floor and still bounces or slides. A hit on
+    // the floor does not count, or a stomp could repeat without end.
+    fn landed(&self, opponent: &Book) -> bool {
+        self.stuck.is_none() && self.fall(opponent).is_some_and(|end| self.frame > end)
     }
     fn set(&mut self, a: Action) {
         if self.action != a {
@@ -451,7 +467,7 @@ impl Player {
         // The local forward axis of the root points into the floor
         // after a face-down throw. Co_UToki pushes up for five frames
         // before Co_UTokiSt_ brings the receiver to their feet.
-        if matches!(self.action, Action::Ground(Landing::Hit(_))) {
+        if matches!(self.action, Action::Ground(Landing::Hit(_)) | Action::Stun(_, _, true)) {
             return self.reaction.prone;
         }
         matches!(self.action, Action::Ground(Landing::Throw(hand))
@@ -960,11 +976,16 @@ impl Player {
             self.pos += (axis - Vec2::from_angle(angle).rotate(axis)) * gap;
             return;
         }
-        if let Action::Side(left) = self.action
+        if let Action::Side(left) | Action::SideWalk(left) = self.action
             && self.frame <= 20
             && dir == 32
             && !guarding
         {
+            // A second tap that is let go at once leaves the quick step to
+            // finish. The next press can go on walking from there.
+            let elapsed = self.frame;
+            self.set(Action::Side(left));
+            self.frame = elapsed;
             // Approximate the travel of common clips 2c/2e in 5-frame segments.
             let speed = [0.085, 0.068, 0.019, 0.005][usize::from((self.frame - 1) / 5)];
             self.pos += axis.perp() * if left { -speed } else { speed };
@@ -1847,7 +1868,7 @@ impl Fight {
         }
         let points = |p: &Player, book: &Book, opposite: &Book, dir: Vec2| {
             let pose = |frames: &[crate::book::Body]| frames.get(usize::from(p.frame) % frames.len().max(1)).copied();
-            let mut radii = [288., 115., 115., 360., 144., 144., 144., 144.];
+            let mut radii = BALLS;
             let body = match p.action {
                 Action::Attack(id) => {
                     let m = &book.strikes[&id];
@@ -2096,11 +2117,13 @@ impl Fight {
         let Action::Attack(id) = a.action else { return Event::None };
         let m = &self.data.fighters[a.style].strikes[&id];
         let air = b.airborne(self.source(j));
+        // Only a strike with a reaction on the floor reaches a landed body.
+        let landed = b.landed(self.source(j)) && m.grounded[usize::from(b.prone(self.source(j)))].motion != 0;
         if a.connected
             || m.first == 0
             || !(m.first..=m.last).contains(&a.frame)
             || matches!(b.action, Action::Roll(_))
-            || (matches!(b.action, Action::Stun(_, _, true)) && !air)
+            || (matches!(b.action, Action::Stun(_, _, true)) && !air && !landed)
             || (m.level == 1 && air)
             || matches!(b.action, Action::Rise | Action::ProneRise) && b.frame < 12
         {
@@ -2109,13 +2132,13 @@ impl Fight {
         let delta = b.pos - a.pos;
         let delta = if matches!(b.action, Action::Ground(_)) { self.floor_gap(j, delta) } else { delta };
         let Some(height) = connects(&a, m, delta, air)
-            .or_else(|| reaches_elbow(self.book(j), &a, &b, m))
+            .or_else(|| reaches_body(self.book(j), &a, &b, m))
             .or_else(|| reaches_reaction(&self.data, &a, &b, m))
         else {
             return Event::None;
         };
         let lying = b.lying(self.book(j));
-        let grounded = lying || matches!(b.action, Action::Ground(_));
+        let grounded = lying || landed || matches!(b.action, Action::Ground(_));
         // A prone target has no standing hurt volume. Use the sampled
         // hand or foot height to reject attacks that pass overhead.
         // The joint of a stamping foot or a falling fist is higher.
@@ -2943,9 +2966,20 @@ impl Fight {
     }
 }
 
-// The foot or the toes. All of them are measured at the ankle.
-fn foot(m: &Strike) -> bool {
-    matches!(m.limbs[0], 16 | 17 | 20 | 21 | 110)
+// How far the body reaches past the joint of a strike, in metres. These are
+// the balls of the USA game around the ankles, knees and elbows. A fist
+// counts from the wrist.
+fn flesh(m: &Strike) -> f32 {
+    match m.limbs[0] {
+        // In the original, Jin's second punch misses from the opening
+        // distance.
+        8 | 12 if m.level == 5 => 0.1,
+        // The foot or the toes, all measured at the ankle, and the knees.
+        16 | 17 | 20 | 21 | 110 | 15 | 19 => 0.144,
+        // The arms from the shoulder to the wrist.
+        6..=8 | 10..=13 => 0.115,
+        _ => 0.,
+    }
 }
 
 // Reach is measured from the animated limb. Approximate the defender's
@@ -2968,22 +3002,16 @@ fn connects(a: &Player, m: &Strike, delta: Vec2, air: bool) -> Option<f32> {
     // keeps Jin's rising kick in range without counting the corner
     // of the old rectangular test as an early hit for Hwoarang.
     if !air && m.level == 5 && m.last > m.first && matches!(m.limbs[0], 16 | 20) && z >= 0.25 {
-        let miss = Vec2::new(lateral - x, (forward - z).max(0.));
+        let [px, _, pz] = previous.map(|v| f32::from(v) * 0.001);
+        let (from, step) = (Vec2::new(px, pz), Vec2::new(x - px, z - pz));
+        let target = Vec2::new(lateral, forward);
+        let t = ((target - from).dot(step) / step.length_squared().max(0.0001)).clamp(0., 1.);
+        let miss = target - from - step * t;
+        let miss = Vec2::new(miss.x, miss.y.max(0.));
         return (miss.length_squared() <= 0.44 * 0.44).then_some(y.clamp(0.22, 1.95));
     }
     // The legs of a tumbling target extend toward the attacker.
-    let extension = if air {
-        0.24
-    } else if foot(m) {
-        // The ankle joint sits behind the foot's contact sphere.
-        0.144
-    } else if matches!(m.level, 2 | 5) && matches!(m.limbs[0], 8 | 12) {
-        // The measured joint is at the wrist. Account for the fist. In the
-        // original, Jin's second punch misses from the opening distance.
-        if m.level == 5 { 0.1 } else { 0.115 }
-    } else {
-        0.
-    };
+    let extension = if air { 0.24 } else { flesh(m) };
     let contact = |x: f32, z: f32, radius: f32| {
         forward <= z + radius + extension && ((lateral - x * 0.42).abs() <= width || (lateral - x).abs() <= 0.30)
     };
@@ -3007,11 +3035,15 @@ fn connects(a: &Player, m: &Strike, delta: Vec2, air: bool) -> Option<f32> {
     })
 }
 
-// The guard can extend well in front of the hips. For example,
-// Hwoarang's rising right punch catches Feng's leading elbow at the
-// opening gap. Test the two elbow spheres against the sampled wrist.
-fn reaches_elbow(book: &Book, a: &Player, b: &Player, m: &Strike) -> Option<f32> {
-    if m.level != 2 || !matches!(m.limbs[0], 8 | 12) || b.recovering() {
+// The balls of the USA game around the neck, elbows, hips, knees and ankles.
+const BALLS: [f32; 8] = [288., 115., 115., 360., 144., 144., 144., 144.];
+
+// The guard, the head and the front leg extend well in front of the hips. For
+// example, Hwoarang's rising right punch catches Feng's leading elbow at the
+// opening gap. Test the balls of a standing or crouching body against the
+// sampled limb.
+fn reaches_body(book: &Book, a: &Player, b: &Player, m: &Strike) -> Option<f32> {
+    if b.recovering() {
         return None;
     }
     let poses = match b.action {
@@ -3020,21 +3052,34 @@ fn reaches_elbow(book: &Book, a: &Player, b: &Player, m: &Strike) -> Option<f32>
         _ => return None,
     };
     let body = poses.get(usize::from(b.frame) % poses.len().max(1))?;
-    let [x, y, z] = m.contacts.get(usize::from(a.frame - m.first) + 1)?.map(f32::from);
+    let sample = usize::from(a.frame - m.first) + 1;
+    let tip = *m.contacts.get(sample)?;
     let delta = b.pos - a.pos;
-    if delta.dot(a.locked) <= 0. || z <= 0. {
+    if delta.dot(a.locked) <= 0. || tip[2] <= 0 {
         return None;
     }
-    let wrist = a.locked * z - a.locked.perp() * x;
+    // The tip, and the shin or forearm behind it.
+    let limbs = [Some([tip; 2]), m.shafts.get(sample).copied()];
     let face = b.facing(-delta.normalize_or(a.locked));
-    for elbow in &body[1..=2] {
-        let [u, h, v] = elbow.map(f32::from);
-        let center = delta * 1000. + face * v - face.perp() * u;
-        if wrist.distance_squared(center) + (h - y) * (h - y) <= 230. * 230. {
-            return Some(y * 0.001);
-        }
-    }
-    None
+    let size = flesh(m) * 1000.;
+    // A high strike passes over the guard. In the original, Jin's second punch
+    // misses although it touches the leading elbow.
+    let balls = if m.level == 5 { 1 } else { BALLS.len() };
+    body.iter().zip(BALLS).take(balls).find_map(|(ball, radius)| {
+        let [u, h, v] = ball.map(f32::from);
+        let center = (delta * 1000. + face * v - face.perp() * u).extend(h);
+        let reach = radius + size;
+        limbs.into_iter().flatten().find_map(|ends| {
+            let [from, to] = ends.map(|p| {
+                let [x, y, z] = p.map(f32::from);
+                (a.locked * z - a.locked.perp() * x).extend(y)
+            });
+            let step = to - from;
+            let t = ((center - from).dot(step) / step.length_squared().max(1.)).clamp(0., 1.);
+            let point = from + step * t;
+            (point.distance_squared(center) <= reach * reach).then_some(point.z * 0.001)
+        })
+    })
 }
 
 // A stagger can take the torso outside the standing capsule while a shoulder,
@@ -3100,7 +3145,7 @@ fn reaches_reaction(data: &Combat, a: &Player, b: &Player, m: &Strike) -> Option
             0 | 3 | 4 => 360.,
             5 | 6 => 288.,
             _ => 144.,
-        } + if foot(m) { 144. } else { 115. };
+        } + if flesh(m) > 0.115 { 144. } else { 115. };
         let t = ((center - start).dot(step) / step.length_squared().max(1.)).clamp(0., 1.);
         let point = start + step * t;
         if point.distance_squared(center) <= radius * radius {
