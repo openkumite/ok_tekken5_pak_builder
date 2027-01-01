@@ -92,6 +92,7 @@ pub struct Guest {
     victim: i32,
     floor: f32,
     cpu: bool,
+    rival: rival::Rival,
     /// Another's way out of a throw is pressed already.
     held: bool,
     /// The clip they pose in is that of their entrance.
@@ -330,6 +331,7 @@ impl Guest {
             victim: 10000,
             floor: 0.,
             cpu: false,
+            rival: Default::default(),
             held: false,
             enters: false,
             shot: None,
@@ -376,6 +378,7 @@ impl Guest {
         // Two of them in one match do not think alike.
         if on && !self.cpu {
             self.fight.seed = 9029 ^ (self.me().pos.x * 1000.) as i32 as u32;
+            self.rival = rival::Rival::new(self.fight.seed);
         }
         self.cpu = on;
     }
@@ -603,7 +606,7 @@ impl Guest {
         self.mirror(other, axis);
         let bits = match phase == Stage::Fight && self.health > 0 {
             false => 0,
-            true if self.cpu => self.fight.ai(0),
+            true if self.cpu => self.rival.pad(&self.fight, other).unwrap_or_else(|| self.fight.ai(0)),
             true => read(pad),
         };
         let f = &mut self.fight;
@@ -1037,6 +1040,39 @@ mod tests {
         ensure!(failed.is_empty(), "{}", failed.join("\n"));
         Ok(())
     }
+    /// The computer knows many moves, goes on with its strings and blocks most of what comes at it.
+    fn plays(me: &Guest, name: &str) -> Result<()> {
+        let mut g = [me.clone(), me.clone()];
+        place(&mut g, 2.);
+        g[0].set_cpu(true);
+        let mut begun = std::collections::BTreeSet::new();
+        for t in 0..3600 {
+            step(&mut g, [pad(0); 2]);
+            begun.extend(g[0].strike().map(|s| s.0));
+            if t % 120 == 0 {
+                place(&mut g, 1.6);
+                g[0].set_cpu(true);
+            }
+        }
+        let mut blocked = 0;
+        for n in 0..40 {
+            // (it takes over as the blow begins, each time in another mood)
+            g[0].set_cpu(false);
+            place(&mut g, 1.1 + n as f32 * 0.002);
+            let mut met = false;
+            for t in 0..40 {
+                if t == 3 {
+                    g[0].set_cpu(true);
+                }
+                step(&mut g, [pad(0), pad(if t == 2 { 1 << (n % 4) } else { 0 })]);
+                met |= matches!(g[0].me().action, Action::Guard(..));
+            }
+            blocked += usize::from(met);
+        }
+        // (the bears are slow to turn a blow away)
+        ensure!(begun.len() >= 25 && blocked >= 12, "{name} is dull: {} strikes, {blocked} of 40 blocked", begun.len());
+        Ok(())
+    }
     fn fights(catalog: &Catalog, read: Read<'_>, who: usize, (name, costumes): (&str, usize)) -> Result<()> {
         for costume in 1..costumes {
             let (g, look) = Guest::load(catalog, read, who, costume)?;
@@ -1095,6 +1131,7 @@ mod tests {
         }
         // (Steve Fox only steps aside with the feet)
         ensure!(landed >= if who == 18 { 2 } else { 3 }, "{landed} of 4 strikes land");
+        plays(&g[0], name)?;
         // A throw ends with the other hurt, or broken without.
         for (buttons, behind) in [(5, false), (10, false), (5, true)] {
             for escape in [false, true] {
