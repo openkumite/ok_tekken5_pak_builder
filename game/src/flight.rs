@@ -14,7 +14,7 @@ const ROWS: u32 = OWN_ROWS + 5;
 
 /// One flight in the air.
 #[derive(Clone, Copy)]
-pub(super) struct Flight {
+pub(crate) struct Flight {
     pub kind: u8,
     // Ticks since it began, its last striking tick and those left of the move.
     pub age: u16,
@@ -29,14 +29,14 @@ pub(super) struct Flight {
     pub win: bool,
 }
 impl Flight {
-    pub(super) fn from(p: &Player, book: &Book, head: gaze::Head, axis: Vec2, gap: f32) -> Option<Self> {
+    pub(crate) fn from(p: &Player, book: &Book, head: gaze::Head, axis: Vec2, gap: f32) -> Option<Self> {
         match p.action {
-            Action::Attack(id) => Self::of(book.strikes.get(&id)?, p.frame, head.eyes(), axis, gap),
+            Action::Attack(id) => Self::of(book.strikes.get(&id)?, p.frame, head.brow(), axis, gap),
             Action::Win => {
                 let (kind, [first, last]) = book.win_flight;
                 let age = p.frame.checked_sub(first).filter(|_| kind != 0)?;
                 let left = (last + 30).saturating_sub(p.frame);
-                let from = head.eyes();
+                let from = head.brow();
                 Some(Self { kind, age, active: last - first, left, from, axis, gap, down: false, win: true })
             }
             _ => None,
@@ -59,7 +59,9 @@ impl Flight {
     }
 }
 
-fn bank(slot: u32) -> Result<image::RgbaImage> {
+type Read<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>>;
+
+fn bank(read: Read, slot: u32) -> Result<image::RgbaImage> {
     let file = read(&format!("t5/textures/0017_{slot:02}.png"))?;
     Ok(image::load_from_memory_with_format(&file, image::ImageFormat::Png)?.into_rgba8())
 }
@@ -71,25 +73,25 @@ fn place(sheet: &mut image::RgbaImage, n: u32, img: &image::RgbaImage) {
     image::imageops::replace(sheet, img, i64::from(x), i64::from(y));
 }
 
-// The laser is the tip of a ray, its even part and a pink burst. The fire is
-// eight flames and three balls.
-fn own(kind: u8) -> Result<image::RgbaImage> {
+/// The laser is the tip of a ray, its even part and a pink burst. The fire is
+/// eight flames and three balls.
+pub fn own(read: Read, kind: u8) -> Result<image::RgbaImage> {
     let mut sheet = image::RgbaImage::new(8 * CELL, OWN_ROWS * CELL);
     if kind == LASER {
         // The ray points up. Lay it on its side, with the tip to the left.
-        let ray = image::imageops::rotate270(&bank(66)?);
+        let ray = image::imageops::rotate270(&bank(read, 66)?);
         let (w, h) = ray.dimensions();
         place(&mut sheet, 0, &fit(&ray));
         place(&mut sheet, 1, &fit(&image::imageops::crop_imm(&ray, w - 2, 0, 1, h).to_image()));
         for k in 0..10 {
-            place(&mut sheet, 2 + k, &fit(&bank(34 + k)?));
+            place(&mut sheet, 2 + k, &fit(&bank(read, 34 + k)?));
         }
     } else {
         for k in 0..8 {
-            place(&mut sheet, k, &fit(&bank(68 + k)?));
+            place(&mut sheet, k, &fit(&bank(read, 68 + k)?));
         }
         for k in 0..3 {
-            place(&mut sheet, 8 + k, &fit(&bank(95 + k)?));
+            place(&mut sheet, 8 + k, &fit(&bank(read, 95 + k)?));
         }
     }
     Ok(sheet)
@@ -97,7 +99,7 @@ fn own(kind: u8) -> Result<image::RgbaImage> {
 
 /// The flights of this game, and those that came with fighters of other discs.
 pub(super) fn load(files: &[(u8, String)]) -> Result<()> {
-    let bursts = (0..33).map(|slot| Ok(fit(&bank(slot)?))).collect::<Result<Vec<_>>>()?;
+    let bursts = (0..33).map(|slot| Ok(fit(&bank(&read, slot)?))).collect::<Result<Vec<_>>>()?;
     let add = |kind: u8, own: &image::RgbaImage| {
         let mut sheet = image::RgbaImage::new(8 * CELL, ROWS * CELL);
         image::imageops::replace(&mut sheet, own, 0, 0);
@@ -107,7 +109,7 @@ pub(super) fn load(files: &[(u8, String)]) -> Result<()> {
         scene::material(FLIGHT + u32::from(kind), [8 * CELL, ROWS * CELL], Filter::Smooth, &sheet)
     };
     for kind in [LASER, FIREBALL] {
-        ensure!(add(kind, &own(kind)?), "Cannot load effect {kind}");
+        ensure!(add(kind, &own(&read, kind)?), "Cannot load effect {kind}");
     }
     for (kind, file) in files {
         ensure!((1..FLIGHTS.len()).contains(&usize::from(*kind)), "unknown effect {kind}");
@@ -287,6 +289,21 @@ fn paint(brush: &mut Brush, f: Flight) {
     }
 }
 
+fn quads<'a>(flights: impl Iterator<Item = &'a Flight>, eye: Vec3, target: Vec3) -> Vec<Vertex> {
+    let mut out = vec![];
+    let view = (eye - target).normalize_or(Vec3::Z);
+    for f in flights {
+        paint(&mut Brush { out: &mut out, eye, view }, *f);
+    }
+    out
+}
+/// One flight by itself, on the picture of `own`.
+pub(crate) fn alone(flight: &Flight, eye: Vec3, target: Vec3) -> Vec<Vertex> {
+    let mut all = quads(std::iter::once(flight), eye, target);
+    all.iter_mut().for_each(|v| v.uv[1] *= ROWS as f32 / OWN_ROWS as f32);
+    all
+}
+
 /// Draw these behind the sparks, which are in the scene already.
 pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
     let Some(kind) = flights.first().map(|f| f.kind) else { return };
@@ -294,12 +311,7 @@ pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
     if scene.sparks.as_ref().is_some_and(|s| s.0 >= IMPACT + 33) {
         return;
     }
-    let mut out = vec![];
-    let eye = Vec3::from(scene.eye);
-    let view = (eye - Vec3::from(scene.target)).normalize_or(Vec3::Z);
-    for f in flights.iter().filter(|f| f.kind == kind) {
-        paint(&mut Brush { out: &mut out, eye, view }, *f);
-    }
+    let mut out = quads(flights.iter().filter(|f| f.kind == kind), scene.eye.into(), scene.target.into());
     if out.is_empty() {
         return;
     }

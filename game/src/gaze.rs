@@ -53,6 +53,10 @@ impl Head {
     pub(super) fn eyes(&self) -> Vec3 {
         self.target()
     }
+    /// What flies out of the face begins here: the joint is in the middle of the head.
+    pub(super) fn brow(&self) -> Vec3 {
+        self.target() + self.forward * 0.1
+    }
     fn target(self) -> Vec3 {
         self.pivot + self.up * 0.1
     }
