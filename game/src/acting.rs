@@ -179,9 +179,9 @@ impl<'a> Motion<'a> {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Shot {
-    eye: Vec3,
-    target: Vec3,
-    fov: f32,
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub fov: f32,
 }
 impl Shot {
     pub(crate) fn apply(&self, scene: &mut Scene) {

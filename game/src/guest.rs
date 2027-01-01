@@ -77,7 +77,8 @@ struct Data {
     rig: Rig,
     /// A strike of the own for each level, which stands for one of another game.
     strikes: [Option<u16>; 3],
-    win: Option<(arcade::Clip, Vec<u8>)>,
+    /// How they enter and how they win, with what the face and the hands do.
+    clips: [Option<(arcade::Clip, Vec<u8>)>; 2],
     lines: Vec<String>,
 }
 
@@ -93,6 +94,9 @@ pub struct Guest {
     cpu: bool,
     /// Another's way out of a throw is pressed already.
     held: bool,
+    /// The clip they pose in is that of their entrance.
+    enters: bool,
+    shot: Option<acting::Shot>,
     posers: [Poser; 2],
     /// The skin as it is shown over a floor at zero, of the guest, and of the shadow while they throw it.
     shown: [Vec<Mat4>; 2],
@@ -133,6 +137,10 @@ fn life(health: i32) -> u8 {
 }
 fn world(v: Vec2, y: f32) -> Vec3 {
     Vec3::new(v.x, y, v.y)
+}
+/// The ground an entrance is recorded on, for who enters at `pos`.
+fn stage(pos: Vec2, facing: Vec2) -> Mat4 {
+    Mat4::from_translation(world(pos, 0.)) * Mat4::from_rotation_y(facing.x.atan2(facing.y))
 }
 fn flat(v: Vec3) -> Vec2 {
     v.xz().normalize_or(Vec2::X)
@@ -277,11 +285,21 @@ impl Data {
         let rig = Rig::new(bind.iter().map(plain).collect(), parents, kinds, UNIT, None);
         let level = |n: u8| book.strikes.iter().find(|(_, m)| m.first > 0 && m.level == n).map(|(id, _)| *id);
         let scenes = catalog.arcade.scenes.get(who);
-        let win = scenes.and_then(|s| Some((s.victory.iter().find(|c| c.partner.is_none())?, s.acting.as_ref()?)));
-        let win = win.map(|(clip, bank)| anyhow::Ok((clip.clone(), read(&bank.file)?))).transpose()?;
+        let clip = |list: &[arcade::Clip]| {
+            let found = list.iter().find(|c| c.partner.is_none()).zip(scenes.and_then(|s| s.acting.as_ref()));
+            found.map(|(clip, bank)| anyhow::Ok((clip.clone(), read(&bank.file)?))).transpose()
+        };
+        let clips = match scenes {
+            Some(s) => {
+                // (the disc has some for each, and only in a few of them they speak: here one is seen)
+                let (said, rest) = s.intro.iter().cloned().partition::<Vec<_>, _>(|c| !c.voice.is_empty());
+                [clip(&[said, rest].concat())?, clip(&s.victory)?]
+            }
+            None => [None, None],
+        };
         let lines = catalog.arcade.speech.get(who).into_iter().flatten().map(|l| l.file.clone()).collect();
         let strikes = [level(5), level(2), level(1)];
-        Ok((Self { who, model, costume: costume.clone(), skin, bind, rest, carrier, rig, strikes, win, lines }, look))
+        Ok((Self { who, model, costume: costume.clone(), skin, bind, rest, carrier, rig, strikes, clips, lines }, look))
     }
 }
 
@@ -313,6 +331,8 @@ impl Guest {
             floor: 0.,
             cpu: false,
             held: false,
+            enters: false,
+            shot: None,
             posers: Default::default(),
             shown: Default::default(),
             previous: vec![],
@@ -387,18 +407,39 @@ impl Guest {
         (f.players[0].locked, f.players[1].locked) = (ahead, -ahead);
         (f.pair, f.settle, f.previous, f.think) = (None, None, [0; 2], [0; 2]);
         self.floor = at.y;
-        (self.posers, self.previous) = Default::default();
+        (self.posers, self.previous, self.shot) = Default::default();
         self.calls.clear();
         self.settle(None);
     }
     /// How long it takes, in ticks.
     pub fn win(&mut self, at: Vec3, forward: Vec3) -> u32 {
+        self.show(at, forward, false) + 30
+    }
+    /// The same before the first round; 0: they have no entrance.
+    pub fn enter(&mut self, at: Vec3, forward: Vec3) -> u32 {
+        if self.data.clips[0].is_none() {
+            self.pose(at, forward);
+            return 0;
+        }
+        self.show(at, forward, true)
+    }
+    /// The disc's camera of the entrance that goes on: from where, to where, and how wide up and down.
+    pub fn shot(&self) -> Option<(Vec3, Vec3, f32)> {
+        let (shot, p) = (self.shot?, self.me());
+        let place = Mat4::from_translation(Vec3::Y * self.floor) * stage(p.pos, p.facing(self.fight.axis()));
+        Some((place.transform_point3(shot.eye), place.transform_point3(shot.target), shot.fov))
+    }
+    fn clip<'a>(&self, data: &'a Data) -> Option<&'a (arcade::Clip, Vec<u8>)> {
+        data.clips[usize::from(!self.enters)].as_ref()
+    }
+    fn show(&mut self, at: Vec3, forward: Vec3, enters: bool) -> u32 {
         self.pose(at, forward);
+        self.enters = enters;
         self.fight.impact = None;
         self.fight.players[0].set(Action::Win);
         self.posers = Default::default();
         self.settle(None);
-        self.data.win.as_ref().map_or(120, |(clip, _)| u32::from(clip.frames)) + 30
+        self.clip(&self.data).map_or(120, |(clip, _)| u32::from(clip.frames))
     }
     pub fn reset(&mut self, at: Vec3, other: Vec3) {
         self.health = 10000;
@@ -427,24 +468,34 @@ impl Guest {
         matches!(self.fight.players[1].action, Action::Ground(Landing::Throw(_)))
     }
     fn picture(&mut self, i: usize, foe: Option<Vec3>) -> Result<Vec<Mat4>> {
+        let clip = self.clip(&self.data);
         let (d, f, poser) = (&*self.data, &self.fight, &mut self.posers[i]);
         let p = &f.players[i];
         let mut shown = f.posed(i)?;
         let mut face = acting::Acting::default();
         if p.action == Action::Win
-            && let Some((clip, bank)) = &d.win
+            && let Some((clip, bank)) = clip
         {
             // They stay as they end.
             shown.slot = clip.slot;
             shown.frame = shown.frame.min(clip.frames.saturating_sub(1));
             face = acting::Acting::sample(bank, clip, shown.frame)?;
-            // The match has its own camera.
-            face.shot = None;
+            // The match has its own camera for a victory. That of an entrance sees them where the clip takes them.
+            let shot = face.shot.take().filter(|_| self.enters);
+            if i == 0 {
+                self.shot = shot;
+            }
         }
         let Posed { slot, frame, looped, receiving, facing, victim } = shown;
         let pose = BattlePose { slot, frame, looped, receiving, victim, acting: &face, copied: None };
         let bones = poser.battle(&d.model, f.book(i), &f.data.common, pose)?;
-        let mut bones = poser.place(&d.model, bones, p.pos, facing)?;
+        let mut bones = match self.shot {
+            Some(_) if i == 0 => {
+                let place = stage(p.pos, facing);
+                bones.into_iter().map(|b| place * b).collect()
+            }
+            _ => poser.place(&d.model, bones, p.pos, facing)?,
+        };
         if i == 0 {
             let sample = Sample { tick: f.ticks, slot, frame, cinematic: false };
             let own = if f.pair.is_none() { gaze::Head::read(&d.model, &bones) } else { None };
@@ -585,12 +636,13 @@ impl Guest {
     fn celebrate(&mut self) {
         self.fight.players[0].frame += 1;
         let data = Arc::clone(&self.data);
-        if let Some((clip, _)) = &data.win {
+        if let Some((clip, _)) = self.clip(&data) {
             let now = self.me().frame;
-            for (_, cue) in clip.cues.iter().filter(|c| c.0 == now) {
+            // (what is heard with the first picture is heard a tick later)
+            for (_, cue) in clip.cues.iter().filter(|c| c.0.max(1) == now) {
                 self.cue(*cue);
             }
-            let said = clip.voice.iter().filter(|v| v.0 == now).filter_map(|v| data.lines.get(v.1));
+            let said = clip.voice.iter().filter(|v| v.0.max(1) == now).filter_map(|v| data.lines.get(v.1));
             // (without what the file ends with, as the effects)
             self.calls.extend(said.filter_map(|l| Some((l.strip_suffix(".flac")?.to_owned(), 0.74))));
         }
@@ -1096,6 +1148,25 @@ mod tests {
             step(&mut g, [pad(0); 2]);
             said += g[0].calls().len();
         }
+        let (ticks, mut words, mut moved) = (g[0].enter(Vec3::ZERO, Vec3::X), 0, 0.);
+        let mut filmed = 0;
+        let first = g[0].joints();
+        for _ in 0..ticks {
+            step(&mut g, [pad(0); 2]);
+            words += g[0].calls().iter().filter(|c| !c.0.starts_with("t5/effects")).count();
+            if let Some((eye, target, fov)) = g[0].shot() {
+                // somebody is in the picture
+                let way = (target - eye).normalize();
+                let near = |j: &Vec3| (*j - eye).angle_between(way) < fov && (*j - eye).length() < 15.;
+                filmed += u32::from(g[0].joints().iter().any(near));
+            }
+            moved = first.iter().zip(g[0].joints()).map(|(a, b)| a.distance(b)).fold(moved, f32::max);
+        }
+        println!("{name} enters in {ticks} ticks with {words} lines, moves by {moved:.1}, filmed for {filmed}");
+        // (Julia speaks with the face alone)
+        ensure!(ticks == 0 || moved > 0.1 || words > 0, "{name} enters like a statue");
+        // (some walk in from behind the camera)
+        ensure!(filmed * 10 >= ticks * 4, "{name} enters beside the picture");
         ensure!(g[0].matrices().iter().all(|m| m.is_finite()));
         println!("{name}: {landed} of 4 land, wins in {long:?}, {ticks} ticks of victory with {said} sounds");
         Ok(())
