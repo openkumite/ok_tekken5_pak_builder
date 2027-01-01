@@ -14,7 +14,7 @@ pub(crate) mod cloth;
 #[path = "cracks.rs"]
 mod cracks;
 #[path = "flashes.rs"]
-mod flashes;
+pub(crate) mod flashes;
 #[path = "flight.rs"]
 pub(crate) mod flight;
 #[path = "gaze.rs"]
@@ -29,7 +29,7 @@ mod mannequin;
 mod raid_view;
 use flashes::Doing;
 use flight::Flight;
-pub use flight::own as flight_picture;
+pub use flight::fire;
 #[path = "scenery.rs"]
 mod scenery;
 #[path = "shade.rs"]

@@ -2,7 +2,7 @@
 //! file holds those of its fighter: 16 records in section 14, which of them
 //! make up an effect in section 15 and their pictures in section 16. The
 //! disc's files 15 and 17 are the same for the effects all share.
-use crate::book::{Book, Flash, Flashes, Halo, Layer, Missile, Shard, Show, Strike};
+use crate::book::{Book, Flash, Flashes, Halo, LASER, Layer, Missile, RAY, STAR, Shard, Show, Strike};
 use crate::plates::Picture;
 use anyhow::{Context, Result, ensure};
 use ok_pak_common::builder::Vfs;
@@ -216,7 +216,7 @@ fn used(book: &Book, scenes: &[Flash]) -> BTreeSet<u8> {
     out
 }
 
-fn own(chr: &[u8], n: usize, wanted: &BTreeSet<u8>, files: &dyn Vfs) -> Result<BTreeMap<u8, Vec<Layer>>> {
+fn own(chr: &[u8], n: usize, wanted: &BTreeSet<u8>, laser: bool, files: &dyn Vfs) -> Result<BTreeMap<u8, Vec<Layer>>> {
     let parts = sections(chr)?;
     let part = |k: usize| parts.get(k).copied().with_context(|| format!("no section {k}"));
     let (records, effects, bank) = (part(14)?, part(15)?, Bank::read(part(16)?)?);
@@ -239,6 +239,12 @@ fn own(chr: &[u8], n: usize, wanted: &BTreeSet<u8>, files: &dyn Vfs) -> Result<B
         if !list.is_empty() {
             out.insert(effect, list);
         }
+    }
+    // No effect has the pieces of a laser: its event plays their records.
+    for (effect, k) in [(STAR, 1), (RAY, 2)].into_iter().filter(|_| laser) {
+        let r = records.get(RECORD * k..RECORD * (k + 1)).context("missing record of the laser")?;
+        let layer = bank.layer(r, k, format!("t5/flashes/{n:02}_{k}.png"), files)?;
+        out.insert(effect, vec![layer.context("a laser without pictures")?]);
     }
     Ok(out)
 }
@@ -332,7 +338,8 @@ pub fn add(disc: &Disc, books: &[Book], acts: &[Value], files: &dyn Vfs) -> Resu
         let id = 230 + 11 * costumes.start;
         let chr = file(id + 10)?;
         let wanted = used(book, &acts.get(n).map_or(Ok(vec![]), scenes)?);
-        let set = own(&chr, n, &wanted, files).with_context(|| format!("reading the effects of {name}"))?;
+        let laser = book.strikes.values().any(|s| s.flight == LASER);
+        let set = own(&chr, n, &wanted, laser, files).with_context(|| format!("reading the effects of {name}"))?;
         let effects = sections(&chr)?;
         let effects = effects.get(15).context("no effects")?;
         let more =
