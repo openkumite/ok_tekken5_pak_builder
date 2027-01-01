@@ -908,20 +908,27 @@ impl Guest {
         let due = (t.first..=t.last).contains(&p.frame);
         let stands = !other.crouch && !other.down && !other.air;
         let at = other.hurt.first()?.to;
-        (due && near && stands).then(|| Grab {
+        // (each throw is for who stands, crouches, lies or falls)
+        (due && near && stands && self.caught(other).is_some()).then(|| Grab {
             name: "t5_throw".into(),
             low: false,
             volumes: vec![Sweep { from: at, to: at, radius: 0.3 }],
         })
     }
-    pub fn begin_grab(&mut self, other: &View) {
-        (self.victim, self.held) = (other.health, true);
-        let f = &mut self.fight;
+    /// The fight once the throw has them, if it is one for them.
+    fn caught(&self, other: &View) -> Option<Fight> {
+        let mut f = self.fight.clone();
         let who = self.data.who;
         // They keep the way they look: from behind and from the side it is another throw.
         f.players[1] =
             Player { locked: flat(other.forward), turn_delay: 1, hp: LIFE, ..Player::new(who, other.position.xz()) };
-        f.catch([0; 2]);
+        f.catch([0; 2]).then_some(f)
+    }
+    pub fn begin_grab(&mut self, other: &View) {
+        (self.victim, self.held) = (other.health, true);
+        if let Some(f) = self.caught(other) {
+            self.fight = f;
+        }
         self.posers[1] = Poser::default();
         self.advance_grab(0);
     }
@@ -1132,6 +1139,21 @@ mod tests {
         // (Steve Fox only steps aside with the feet)
         ensure!(landed >= if who == 18 { 2 } else { 3 }, "{landed} of 4 strikes land");
         plays(&g[0], name)?;
+        // Whatever throw is offered has the other in it from its first tick.
+        for (hand, first) in g[0].fight.book(0).throws.iter().map(|t| t.first).enumerate().collect::<Vec<_>>() {
+            place(&mut g, 0.8);
+            let v = g[1].view();
+            let me = &mut g[0].fight.players[0];
+            (me.action, me.frame) = (Action::Grab(hand), first);
+            let offered = g[0].grab(&v).is_some();
+            ensure!(
+                !offered || {
+                    g[0].begin_grab(&v);
+                    g[0].fight.pair.is_some() && !g[0].partner_pose().is_empty()
+                },
+                "throw {hand} holds nobody"
+            );
+        }
         // A throw ends with the other hurt, or broken without.
         for (buttons, behind) in [(5, false), (10, false), (5, true)] {
             for escape in [false, true] {

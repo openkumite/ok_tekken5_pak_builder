@@ -1,7 +1,7 @@
 //! The computer's player of a guest. It knows the whole move list of its fighter, strings and throws included, does
 //! not repeat itself, blocks what it sees coming at the right height and answers what was blocked or missed.
 use super::*;
-use crate::book::Sequence;
+use crate::book::{STANDING, Sequence};
 use ok_pak_common::versus::{Level, View};
 use std::collections::VecDeque;
 
@@ -50,13 +50,17 @@ fn plans(book: &Book) -> Vec<Plan<'_>> {
     let openers = book.openers.iter().filter_map(|l| strike(&[][..], *l));
     let standing = |s: &&Sequence| s.states.is_empty() || s.states.contains(&book.base);
     let motions = book.techniques.iter().filter(standing).filter_map(|s| strike(&s.prefix[..], s.input));
-    let throws = book.throws.iter().filter(|t| standing(&&t.command) && t.command.input.buttons != 0).map(|t| Plan {
-        prefix: &t.command.prefix,
-        input: t.command.input,
-        reach: f32::from(t.range) * 0.001,
-        low: false,
-        throws: true,
-    });
+    let throws = book
+        .throws
+        .iter()
+        .filter(|t| t.target == STANDING && standing(&&t.command) && t.command.input.buttons != 0)
+        .map(|t| Plan {
+            prefix: &t.command.prefix,
+            input: t.command.input,
+            reach: f32::from(t.range) * 0.001,
+            low: false,
+            throws: true,
+        });
     openers.chain(motions).chain(throws).collect()
 }
 
