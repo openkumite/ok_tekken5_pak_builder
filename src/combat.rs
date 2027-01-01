@@ -110,6 +110,25 @@ impl<'a> List<'a> {
         Ok(cues)
     }
 
+    // When the laser of a move begins and when it is let go.
+    fn beam(&self, m: &[u8]) -> Result<Option<[u16; 2]>> {
+        let start = index(m, 48)?;
+        let mut from = None;
+        if m[64] != 0x75 || start == u32::MAX as usize {
+            return Ok(None);
+        }
+        for row in self.table(8)?.as_chunks::<8>().0.iter().skip(start) {
+            let at = h(row, 0)? & 0x3fff;
+            match (h(row, 2)?, from) {
+                (0, _) => break,
+                (0x80a9, _) => from = Some(at),
+                (0x80aa, Some(from)) => return Ok(Some([from, at])),
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
+
     // The effects of a move at the joints of its fighter. The spray of a
     // hit, 0x801e, is left out: the game shows that at every contact.
     fn flashes(&self, m: &[u8]) -> Result<Vec<Flash>> {
@@ -1944,8 +1963,14 @@ impl Source<'_> {
         }
         // One of the beams is for an opponent on the floor.
         let height = if l.name(m)?.ends_with("beam_dw") { 250 } else { 1100 };
+        // In a video of the disc the beam leaves the brow eight ticks after its event, 70 cm long, and grows by 50 cm a tick.
+        let begun = l.beam(m)?.map_or(first, |b| b[0]);
         for (n, c) in contacts.iter_mut().enumerate().filter(|_| flight != 0) {
-            let reach = if flight == crate::book::LASER { 600 + 200 * n } else { (600 + 100 * n).min(3500) };
+            let reach = if flight == crate::book::LASER {
+                (usize::from(first) + n).checked_sub(usize::from(begun) + 8).map_or(300, |t| 700 + 500 * t)
+            } else {
+                (600 + 100 * n).min(3500)
+            };
             *c = [0, height, reach.min(12000) as i16];
         }
         // Requirement 32 gives the clean-hit range in millimetres.
@@ -2663,7 +2688,7 @@ impl Source<'_> {
                 }
             }
             let cues = l.timed_sounds(m)?;
-            let mut clip = json!({"slot":slot,"frames":frames,"voice":voice,"cues":cues,"text":subtitles,"tracks":tracks,"flashes":l.flashes(m)?});
+            let mut clip = json!({"slot":slot,"frames":frames,"voice":voice,"cues":cues,"text":subtitles,"tracks":tracks,"flashes":l.flashes(m)?,"beam":l.beam(m)?});
             if let Some(&other) = partners.get(name) {
                 let id = self.motion(other)?;
                 let bank = if id & 0x8000 != 0 { self.common } else { &self.own };

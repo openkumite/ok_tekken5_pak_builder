@@ -89,6 +89,9 @@ pub struct Clip {
     pub cues: Vec<(u16, book::Cue)>,
     #[serde(default)]
     pub flashes: Vec<book::Flash>,
+    /// When a laser begins and when it is let go.
+    #[serde(default)]
+    pub beam: Option<[u16; 2]>,
 }
 #[derive(Clone, Deserialize)]
 pub struct Partner {

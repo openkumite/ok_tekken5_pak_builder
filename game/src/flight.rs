@@ -1,6 +1,6 @@
 //! What leaves the body of a guest: the beam of Devil, the breath of True
 //! Ogre and Gon, gas and mist. The pictures come from the fighter's own disc.
-//! Devil Jin's laser and the fire of Jinpachi use the effects of this game.
+//! The fire of Jinpachi uses the effects of this game. Devil Jin's laser is in `flashes`.
 use super::*;
 use crate::book::{Book, FIREBALL, FLIGHTS, LASER, Strike};
 use crate::fight::{Action, Player};
@@ -14,7 +14,7 @@ const ROWS: u32 = OWN_ROWS + 5;
 
 /// One flight in the air.
 #[derive(Clone, Copy)]
-pub(super) struct Flight {
+pub(crate) struct Flight {
     pub kind: u8,
     // Ticks since it began, its last striking tick and those left of the move.
     pub age: u16,
@@ -23,28 +23,25 @@ pub(super) struct Flight {
     pub from: Vec3,
     pub axis: Vec2,
     pub gap: f32,
-    // Aimed at the floor.
-    pub down: bool,
     // Over the sky, by one who has won.
     pub win: bool,
 }
 impl Flight {
-    pub(super) fn from(p: &Player, book: &Book, head: gaze::Head, axis: Vec2, gap: f32) -> Option<Self> {
+    pub(crate) fn from(p: &Player, book: &Book, head: gaze::Head, axis: Vec2, gap: f32) -> Option<Self> {
         match p.action {
-            Action::Attack(id) => Self::of(book.strikes.get(&id)?, p.frame, head.eyes(), axis, gap),
+            Action::Attack(id) => Self::of(book.strikes.get(&id)?, p.frame, head.brow()[0], axis, gap),
             Action::Win => {
                 let (kind, [first, last]) = book.win_flight;
                 let age = p.frame.checked_sub(first).filter(|_| kind != 0)?;
                 let left = (last + 30).saturating_sub(p.frame);
-                let from = head.eyes();
-                Some(Self { kind, age, active: last - first, left, from, axis, gap, down: false, win: true })
+                let from = head.brow()[0];
+                Some(Self { kind, age, active: last - first, left, from, axis, gap, win: true })
             }
             _ => None,
         }
     }
     fn of(m: &Strike, frame: u16, from: Vec3, axis: Vec2, gap: f32) -> Option<Self> {
-        let age = frame.checked_sub(m.first).filter(|_| m.flight != 0)?;
-        let down = m.contacts.last().is_some_and(|c| c[1] < 500);
+        let age = frame.checked_sub(m.first).filter(|_| !matches!(m.flight, 0 | LASER))?;
         Some(Self {
             kind: m.flight,
             age,
@@ -53,13 +50,14 @@ impl Flight {
             from,
             axis,
             gap,
-            down,
             win: false,
         })
     }
 }
 
-fn bank(slot: u32) -> Result<image::RgbaImage> {
+type Read<'a> = &'a dyn Fn(&str) -> Result<Vec<u8>>;
+
+fn bank(read: Read, slot: u32) -> Result<image::RgbaImage> {
     let file = read(&format!("t5/textures/0017_{slot:02}.png"))?;
     Ok(image::load_from_memory_with_format(&file, image::ImageFormat::Png)?.into_rgba8())
 }
@@ -71,33 +69,21 @@ fn place(sheet: &mut image::RgbaImage, n: u32, img: &image::RgbaImage) {
     image::imageops::replace(sheet, img, i64::from(x), i64::from(y));
 }
 
-// The laser is the tip of a ray, its even part and a pink burst. The fire is
-// eight flames and three balls.
-fn own(kind: u8) -> Result<image::RgbaImage> {
+/// The fire of Jinpachi: eight flames and three balls.
+pub fn fire(read: Read) -> Result<image::RgbaImage> {
     let mut sheet = image::RgbaImage::new(8 * CELL, OWN_ROWS * CELL);
-    if kind == LASER {
-        // The ray points up. Lay it on its side, with the tip to the left.
-        let ray = image::imageops::rotate270(&bank(66)?);
-        let (w, h) = ray.dimensions();
-        place(&mut sheet, 0, &fit(&ray));
-        place(&mut sheet, 1, &fit(&image::imageops::crop_imm(&ray, w - 2, 0, 1, h).to_image()));
-        for k in 0..10 {
-            place(&mut sheet, 2 + k, &fit(&bank(34 + k)?));
-        }
-    } else {
-        for k in 0..8 {
-            place(&mut sheet, k, &fit(&bank(68 + k)?));
-        }
-        for k in 0..3 {
-            place(&mut sheet, 8 + k, &fit(&bank(95 + k)?));
-        }
+    for k in 0..8 {
+        place(&mut sheet, k, &fit(&bank(read, 68 + k)?));
+    }
+    for k in 0..3 {
+        place(&mut sheet, 8 + k, &fit(&bank(read, 95 + k)?));
     }
     Ok(sheet)
 }
 
 /// The flights of this game, and those that came with fighters of other discs.
 pub(super) fn load(files: &[(u8, String)]) -> Result<()> {
-    let bursts = (0..33).map(|slot| Ok(fit(&bank(slot)?))).collect::<Result<Vec<_>>>()?;
+    let bursts = (0..33).map(|slot| Ok(fit(&bank(&read, slot)?))).collect::<Result<Vec<_>>>()?;
     let add = |kind: u8, own: &image::RgbaImage| {
         let mut sheet = image::RgbaImage::new(8 * CELL, ROWS * CELL);
         image::imageops::replace(&mut sheet, own, 0, 0);
@@ -106,9 +92,7 @@ pub(super) fn load(files: &[(u8, String)]) -> Result<()> {
         }
         scene::material(FLIGHT + u32::from(kind), [8 * CELL, ROWS * CELL], Filter::Smooth, &sheet)
     };
-    for kind in [LASER, FIREBALL] {
-        ensure!(add(kind, &own(kind)?), "Cannot load effect {kind}");
-    }
+    ensure!(add(FIREBALL, &fire(&read)?), "Cannot load effect {FIREBALL}");
     for (kind, file) in files {
         ensure!((1..FLIGHTS.len()).contains(&usize::from(*kind)), "unknown effect {kind}");
         let own = image::load_from_memory_with_format(&read(file)?, image::ImageFormat::Png)?.into_rgba8();
@@ -227,27 +211,6 @@ fn paint(brush: &mut Brush, f: Flight) {
                 brush.puff(u32::from(t / 2), at, radius, [dim, dim, dim, fade]);
             }
         }
-        LASER => {
-            // As long as its reach, with a white core.
-            let after = f32::from(f.age.saturating_sub(f.active));
-            let t = (1. - after / 12.).max(0.) * fade;
-            if t == 0. {
-                return;
-            }
-            let slope = if f.down { 0.8 } else { 0.1 };
-            let way = (ahead - Vec3::Y * slope).normalize();
-            let length = (0.6 + 0.2 * age).min(12.).min(f.from.y / -way.y);
-            let tip = length.min(0.6);
-            let wave = if f.age.is_multiple_of(2) { 1. } else { 0.85 };
-            let end = f.from + way * length;
-            for (half, color) in [(0.11 * wave, [1., 0.12, 0.45, t]), (0.04, [1., 0.85, 1., t])] {
-                brush.strip(0, end, end - way * tip, half, color);
-                if length > tip {
-                    brush.strip(1, end - way * tip, f.from, half, color);
-                }
-            }
-            brush.puff(2 + u32::from(f.age / 2 % 10), f.from, 0.3, [1., 1., 1., t]);
-        }
         FIREBALL => {
             // It leaves the mouth in the belly and drags flames behind it.
             let after = f32::from(f.age.saturating_sub(f.active));
@@ -287,6 +250,21 @@ fn paint(brush: &mut Brush, f: Flight) {
     }
 }
 
+fn quads<'a>(flights: impl Iterator<Item = &'a Flight>, eye: Vec3, target: Vec3) -> Vec<Vertex> {
+    let mut out = vec![];
+    let view = (eye - target).normalize_or(Vec3::Z);
+    for f in flights {
+        paint(&mut Brush { out: &mut out, eye, view }, *f);
+    }
+    out
+}
+/// One flight by itself, on the picture of `fire`.
+pub(crate) fn alone(flight: &Flight, eye: Vec3, target: Vec3) -> Vec<Vertex> {
+    let mut all = quads(std::iter::once(flight), eye, target);
+    all.iter_mut().for_each(|v| v.uv[1] *= ROWS as f32 / OWN_ROWS as f32);
+    all
+}
+
 /// Draw these behind the sparks, which are in the scene already.
 pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
     let Some(kind) = flights.first().map(|f| f.kind) else { return };
@@ -294,12 +272,7 @@ pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
     if scene.sparks.as_ref().is_some_and(|s| s.0 >= IMPACT + 33) {
         return;
     }
-    let mut out = vec![];
-    let eye = Vec3::from(scene.eye);
-    let view = (eye - Vec3::from(scene.target)).normalize_or(Vec3::Z);
-    for f in flights.iter().filter(|f| f.kind == kind) {
-        paint(&mut Brush { out: &mut out, eye, view }, *f);
-    }
+    let mut out = quads(flights.iter().filter(|f| f.kind == kind), scene.eye.into(), scene.target.into());
     if out.is_empty() {
         return;
     }
@@ -312,7 +285,6 @@ pub(super) fn draw(scene: &mut Scene, flights: &[Flight]) {
         let from = flights[0].from;
         let color = match kind {
             1 => [0.8, 0.4, 0.8],
-            LASER => [1., 0.25, 0.5],
             _ => [1., 0.5, 0.15],
         };
         let t = (flights[0].left as f32 / 20.).min(1.);

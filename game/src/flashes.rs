@@ -5,7 +5,7 @@
 //! so that games over a network and replays need no more than their ticks.
 use super::*;
 use crate::ALEX;
-use crate::book::{Flash, Flashes as Effects, GROUND, Halo, Layer, Missile, Show};
+use crate::book::{Flash, Flashes as Effects, GROUND, Halo, Layer, Missile, RAY, STAR, Show};
 use crate::fight::Impact;
 use crate::view::vapor::Vapor;
 use std::collections::BTreeMap;
@@ -26,12 +26,14 @@ const MM: f32 = 0.001;
 
 /// What a fighter does at the moment, and the effects that belong to it.
 #[derive(Clone, Copy)]
-pub(super) struct Doing<'a> {
+pub(crate) struct Doing<'a> {
     pub key: (u8, u32),
     pub frame: u16,
     pub list: &'a [Flash],
     /// The fighter and the other one.
     pub who: [usize; 2],
+    /// When a laser begins and when it is let go.
+    pub beam: Option<[u16; 2]>,
 }
 impl<'a> Doing<'a> {
     /// `source` is the book of the one whose blow this fighter takes.
@@ -43,20 +45,23 @@ impl<'a> Doing<'a> {
     ) -> Option<Self> {
         let (motion, frame, receiving) = p.motion(book);
         if let Action::Attack(id) = p.action {
-            let list = &book.strikes.get(&id)?.flashes;
-            return Some(Self { key: (0, u32::from(id)), frame: p.frame, list, who });
+            let m = book.strikes.get(&id)?;
+            let begins = m.cues.iter().find(|c| c.1 == crate::book::Cue::Beam);
+            let beam = begins.map(|c| [c.0, m.last]);
+            return Some(Self { key: (0, u32::from(id)), frame: p.frame, list: &m.flashes, who, beam });
         }
         let list = &source.reactions.get(&motion).filter(|_| receiving)?.flashes;
-        Some(Self { key: (1, u32::from(motion)), frame: frame + 1, list, who })
+        Some(Self { key: (1, u32::from(motion)), frame: frame + 1, list, who, beam: None })
     }
     /// In a throw. `side` 0 is the one who throws.
     pub fn held(throw: &'a crate::book::Throw, hand: usize, frame: u16, side: usize, who: [usize; 2]) -> Self {
-        Self { key: (2, hand as u32), frame, list: &throw.flashes[side], who }
+        Self { key: (2, hand as u32), frame, list: &throw.flashes[side], who, beam: None }
     }
     /// In an entrance or a victory. `role` 1 is the one who lost.
     pub fn acts(clip: &'a crate::arcade::Clip, frame: u16, role: usize, who: [usize; 2]) -> Self {
         let list = if role == 0 { &clip.flashes[..] } else { clip.partner.as_ref().map_or(&[][..], |p| &p.flashes) };
-        Self { key: (3, u32::from(clip.slot)), frame, list, who }
+        let beam = clip.beam.filter(|_| role == 0);
+        Self { key: (3, u32::from(clip.slot)), frame, list, who, beam }
     }
 }
 
@@ -76,8 +81,27 @@ impl Live {
     }
 }
 
+/// A laser in this picture: whose, from where, which way, for how long and when it is let go.
+#[derive(Clone, Copy)]
+struct Ray {
+    who: u8,
+    at: Vec3,
+    way: Vec3,
+    age: u16,
+    hold: u16,
+}
+impl Ray {
+    /// Where it ends and begins, in metres from the brow, and how bright it is. As seen in a video of the disc: it
+    /// leaves the brow after eight ticks, and flies on and fades once it is let go.
+    fn reach(age: u16, hold: u16) -> Option<[f32; 3]> {
+        let out = f32::from(age.checked_sub(8)?);
+        let loose = f32::from(age.saturating_sub(hold));
+        (loose < 10.).then(|| [(0.7 + 0.5 * out).min(30.), 0.5 * loose, 1. - loose / 10.])
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Flashes {
+pub(crate) struct Flashes {
     live: Vec<Live>,
     // Things that fly off, whose ticks can still be to come.
     thrown: Vec<Live>,
@@ -87,10 +111,13 @@ pub(super) struct Flashes {
     alex: bool,
     // The lights of this picture: which of them and where.
     halos: Vec<(usize, Vec3)>,
+    rays: Vec<Ray>,
     tick: u32,
     origin: Vec2,
     count: u32,
-    pub ground: cracks::Ground,
+    /// Whether the pictures of `lists` hold their light as often as `sheets` says already.
+    pub lit: bool,
+    pub(super) ground: cracks::Ground,
     // The arena whose vapor is loaded.
     air: String,
     // The sheets the renderer holds, and the meshes of the last picture.
@@ -128,6 +155,11 @@ impl Flashes {
             self.air = file.into();
             stage.and_then(|s| s.vapor.as_ref()).map_or(Ok(()), |v| v.load())?;
         }
+        self.turn(ticks, origin);
+        self.load(&data.combat.flashes, fighters)
+    }
+    /// On to the picture of this tick.
+    pub fn turn(&mut self, ticks: u32, origin: Vec2) {
         // A replay or another round begins with nothing in the air.
         let passed = ticks.wrapping_sub(self.tick);
         if passed > 60 {
@@ -145,38 +177,44 @@ impl Flashes {
         }
         (self.tick, self.origin) = (ticks, origin);
         self.halos.clear();
-        self.load(&data.combat.flashes, fighters)
+        self.rays.clear();
     }
 
-    // The sheets of these fighters. Those of others go.
-    fn load(&mut self, all: &Effects, fighters: &[usize]) -> Result<()> {
+    /// The sheets of these fighters, by the numbers of `lists`, and how often their light is added: 0 covers.
+    pub fn sheets<'a>(all: &'a Effects, fighters: &[usize]) -> BTreeMap<u32, (&'a String, u8)> {
+        let of = |l: &'a Layer| (&l.file, if l.added { 2 } else { 0 });
         let mut wanted = BTreeMap::new();
         let own = fighters.iter().filter_map(|&f| Some((u8::try_from(f).ok()?, set(all, f)?)));
         for (who, set) in own {
             for (&effect, list) in set {
                 for (k, layer) in list.iter().enumerate() {
-                    wanted.insert(sheet((Some(who), effect, k), layer), &layer.file);
+                    wanted.insert(sheet((Some(who), effect, k), layer), of(layer));
                 }
             }
             for (&(_, effect), list) in all.things.range((who, 0)..=(who, u8::MAX)) {
                 for (k, thing) in list.iter().enumerate() {
-                    wanted.insert(piece(who, effect, k), &thing.file);
+                    wanted.insert(piece(who, effect, k), (&thing.file, thing.added.into()));
                 }
             }
         }
         if let Some((who, halos)) = &all.aura
             && fighters.contains(&usize::from(*who))
         {
-            wanted.extend(halos.iter().map(|h| (plate(*who, &h.layer), &h.layer.file)));
+            wanted.extend(halos.iter().map(|h| (plate(*who, &h.layer), of(&h.layer))));
         }
         for (&effect, layer) in &all.shared {
-            wanted.insert(sheet((None, effect, 0), layer), &layer.file);
+            wanted.insert(sheet((None, effect, 0), layer), of(layer));
         }
+        wanted
+    }
+    // Those of others go.
+    fn load(&mut self, all: &Effects, fighters: &[usize]) -> Result<()> {
+        let wanted = Self::sheets(all, fighters);
         for id in self.sheets.iter().filter(|id| !wanted.contains_key(id)) {
             scene::material(*id, [1, 1], Filter::Sharp, &[0; 4]);
         }
         self.sheets.retain(|id| wanted.contains_key(id));
-        for (id, file) in wanted {
+        for (id, (file, _)) in wanted {
             if self.sheets.contains(&id) {
                 continue;
             }
@@ -215,6 +253,12 @@ impl Flashes {
         *seen = Some((d.key, frame));
         if d.key.0 == 0 && matches!(d.who[0], ALEX | crate::ROGER) {
             self.alex = d.who[0] == ALEX;
+        }
+        if let (Some([from, to]), Some(&[at, before]), Ok(who)) =
+            (d.beam, joints.get(21..23).and_then(|j| j.first_chunk()), u8::try_from(d.who[0]))
+            && let Some(age) = d.frame.checked_sub(from)
+        {
+            self.rays.push(Ray { who, at, way: (before - at).normalize_or(Vec3::Y), age, hold: to - from });
         }
         let floor = joints.iter().map(|j| j.y).fold(f32::INFINITY, f32::min);
         let due = |f: &&Flash| (before + 1..=frame).contains(&i32::from(f.at));
@@ -277,9 +321,9 @@ impl Flashes {
         }
     }
 
-    pub fn draw(&mut self, all: &Effects, vapor: Option<&Vapor>, s: &mut Scene) -> Result<()> {
-        let (eye, target) = (Vec3::from(s.eye), Vec3::from(s.target));
-        let lens = Lens::new(eye, target);
+    /// What is in the air, by sheet: whether its light is added, and its triangles.
+    pub fn lists(&mut self, all: &Effects, eye: Vec3, target: Vec3) -> BTreeMap<u32, (bool, Vec<Vertex>)> {
+        let lens = Lens { lit: self.lit, ..Lens::new(eye, target) };
         let tick = self.tick;
         let mut lists = BTreeMap::<u32, (bool, Vec<Vertex>)>::new();
         self.live.retain(|f| {
@@ -321,19 +365,44 @@ impl Flashes {
                 lens.sprite(&mut out.1, layer, &p, layer.color.map(f32::from));
             }
         }
+        for ray in &self.rays {
+            let own = |n: u8| layers(all, (Some(ray.who), n)).first();
+            if let (Some(layer), Some([tip, tail, light])) = (own(RAY), Ray::reach(ray.age, ray.hold)) {
+                let out = lists.entry(plate(ray.who, layer)).or_insert((layer.added, vec![]));
+                strip(&mut out.1, layer, ray, [tail, tip], light, &lens);
+            }
+            if let Some(layer) = own(STAR) {
+                let star = Live::new(ray.at, Vec2::X, 0);
+                if let Some(p) = particle(layer, &star, 0, ray.age, &lens) {
+                    let out = lists.entry(plate(ray.who, layer)).or_insert((layer.added, vec![]));
+                    lens.sprite(&mut out.1, layer, &p, layer.color.map(f32::from));
+                }
+            }
+        }
+        for (_, (_, list)) in lists.iter_mut().filter(|l| *l.0 < THINGS) {
+            *list = list.as_chunks::<4>().0.iter().flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| q[k])).collect();
+        }
+        lists
+    }
+
+    pub fn draw(&mut self, all: &Effects, vapor: Option<&Vapor>, s: &mut Scene) -> Result<()> {
+        let (eye, target) = (Vec3::from(s.eye), Vec3::from(s.target));
+        let lists = self.lists(all, eye, target);
+        // The star lights up who it burns on.
+        if let (None, Some(ray)) = (s.flash, self.rays.iter().find(|r| r.age < 28)) {
+            let fade = 1. - f32::from(ray.age) / 28.;
+            s.flash_radius = 0.45;
+            s.flash = Some(([1., 0.25, 0.35].map(|c| c * fade), ray.at.into()));
+        }
         let mut meshes = self.ground.draw()?;
         if let Some(v) = vapor {
-            meshes.extend(v.draw(tick, &lens, target, (s.fov * 0.5).tan())?);
+            meshes.extend(v.draw(self.tick, &Lens::new(eye, target), target, (s.fov * 0.5).tan())?);
         }
         for (id, (added, vertices)) in lists {
             if vertices.is_empty() || !self.sheets.contains(&id) {
                 continue;
             }
-            let indices: Vec<_> = if id >= THINGS {
-                (0..vertices.len() as u32).collect()
-            } else {
-                (0..vertices.len() as u32 / 4).flat_map(|q| [0, 1, 2, 0, 2, 3].map(|k| 4 * q + k)).collect()
-            };
+            let indices: Vec<_> = (0..vertices.len() as u32).collect();
             let surface = if added { Surface::Additive } else { Surface::Translucent };
             ensure!(scene::mesh(id, id, surface, false, &vertices, &indices), "Cannot draw an effect");
             meshes.push(id);
@@ -388,6 +457,54 @@ fn pieces(out: &mut Vec<Vertex>, thing: &Missile, f: &Live, age: usize, eye: Vec
     }
     all.sort_by(|a, b| b.0.total_cmp(&a.0));
     out.extend(all.into_iter().flat_map(|t| t.1));
+}
+
+// How often to draw a sprite of this alpha, and how strong. The sheets of added light have half their alpha. The console
+// limits a colour before it adds it more than once.
+fn light(l: &Layer, alpha: f32, lit: bool) -> (usize, f32) {
+    let light = match (l.added, lit) {
+        (false, _) => alpha.min(1.),
+        (_, true) => alpha,
+        _ => 2. * alpha,
+    };
+    let times = light.ceil().max(1.);
+    (times as usize, light / times)
+}
+
+// The pieces of a ray between these distances, turned towards the lens. Each shows the same picture, the next one every
+// tick. Their size comes from a video of the disc.
+fn strip(out: &mut Vec<Vertex>, l: &Layer, ray: &Ray, [tail, tip]: [f32; 2], light: f32, lens: &Lens) {
+    const LONG: f32 = 0.5;
+    const HALF: f32 = 0.0875;
+    // It ends at the floor.
+    let tip = if ray.way.y < -0.01 { tip.min(ray.at.y / -ray.way.y) } else { tip };
+    let side = ray.way.cross(lens.eye - ray.at).normalize_or(Vec3::Y) * HALF;
+    let (times, light) = self::light(l, f32::from(l.alpha[0]) / 128. * light, lens.lit);
+    let [r, g, b] = l.color.map(|c| f32::from(c) / 128.);
+    let color = [r, g, b, light];
+    let [columns, rows] = l.grid.map(f32::from);
+    let n = ray.age % l.frames;
+    let (u, v) = (f32::from(n % u16::from(l.grid[0])), f32::from(n / u16::from(l.grid[0])));
+    let mut from = tail;
+    while from < tip {
+        let to = (from + LONG).min(tip);
+        let end = (to - from) / LONG * 0.992 + 0.004;
+        let corner = |at: f32, side: Vec3, du: f32, dv: f32| Vertex {
+            pos: (ray.at + ray.way * at + side).into(),
+            uv: [(u + du) / columns, (v + dv) / rows],
+            color,
+            material: [1.; 4],
+            ..Default::default()
+        };
+        let quad = [
+            corner(from, -side, 0.004, 0.996),
+            corner(to, -side, end, 0.996),
+            corner(to, side, end, 0.004),
+            corner(from, side, 0.004, 0.004),
+        ];
+        (0..times).for_each(|_| out.extend(quad));
+        from = to;
+    }
 }
 
 pub(super) struct Particle {
@@ -506,12 +623,13 @@ pub(super) struct Lens {
     pub right: Vec3,
     pub up: Vec3,
     pub back: Vec3,
+    lit: bool,
 }
 impl Lens {
     pub fn new(eye: Vec3, target: Vec3) -> Self {
         let back = (eye - target).normalize_or(Vec3::Z);
         let right = Vec3::Y.cross(back).normalize_or(Vec3::X);
-        Self { eye, right, up: back.cross(right), back }
+        Self { eye, right, up: back.cross(right), back, lit: false }
     }
     pub fn sprite(&self, out: &mut Vec<Vertex>, l: &Layer, p: &Particle, color: [f32; 3]) {
         if p.half <= 0. || p.alpha <= 0. {
@@ -524,12 +642,9 @@ impl Lens {
         let (sin, cos) = (p.angle * std::f32::consts::TAU).sin_cos();
         let half = p.half * (1. - near);
         let (x, y) = ((self.right * cos + self.up * sin) * half, (self.up * cos - self.right * sin) * half);
-        // The sheets of added light have half their alpha. The light can be
-        // more than the picture has, but its alpha cannot.
-        let light = if l.added { 2. * p.alpha } else { p.alpha };
-        let more = if l.added { light.max(1.) } else { 1. };
-        let [r, g, b] = color.map(|c| c / 128. * more);
-        let color = [r, g, b, light.min(1.)];
+        let (times, light) = light(l, p.alpha, self.lit);
+        let [r, g, b] = color.map(|c| c / 128.);
+        let color = [r, g, b, light];
         let [columns, rows] = l.grid.map(f32::from);
         let (n, across) = (p.picture, u16::from(l.grid[0]));
         let (u, v) = (f32::from(n % across), f32::from(n / across));
@@ -537,19 +652,21 @@ impl Lens {
         let (low, high) = (0.004, 0.996);
         let corners =
             [(at - x - y, low, high), (at + x - y, high, high), (at + x + y, high, low), (at - x + y, low, low)];
-        out.extend(corners.map(|(pos, du, dv)| Vertex {
+        let quad = corners.map(|(pos, du, dv)| Vertex {
             pos: pos.into(),
             uv: [(u + du) / columns, (v + dv) / rows],
             color,
             material: [1.; 4],
             ..Default::default()
-        }));
+        });
+        (0..times).for_each(|_| out.extend(quad));
     }
 }
 
-/// Where the joints of the body of a posed model are.
-pub(super) fn joints(data: &ModelData, bones: &[Mat4]) -> Vec<Vec3> {
-    bones.iter().zip(&data.inverse_bind).take(21).map(|(b, i)| (*b * i.inverse()).w_axis.truncate()).collect()
+/// Where the joints of the body of a posed model are, then the brow and a point just before it.
+pub(crate) fn joints(data: &ModelData, bones: &[Mat4]) -> Vec<Vec3> {
+    let body = bones.iter().zip(&data.inverse_bind).take(21).map(|(b, i)| (*b * i.inverse()).w_axis.truncate());
+    body.chain(gaze::Head::read(data, bones).into_iter().flat_map(|h| h.brow())).collect()
 }
 
 #[cfg(test)]
@@ -612,7 +729,7 @@ mod tests {
         let mut f = Flashes::default();
         let mut step = |frame: u16, key: u32| {
             f.tick = f.tick.wrapping_add(1);
-            let doing = Doing { key: (0, key), frame, list: &list, who: [1, 0] };
+            let doing = Doing { key: (0, key), frame, list: &list, who: [1, 0], beam: None };
             f.watch(&all, 0, Some(doing), &[Vec3::ONE; 21], Vec2::X);
             f.live.len()
         };
@@ -655,7 +772,7 @@ mod tests {
         });
         for (who, count) in [(crate::ROGER, 1), (ALEX, 2)] {
             let mut f = Flashes::default();
-            let doing = Doing { key: (0, 1), frame: 3, list: &[], who: [who, 0] };
+            let doing = Doing { key: (0, 1), frame: 3, list: &[], who: [who, 0], beam: None };
             f.watch(&all, 0, Some(doing), &[Vec3::ONE; 21], Vec2::X);
             f.struck(&all, hit, 0.);
             assert_eq!(f.live.len(), count);
@@ -668,9 +785,18 @@ mod tests {
         all.shared.insert(9, fire());
         let list = [Flash { at: 0, joint: GROUND, turn: 0, show: Show::Shared(9) }];
         let mut f = Flashes::default();
-        let doing = Doing { key: (1, 1), frame: 0, list: &list, who: [0, 1] };
+        let doing = Doing { key: (1, 1), frame: 0, list: &list, who: [0, 1], beam: None };
         f.watch(&all, 0, Some(doing), &[Vec3::new(2., 1., 3.), Vec3::new(9., 0.25, 9.)], Vec2::X);
         assert_eq!(f.live[0].at, Vec3::new(2., 0.25, 3.));
+    }
+    #[test]
+    fn a_laser_grows_and_flies_off() {
+        assert!(Ray::reach(7, 20).is_none());
+        assert_eq!(Ray::reach(8, 20), Some([0.7, 0., 1.]));
+        assert_eq!(Ray::reach(20, 20), Some([6.7, 0., 1.]));
+        let [tip, tail, light] = Ray::reach(25, 20).unwrap_or_default();
+        assert!(tail == 2.5 && tip > 9. && light == 0.5);
+        assert!(Ray::reach(30, 20).is_none());
     }
     #[test]
     fn a_cartridge_case_leaves_the_hand_to_the_side_and_is_gone_at_the_end() {
@@ -684,7 +810,7 @@ mod tests {
         let mut f = Flashes { tick: 50, ..Default::default() };
         // A quarter turn from Z leads to X.
         let list = [Flash { at: 4, joint: 0, turn: 16384, show: Show::Own(6) }];
-        let doing = Doing { key: (3, 1), frame: 4, list: &list, who: [21, 0] };
+        let doing = Doing { key: (3, 1), frame: 4, list: &list, who: [21, 0], beam: None };
         f.watch(&all, 0, Some(doing), &[Vec3::ONE], Vec2::Y);
         assert_eq!((f.live.len(), f.thrown.len(), f.thrown[0].tick), (0, 1, 51));
         let corner = |age| {

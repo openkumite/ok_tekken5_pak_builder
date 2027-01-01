@@ -8,6 +8,8 @@ use crate::{
     view::{
         BattlePose, Front, Model, Part, Picture, Poser, Wear, acting,
         cloth::{Playback, Sample},
+        flashes::{Doing, Flashes, joints},
+        flight::{Flight, alone},
         gaze,
     },
 };
@@ -80,7 +82,13 @@ struct Data {
     /// How they enter and how they win, with what the face and the hands do.
     clips: [Option<(arcade::Clip, Vec<u8>)>; 2],
     lines: Vec<String>,
+    /// What blows and moves show, of everybody.
+    flashes: crate::book::Flashes,
 }
+
+/// What is in the air around a guest, kept by whoever draws them.
+#[derive(Default)]
+pub struct Air(Flashes);
 
 #[derive(Clone)]
 pub struct Guest {
@@ -243,7 +251,13 @@ impl Ring {
 }
 
 impl Data {
-    fn new(catalog: &Catalog, read: Read<'_>, who: usize, costume: usize, book: &Book) -> Result<(Self, Look)> {
+    fn new(
+        catalog: &Catalog,
+        read: Read<'_>,
+        (who, costume): (usize, usize),
+        book: &Book,
+        flashes: crate::book::Flashes,
+    ) -> Result<(Self, Look)> {
         let costume = catalog.costume(who, costume)?;
         let mut m = Model::parse(read(&costume.file)?, &costume.file, true, None, &[], &[])?;
         let corners = std::mem::take(&mut m.data.vertices);
@@ -300,7 +314,23 @@ impl Data {
         };
         let lines = catalog.arcade.speech.get(who).into_iter().flatten().map(|l| l.file.clone()).collect();
         let strikes = [level(5), level(2), level(1)];
-        Ok((Self { who, model, costume: costume.clone(), skin, bind, rest, carrier, rig, strikes, clips, lines }, look))
+        Ok((
+            Self {
+                who,
+                model,
+                costume: costume.clone(),
+                skin,
+                bind,
+                rest,
+                carrier,
+                rig,
+                strikes,
+                clips,
+                lines,
+                flashes,
+            },
+            look,
+        ))
     }
 }
 
@@ -308,13 +338,13 @@ impl Guest {
     /// The guest and what to draw. `read`: a file of the pak that `convert` made. `who` counts through `people`.
     pub fn load(catalog: &Catalog, read: Read<'_>, who: usize, costume: usize) -> Result<(Self, Look)> {
         let book: Book = postcard::from_bytes(&read(&format!("t5/books/{who:02}.t5"))?)?;
-        let (data, look) = Data::new(catalog, read, who, costume, &book)?;
+        let Combat { common, flashes, .. } = postcard::from_bytes(&read("t5/combat.t5")?)?;
+        let (data, look) = Data::new(catalog, read, (who, costume), &book, flashes)?;
         // Both go by the guest's own book. The other game's arena holds them, so here the walls are far away: without
         // any, a fight goes back to the middle by itself.
         let mut fighters: Vec<Book> = std::iter::repeat_with(Book::default).take(who).collect();
         fighters.push(book);
         let far = |n: Vec2| Wall { a: (n * -1e4).into(), b: (n * -1e4 + n.perp()).into(), normal: n.into() };
-        let common = postcard::from_bytes::<Combat>(&read("t5/combat.t5")?)?.common;
         let combat = Combat {
             fighters,
             arenas: vec![[Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y].map(far).into()],
@@ -560,6 +590,52 @@ impl Guest {
     pub fn impact(&self) -> Option<Impact> {
         self.fight.impact
     }
+    /// Whether `flight` ever shows anything.
+    pub fn breathes_fire(&self) -> bool {
+        self.fight.book(0).strikes.values().any(|m| m.flight == crate::book::FIREBALL)
+    }
+    /// The files of the pictures that `effects` uses, by their numbers, and how often a picture's light times its
+    /// alpha is added, in the picture already: 0 covers what is behind.
+    pub fn effect_sheets(&self) -> Vec<(u32, &str, u8)> {
+        Flashes::sheets(&self.data.flashes, &[self.data.who])
+            .into_iter()
+            .map(|(n, (file, times))| (n, file.as_str(), times))
+            .collect()
+    }
+    /// What their blows and moves show, as triangles: the number of the picture and whether its light is added.
+    pub fn effects(&self, air: &mut Air, eye: Vec3, target: Vec3) -> Vec<(u32, bool, Vec<kumite_sdk::scene::Vertex>)> {
+        let (d, f, p) = (&*self.data, &self.fight, self.me());
+        // (what belongs to whom they face is not here)
+        let who = [d.who, usize::MAX];
+        let doing = match f.pair {
+            Some(pair) => Some(Doing::held(&f.book(0).throws[pair.hand], pair.hand, pair.frame, 0, who)),
+            None if p.action == Action::Win => self.clip(d).map(|(clip, _)| Doing::acts(clip, p.frame, 0, who)),
+            None => Doing::of(p, f.book(0), f.book(0), who),
+        };
+        let all = &d.flashes;
+        air.0.lit = true;
+        air.0.turn(f.ticks, p.pos);
+        air.0.watch(all, 0, doing, &joints(&d.model, &self.bones()), p.facing(f.axis()));
+        air.0.struck(all, f.impact, 0.);
+        let up = Vec3::Y * self.floor;
+        let mut lists = air.0.lists(all, eye - up, target - up);
+        lists.values_mut().flat_map(|l| &mut l.1).for_each(|v| v.pos[1] += self.floor);
+        lists.into_iter().map(|(n, (added, list))| (n, added, list)).collect()
+    }
+    /// Of the whole model as it is shown, over a floor at zero.
+    fn bones(&self) -> Vec<Mat4> {
+        self.data.carrier.iter().map(|&i| *self.shown[0].get(i).unwrap_or(&Mat4::IDENTITY)).collect()
+    }
+    /// The fire that leaves them now, which kind it is (`view::flight_picture`) and where it is seen.
+    pub fn flight(&self, eye: Vec3, target: Vec3) -> Option<(u8, Vec<kumite_sdk::scene::Vertex>)> {
+        let (d, f, p) = (&*self.data, &self.fight, self.me());
+        let (axis, gap) = (p.facing(f.axis()), p.pos.distance(f.players[1].pos));
+        let flight = Flight::from(p, f.book(0), gaze::Head::read(&d.model, &self.bones())?, axis, gap)?;
+        let up = Vec3::Y * self.floor;
+        let mut all = alone(&flight, eye - up, target - up);
+        all.iter_mut().for_each(|v| v.pos[1] += self.floor);
+        (!all.is_empty()).then_some((flight.kind, all))
+    }
     pub fn floor(&self) -> f32 {
         self.floor
     }
@@ -793,7 +869,9 @@ impl Guest {
         (p.connected, p.string_hit) = (true, !h.blocked);
         let drift = if h.blocked { Vec2::ZERO } else { p.locked * (0.011 + 0.0012 * damage.min(32.)) };
         let height = h.point.y - self.floor;
-        self.fight.impact = Some(Impact { drift, point: h.point.xz(), height, blocked: h.blocked, by: None, age: 0 });
+        // (as in this game's own fights, the strong ones show whose they are)
+        let by = u8::try_from(self.data.who).ok().filter(|_| !h.blocked && damage >= 21.);
+        self.fight.impact = Some(Impact { drift, point: h.point.xz(), height, blocked: h.blocked, by, age: 0 });
     }
 
     pub fn hit(&mut self, h: &Contact, source: &View) {
@@ -1045,6 +1123,42 @@ mod tests {
             threads.into_iter().flat_map(|t| t.join().unwrap_or_else(|_| vec!["panicked".into()])).collect()
         });
         ensure!(failed.is_empty(), "{}", failed.join("\n"));
+        Ok(())
+    }
+    /// `T5_ASSETS`: the lasers of Devil Jin and the fire of Jinpachi are seen, and reach who stands at a round's start.
+    #[test]
+    fn what_flies_is_seen_and_lands() -> Result<()> {
+        let Some(root) = std::env::var_os("T5_ASSETS") else { return Ok(()) };
+        let root = std::path::PathBuf::from(root);
+        let read = |name: &str| std::fs::read(root.join(name)).with_context(|| name.to_owned());
+        let catalog = Catalog::parse(&read("manifest.json")?)?;
+        for (who, kind) in [(29, crate::book::LASER), (32, crate::book::FIREBALL)] {
+            crate::view::fire(&read)?;
+            let (me, _) = Guest::load(&catalog, &read, who, 0)?;
+            let mut g = [me.clone(), me];
+            let book = g[0].fight.book(0);
+            let blows: Vec<u16> = book.strikes.iter().filter(|(_, m)| m.flight == kind).map(|(id, _)| *id).collect();
+            // (the other guards those that can be guarded)
+            let (mut seen, mut lands) = (0, 0);
+            for id in &blows {
+                place(&mut g, 2.);
+                g[0].fight.players[0].set(Action::Attack(*id));
+                let (mut shown, before, mut air) = (false, g[1].health, Air::default());
+                for _ in 0..160 {
+                    step(&mut g, [pad(0); 2]);
+                    let (eye, target) = (Vec3::new(0., 1., 4.), Vec3::Y);
+                    let far = |v: &[kumite_sdk::scene::Vertex]| v.iter().any(|v| v.pos[0] > 0.);
+                    shown |= if kind == crate::book::LASER {
+                        g[0].effects(&mut air, eye, target).iter().any(|e| far(&e.2))
+                    } else {
+                        g[0].flight(eye, target).is_some_and(|f| f.0 == kind && far(&f.1))
+                    };
+                }
+                seen += usize::from(shown);
+                lands += usize::from(g[1].health < before);
+            }
+            ensure!(seen == blows.len() && lands > 0, "{who}: {seen} seen and {lands} land of {}", blows.len());
+        }
         Ok(())
     }
     /// The computer knows many moves, goes on with its strings and blocks most of what comes at it.

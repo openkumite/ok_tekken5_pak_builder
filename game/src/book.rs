@@ -522,6 +522,9 @@ pub struct Strike {
 }
 /// The pictures of a flight, by its number: beam, fire, gas, mist, breath.
 pub const FLIGHTS: [&str; 6] = ["", "beam", "fire", "gas", "mist", "breath"];
+/// Devil Jin's laser among his own effects: the star at his brow and a piece of the ray.
+pub const STAR: u8 = 16;
+pub const RAY: u8 = 17;
 /// Devil Jin's laser and the fire of Jinpachi. Their pictures are with the
 /// hit effects of this game.
 pub const LASER: u8 = 6;
