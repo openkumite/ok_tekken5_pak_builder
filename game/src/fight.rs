@@ -18,6 +18,8 @@ mod practice;
 pub mod raid;
 #[path = "ranked.rs"]
 pub mod ranked;
+#[path = "rival.rs"]
+mod rival;
 #[path = "walls.rs"]
 pub mod walls;
 use practice::Drill;
