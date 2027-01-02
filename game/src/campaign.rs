@@ -28,21 +28,22 @@ impl Screen {
         if r.f.paused {
             return self.battle_pause(&r.f);
         }
+        let card = data.force.as_ref().is_some_and(|f| f.stages[r.stage].card.is_some());
         match r.scene {
-            Scene::Card => self.mission_card(g, r),
+            Scene::Card => self.mission_card(g, r, card),
             Scene::Play | Scene::Down(_) => {
                 let (scale, left) = (self.scale, self.left);
                 self.meters(data, g, r, aspect);
                 (self.scale, self.left) = (scale, left);
             }
-            Scene::Clear => self.stage_clear(r),
-            Scene::Continue => self.ask(r),
+            Scene::Clear => self.stage_clear(r, card),
+            Scene::Continue => self.ask(r, card),
             Scene::Over => {
                 self.bar([0., 0., 1280., 960.], [0, 0, 0, 255]);
                 self.announced("GAME OVER", 440., WHITE);
                 self.body(640., 540., 34., Align::Center, GOLD, &format!("TOTAL SCORE   {}", r.total()));
             }
-            Scene::Won => self.all_clear(r),
+            Scene::Won => self.all_clear(r, card),
         }
         self.waiting(g);
     }
@@ -52,15 +53,20 @@ impl Screen {
         self.body(640., y, 64., Align::Center, color, text);
     }
 
-    fn backdrop(&mut self, light: u8) {
+    fn backdrop(&mut self, light: u8, card: bool) {
         self.bar([0., 0., 1280., 960.], [0, 0, 0, 255]);
-        self.image(CARD, [0., 116., 1280., 728.], FULL, [light, light, light, 255]);
+        if card {
+            self.image(CARD, [0., 116., 1280., 728.], FULL, [light, light, light, 255]);
+        }
     }
 
-    fn mission_card(&mut self, g: &Session, r: &Raid) {
+    fn mission_card(&mut self, g: &Session, r: &Raid, card: bool) {
         // The picture has the number and the name of the stage on it.
         let light = if g.loading { 255 } else { 255 - (r.clock.saturating_sub(200) * 8).min(255) as u8 };
-        self.backdrop(light);
+        self.backdrop(light, card);
+        if !card {
+            self.announced(&format!("STAGE {}", r.stage + 1), 440., [light, light, light, 255]);
+        }
         if g.loading {
             self.body(1220., 900., 30., Align::Right, GOLD, "LOADING");
         }
@@ -214,8 +220,8 @@ impl Screen {
         self.body(x * X, y * Y, 38., Align::Left, color, text);
     }
 
-    fn stage_clear(&mut self, r: &Raid) {
-        self.backdrop(70);
+    fn stage_clear(&mut self, r: &Raid, card: bool) {
+        self.backdrop(70, card);
         // One line after the other.
         let shown = r.clock / 24;
         let bonus = r.bonus();
@@ -239,8 +245,8 @@ impl Screen {
         }
     }
 
-    fn ask(&mut self, r: &Raid) {
-        self.backdrop(60);
+    fn ask(&mut self, r: &Raid, card: bool) {
+        self.backdrop(60, card);
         self.announced("CONTINUE?", 380., WHITE);
         let left = ASK.saturating_sub(r.clock).div_ceil(60).min(10).saturating_sub(1);
         self.announced(&left.to_string(), 500., GOLD);
@@ -248,8 +254,8 @@ impl Screen {
         self.body(640., 640., 30., Align::Center, WHITE, text);
     }
 
-    fn all_clear(&mut self, r: &Raid) {
-        self.backdrop(70);
+    fn all_clear(&mut self, r: &Raid, card: bool) {
+        self.backdrop(70, card);
         let shown = (r.clock / 30) as usize;
         self.line(112., 104.6, GOLD, "ALL STAGE CLEAR");
         for (k, total) in r.totals.iter().enumerate().take(shown.saturating_sub(1)) {

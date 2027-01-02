@@ -48,7 +48,9 @@ pub fn add(from: &dyn Vfs, to: &dyn Vfs, common: &[u8], mut go: impl FnMut() -> 
         to.write(&file, &scenery.finish()?)?;
         let (script, card) = (format!("t4/force/stage_{id}.json"), format!("t4/front/force_card_{k}.png"));
         copy(&script)?;
-        copy(&card)?;
+        // The converter has the cards of the European disc only.
+        let card = from.exists(&card).then_some(card);
+        card.as_deref().map_or(Ok(()), copy)?;
         stages.push(json!({
             "file": file, "script": script, "card": card, "air": air(scene),
             "music": song(&format!("force_{}", k + 1))?,

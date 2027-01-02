@@ -125,7 +125,8 @@ struct ForceIndex {
 struct ForceStage {
     file: String,
     script: String,
-    card: String,
+    // Missing when the second disc is the USA one.
+    card: Option<String>,
     air: Air,
     music: Option<Tune>,
 }
@@ -1215,8 +1216,9 @@ impl Player {
                     view::picture(crate::ui::FORCE + i as u32, file)?;
                 }
             }
-            let card = &force.stages[r.stage].card;
-            if self.card.as_ref() != Some(card) {
+            if let Some(card) = &force.stages[r.stage].card
+                && self.card.as_ref() != Some(card)
+            {
                 view::picture(crate::ui::CARD, card)?;
                 self.card = Some(card.clone());
             }

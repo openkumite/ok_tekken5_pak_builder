@@ -31,7 +31,7 @@ openkumite out/t5.pak
 
 ### Tekken 4 disc
 
-A second disc is optional. **Tekken 4** for PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328), adds its 13 arenas to every mode where you choose an arena: VS and Team Battle, Practice, Four players and Network play. It also adds the [Tekken Force](#tekken-force) mode with its soldiers. Everything else comes from the Tekken 5 disc, which is complete without it. The second disc adds about 0.9 GB to the pak.
+A second disc is optional. **Tekken 4** for PlayStation 2, Europe (SCES-50878) or USA (SLUS-20328), adds its 13 arenas to every mode where you choose an arena: VS and Team Battle, Practice, Four players and Network play. It also adds the [Tekken Force](#tekken-force) mode with its soldiers. Everything else comes from the Tekken 5 disc, which is complete without it. From the USA disc the arenas have no steam or mist, and the stages of Tekken Force have no title picture and doors that vanish instead of moving. The second disc adds about 0.9 GB to the pak.
 
 ```sh
 cargo run --locked --release -- t5 out/t5.pak --t5 "/path/to/Tekken 5 (USA).iso" --t4 "/path/to/Tekken 4.iso"

@@ -155,7 +155,13 @@ fn vapor(scene: &Value, scenery: &Scenery, from: &dyn Vfs, to: &dyn Vfs) -> Resu
     if vents.is_empty() && mist.is_null() {
         return Ok(None);
     }
-    let effects: Value = serde_json::from_slice(&from.read("t4/effects/effects.json")?)?;
+    // shortcut: no steam or mist from the USA disc, until the converter finds
+    // its effects.
+    let file = "t4/effects/effects.json";
+    if !from.exists(file) {
+        return Ok(None);
+    }
+    let effects: Value = serde_json::from_slice(&from.read(file)?)?;
     let picture = effects["picture"].as_str().context("effects without a picture")?;
     let sheet = crate::plates::Picture::read(&from.read(picture)?)?;
     let columns = index(&effects["columns"])?.max(1);
