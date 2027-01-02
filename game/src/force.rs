@@ -314,7 +314,10 @@ impl Rules {
         self.gone.insert(id);
     }
     pub fn stands(&self, id: i16) -> bool {
-        !self.gone.contains(&id)
+        // The motions of the USA disc's doors are not known. Such a door is
+        // simply away while it is open.
+        let away = |(o, d): (&Object, &Door)| o.id == id && o.open.is_none() && d.swing == Swing::Open;
+        !self.gone.contains(&id) && !self.stage.objects.iter().zip(&self.doors).any(away)
     }
 
     // START skips the helicopter.
@@ -796,6 +799,26 @@ mod tests {
     use super::*;
     use anyhow::Result;
 
+    #[test]
+    fn a_door_without_a_motion_is_away_while_open() {
+        let motion = Motion { shift: [0., 3000., 0.], turn: [0.; 3], frames: 2 };
+        let door = |id, motion| Object { id, open: motion, close: motion, ..Object::default() };
+        let stage = Stage { objects: vec![door(1, None), door(2, Some(motion))], ..Stage::default() };
+        let (field, mut acts) = (Field::default(), vec![]);
+        let mut r = Rules::new(Arc::new(stage), 1, &field, &mut acts);
+        for id in [1, 2] {
+            assert!(r.stands(id));
+            r.push(id, true, &mut acts);
+        }
+        r.swing(&field, &mut acts);
+        r.swing(&field, &mut acts);
+        assert!(!r.stands(1));
+        // This one has moved and keeps its walls.
+        assert!(r.stands(2) && r.doors[1].swing == Swing::Open);
+        r.push(1, false, &mut acts);
+        assert!(r.stands(1));
+    }
+
     // OK_T4_FORCE holds the stage files of a converted Tekken 4 disc.
     // A walker fells the soldiers one after another at close range, then
     // goes on to where the camera looks.
@@ -812,7 +835,10 @@ mod tests {
             let mut age = [0u32; RECORDS];
             let mut boss = 0;
             let events = r.stage.start.iter().chain(&r.stage.triggers).flat_map(|l| &l.subs).flat_map(|s| &s.events);
-            let freed: Vec<i16> = events.filter(|e| e.kind == 12).map(|e| e.w[0] as i16).collect();
+            let named =
+                |kind| events.clone().filter(move |e| e.kind == kind).map(|e| e.w[0] as i16).collect::<Vec<_>>();
+            // The USA disc's doors have no motions, only events that open them.
+            let (freed, doorway) = (named(12), named(5));
             while r.over.is_none() && r.frames < 60 * 60 * 20 {
                 for act in acts.drain(..) {
                     match act {
@@ -859,8 +885,9 @@ mod tests {
                     // A shut door ahead stops the walk.
                     let shut = r.stage.objects.iter().zip(&r.doors).any(|(o, d)| {
                         let v = Vec2::new(o.at[0] - p.x, o.at[2] - p.z);
-                        (o.open.is_some() || freed.contains(&o.id) && r.stands(o.id))
-                            && (o.open.is_none() || d.swing != Swing::Open)
+                        let door = o.open.is_some() || doorway.contains(&o.id);
+                        (door || freed.contains(&o.id) && r.stands(o.id))
+                            && (!door || d.swing != Swing::Open)
                             && v.length() < 1800.
                             && v.dot(to) > 0.5 * v.length() * to.length()
                     });
